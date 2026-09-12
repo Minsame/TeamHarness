@@ -1,9 +1,9 @@
 TeamHarness nginx + Docker 部署层模块测试报告
-运行时间: 2026-08-11 16:14:02
+运行时间: 2026-08-31 16:32:39
 BaseUrl: http://localhost:8080
 DeployDir: d:\Code\TeamHarness\deploy
 ======================================================================
-汇总: PASS=55  FAIL=20  SKIP=0  Total=75
+汇总: PASS=80  FAIL=0  SKIP=1  Total=81
 ======================================================================
 
 ===== 详细结果 =====
@@ -43,9 +43,21 @@ DeployDir: d:\Code\TeamHarness\deploy
 [PASS] GET /services/utils.js Content-Type 应为 javascript
         Expected: contains 'javascript'
         Actual:   found
-[FAIL] GET /nonexistent.js 应 404（资源不存在）
+[PASS] GET /nonexistent.js 应 404（资源不存在）
         Expected: 404
-        Actual:   实际 200（try_files fallback 到 index.html，CT=text/html）
+        Actual:   404
+[PASS] HTML 引用资源 '/vendor/element-plus.css' 应 200
+        Expected: 200
+        Actual:   200
+[PASS] HTML 引用资源 '/vendor/element-plus.full.min.js' 应 200
+        Expected: 200
+        Actual:   200
+[PASS] HTML 引用资源 '/vendor/element-plus-icons-vue.iife.min.js' 应 200
+        Expected: 200
+        Actual:   200
+[PASS] HTML 引用资源 '/vendor/vue.global.prod.js' 应 200
+        Expected: 200
+        Actual:   200
 [PASS] HTML 引用资源 'app.js' 应 200
         Expected: 200
         Actual:   200
@@ -55,16 +67,19 @@ DeployDir: d:\Code\TeamHarness\deploy
 [PASS] HTML 引用资源 'services/utils.js' 应 200
         Expected: 200
         Actual:   200
-[PASS] GET /v1/assets 代理到 asset-service 应 200
-        Expected: 200
-        Actual:   200
-[PASS] GET /v1/assets 响应应为 JSON
-        Expected: contains 'application/json'
-        Actual:   found
 [PASS] POST /v1/auth/apikey 代理到 asset-service 应 200
         Expected: 200
         Actual:   200
 [PASS] POST /v1/auth/apikey 响应应为 JSON
+        Expected: contains 'application/json'
+        Actual:   found
+[PASS] GET /v1/assets 未认证应 401（X-API-Key 必填）
+        Expected: 401
+        Actual:   401
+[PASS] GET /v1/assets（带 X-API-Key）代理到 asset-service 应 200
+        Expected: 200
+        Actual:   200
+[PASS] GET /v1/assets 响应应为 JSON
         Expected: contains 'application/json'
         Actual:   found
 [PASS] nginx.conf 配置文件应存在
@@ -82,21 +97,21 @@ DeployDir: d:\Code\TeamHarness\deploy
 [PASS] nginx.conf 应配置 try_files SPA fallback
         Expected: try_files \ \/ /index.html
         Actual:   found
-[FAIL] GET /v1/assets/../../../etc/passwd 应 400/404（COMPAT-3）
+[PASS] GET /v1/assets/../../../etc/passwd 应 400/404（COMPAT-3）
         Expected: 400/404
-        Actual:   实际 200 text/html（nginx 归一化路径后命中 / location，返回 index.html）
-[FAIL] GET /../etc/passwd 应 400/404
+        Actual:   400
+[PASS] GET /../etc/passwd 应 400/404
         Expected: 400/404
-        Actual:   实际 200 text/html（归一化后命中 / location）
-[FAIL] GET /v1/../../etc/passwd 应 400/404
+        Actual:   400
+[PASS] GET /v1/../../etc/passwd 应 400/404
         Expected: 400/404
-        Actual:   实际 200 text/html（归一化后命中 / location）
+        Actual:   400
 [PASS] GET /..%2F..%2Fetc%2Fpasswd 应 400/404
         Expected: 400/404
         Actual:   400
-[FAIL] GET /v1/assets/%2e%2e/%2e%2e/etc/passwd 应 400/404
+[PASS] GET /v1/assets/%2e%2e/%2e%2e/etc/passwd 应 400/404
         Expected: 400/404
-        Actual:   实际 200 text/html（归一化后命中 / location）
+        Actual:   400
 [PASS] 路径遍历响应不应泄露 /etc/passwd 内容（root:）
         Expected: not contains 'root:'
         Actual:   ok
@@ -117,49 +132,49 @@ DeployDir: d:\Code\TeamHarness\deploy
         Actual:   405
 [PASS] OPTIONS /v1/assets（API CORS preflight）应 200/204/405
         Expected: 200/204/405
-        Actual:   405
-[FAIL] 响应应含 X-Frame-Options
+        Actual:   200
+[PASS] 响应应含 X-Frame-Options
         Expected: present
-        Actual:   缺失（nginx.conf 未配置 add_header X-Frame-Options）
-[FAIL] 响应应含 X-Content-Type-Options: nosniff
+        Actual:   SAMEORIGIN
+[PASS] 响应应含 X-Content-Type-Options: nosniff
         Expected: nosniff
-        Actual:   缺失（nginx.conf 未配置）
-[FAIL] 响应应含 Content-Security-Policy
+        Actual:   nosniff
+[PASS] 响应应含 Content-Security-Policy
         Expected: present
-        Actual:   缺失（nginx.conf 未配置）
-[FAIL] 响应应含 Strict-Transport-Security
+        Actual:   default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'
+[SKIP] 响应应含 Strict-Transport-Security
         Expected: present
-        Actual:   缺失（nginx.conf 未配置，HTTP 部署可接受但生产 HTTPS 应配置）
-[FAIL] nginx.conf 应配置 X-Frame-Options
+        Actual:   HTTP 部署不适用（RFC 6797：HTTP 响应中的 STS 头必须被忽略；HTTPS 终端应配置）
+[PASS] nginx.conf 应配置 X-Frame-Options
         Expected: add_header X-Frame-Options
-        Actual:   not found
-[FAIL] nginx.conf 应配置 X-Content-Type-Options
+        Actual:   found
+[PASS] nginx.conf 应配置 X-Content-Type-Options
         Expected: add_header X-Content-Type-Options
-        Actual:   not found
-[FAIL] nginx.conf 应配置 Content-Security-Policy
+        Actual:   found
+[PASS] nginx.conf 应配置 Content-Security-Policy
         Expected: add_header Content-Security-Policy
-        Actual:   not found
-[FAIL] nginx.conf 应启用 gzip
+        Actual:   found
+[PASS] nginx.conf 应启用 gzip
         Expected: gzip on
-        Actual:   not found（nginx.conf 未配置 gzip）
-[FAIL] nginx.conf 应配置 gzip_types
+        Actual:   found
+[PASS] nginx.conf 应配置 gzip_types
         Expected: gzip_types
-        Actual:   not found
-[FAIL] GET /app.js (gzip) 应返回 Content-Encoding: gzip
+        Actual:   found
+[PASS] GET /app.js (gzip) 应返回 Content-Encoding: gzip
         Expected: gzip
-        Actual:   实际 Content-Encoding=（未启用 gzip）
-[FAIL] GET /v1/assets (gzip) 应返回 Content-Encoding: gzip
+        Actual:   gzip
+[PASS] GET /v1/assets (gzip) 应返回 Content-Encoding: gzip
         Expected: gzip
-        Actual:   实际 Content-Encoding=（未启用 gzip）
-[FAIL] GET /app.js 应有 Cache-Control
+        Actual:   gzip
+[PASS] GET /app.js 应有 Cache-Control
         Expected: present
-        Actual:   缺失（nginx.conf 未配置 expires / add_header Cache-Control）
-[FAIL] GET /index.html 应 no-cache
+        Actual:   public, max-age=86400
+[PASS] GET /index.html 应 no-cache
         Expected: no-cache
-        Actual:   实际 Cache-Control=（未配置，HTML 可被缓存导致更新不生效）
-[FAIL] nginx.conf 应配置 expires / Cache-Control
+        Actual:   no-cache, no-store, must-revalidate
+[PASS] nginx.conf 应配置 expires / Cache-Control
         Expected: expires|Cache-Control
-        Actual:   not found（无任何缓存策略）
+        Actual:   found
 [PASS] docker compose ps 应返回容器列表
         Expected: non-empty
         Actual:   7 容器
@@ -196,8 +211,14 @@ DeployDir: d:\Code\TeamHarness\deploy
 [PASS] frontend.Dockerfile 应拷贝 app.js
         Expected: COPY frontend/app.js
         Actual:   found
-[PASS] nginx 容器内应有 index.html / app.js / services/
+[PASS] frontend.Dockerfile 应拷贝 vendor/ 目录
+        Expected: COPY frontend/vendor/
+        Actual:   found
+[PASS] nginx 容器内应有 index.html / app.js / services/ / vendor/
         Expected: all present
+        Actual:   found
+[PASS] nginx 容器内 vendor/ 应有 vue / element-plus 资源
+        Expected: vue + element-plus
         Actual:   found
 [PASS] nginx 容器内 services/ 应有 api.js / utils.js
         Expected: api.js + utils.js
@@ -208,27 +229,24 @@ DeployDir: d:\Code\TeamHarness\deploy
 [PASS] docker-compose nginx 应映射 8080:80
         Expected: 8080:80
         Actual:   found
-[FAIL] 应只暴露 8080（无多余端口）
+[PASS] 应只暴露 8080（无多余端口）
         Expected: only 8080
-        Actual:   额外暴露: 5432:5432 (POSTGRES_PORT), 6333:6333 (QDRANT_PORT), 3000:3000 (GITEA_PORT), 2222:2222 (GITEA_SSH_PORT)（生产环境应移除 postgres/qdrant/gitea 端口映射）
-[PASS] CDN 可达: https://unpkg.com/vue@3.4.21/dist/vue.global.prod.js
-        Expected: 200
-        Actual:   200
-[PASS] CDN 可达: https://unpkg.com/element-plus@2.6.3/dist/index.css
-        Expected: 200
-        Actual:   200
-[PASS] CDN 可达: https://unpkg.com/element-plus@2.6.3/dist/index.full.min.js
-        Expected: 200
-        Actual:   200
-[PASS] CDN 可达: https://unpkg.com/@element-plus/icons-vue@2.3.1/dist/index.iife.min.js
-        Expected: 200
-        Actual:   200
-[PASS] HTML 应引用 CDN: https://unpkg.com/vue@3.4.21
-        Expected: referenced
+        Actual:   ok
+[PASS] HTML 应引用本地 vendor/ 资源（Vue/Element Plus 已本地化）
+        Expected: >=3 vendor refs
+        Actual:   4 个
+[PASS] vendor 资源 '/vendor/element-plus.css' Content-Type 应为 text/css
+        Expected: contains 'text/css'
         Actual:   found
-[PASS] HTML 应引用 CDN: https://unpkg.com/element-plus@2.6.3
-        Expected: referenced
+[PASS] vendor 资源 '/vendor/element-plus.full.min.js' Content-Type 应为 javascript
+        Expected: contains 'javascript'
         Actual:   found
-[PASS] HTML 应引用 CDN: https://unpkg.com/@element-plus/icons-vue@2.3.1
-        Expected: referenced
+[PASS] vendor 资源 '/vendor/element-plus-icons-vue.iife.min.js' Content-Type 应为 javascript
+        Expected: contains 'javascript'
         Actual:   found
+[PASS] vendor 资源 '/vendor/vue.global.prod.js' Content-Type 应为 javascript
+        Expected: contains 'javascript'
+        Actual:   found
+[PASS] HTML 不应引用外网资源（内网部署就绪）
+        Expected: 0 external refs
+        Actual:   ok

@@ -50,6 +50,11 @@ SOFTWARE_FINGERPRINTS: dict[str, dict] = {
         "rules": ["~/.trae-cn/rules/"],
         "memory": "~/.trae-cn/memory/",
         "provider": "TraeAdapter",
+        "mcp_config": {
+            "config_path": "~/.trae-cn/mcp.json",
+            "format": "json_mcp_servers",
+            "server_key": "teamharness",
+        },
     },
     "claude_code": {
         "detect": {
@@ -60,6 +65,11 @@ SOFTWARE_FINGERPRINTS: dict[str, dict] = {
         "rules": ["CLAUDE.md", "~/.claude/rules/"],
         "memory": "~/.claude/memory/",
         "provider": "ClaudeCodeAdapter",
+        "mcp_config": {
+            "config_path": "~/.claude/claude_desktop_config.json",
+            "format": "json_mcp_servers",
+            "server_key": "teamharness",
+        },
     },
     "codex": {
         "detect": {
@@ -70,6 +80,8 @@ SOFTWARE_FINGERPRINTS: dict[str, dict] = {
         "rules": ["~/.codex/config.toml"],
         "memory": "~/.codex/memory/",
         "provider": "CodexAdapter",
+        # codex 用 TOML 配置，暂不支持自动写入 MCP
+        "mcp_config": None,
     },
     "cursor": {
         "detect": {
@@ -80,6 +92,11 @@ SOFTWARE_FINGERPRINTS: dict[str, dict] = {
         "rules": [".cursorrules", ".cursor/rules/"],
         "memory": "~/.cursor/memory/",
         "provider": "CursorAdapter",
+        "mcp_config": {
+            "config_path": "~/.cursor/mcp.json",
+            "format": "json_mcp_servers",
+            "server_key": "teamharness",
+        },
     },
     "aider": {
         "detect": {
@@ -90,6 +107,8 @@ SOFTWARE_FINGERPRINTS: dict[str, dict] = {
         "rules": [".aider.conf.yml"],
         "memory": None,
         "provider": "AiderAdapter",
+        # aider 是 CLI 工具，不支持 MCP 协议
+        "mcp_config": None,
     },
     "windsurf": {
         "detect": {
@@ -100,6 +119,11 @@ SOFTWARE_FINGERPRINTS: dict[str, dict] = {
         "rules": [".windsurfrules"],
         "memory": "~/.codeium/windsurf/memory/",
         "provider": "WindsurfAdapter",
+        "mcp_config": {
+            "config_path": "~/.codeium/windsurf/mcp_config.json",
+            "format": "json_mcp_servers",
+            "server_key": "teamharness",
+        },
     },
 }
 

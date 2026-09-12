@@ -34,11 +34,18 @@ dev = [
     "pytest-asyncio>=0.23",
     "aiosqlite>=0.20",      # 测试用 SQLite 异步驱动
     "pytest-cov>=4.1",
+    "pytest-testmon>=2.1",  # 增量测试：基于 coverage 追踪代码→测试映射，跳过未改动代码的测试
 ]
 # 可选：PGVector 后端（与 PG 同库）
 pgvector = ["pgvector>=0.2.5"]
 # 可选：libgit2 本地仓库 Provider
 libgit2 = ["pygit2>=1.14"]
+# 可选：Windows 桌面端（系统托盘 GUI + 内嵌服务）
+tray = [
+    "pystray>=0.19",
+    "pillow>=10.0",
+    "pyinstaller>=6.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -9,14 +9,19 @@ from pathlib import Path
 
 import pytest
 
-from server.distill_team.promotion.adapters.base import RuleEntry
+from server.distill_team.promotion.adapters.base import MemoryLayout, RuleEntry
 from server.distill_team.promotion.adapters.trae import TraeAdapter
+from server.distill_team.promotion.graph import GraphRegistry
 from server.distill_team.promotion.models import (
+    GraphNode,
+    GraphRelation,
+    GraphRelationType,
     PromotionLayer,
     PromotionState,
     PromotionStatus,
     RetestResult,
     RetestStrategy,
+    ScenarioEntry,
 )
 from server.distill_team.promotion.retest import (
     RetestRunner,
@@ -24,6 +29,7 @@ from server.distill_team.promotion.retest import (
     retest_rule,
     select_strategy,
 )
+from server.distill_team.promotion.scenarios import ScenarioStore
 
 
 # ---------------------------------------------------------------------------
@@ -422,4 +428,179 @@ class TestRetestCircuitBreaker:
         for _ in range(10):
             runner.run(rule, state)
         assert state.retest_count == 0
+
+
+# ---------------------------------------------------------------------------
+# 阶段2：场景聚合 + 语义判定
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def scenario_layout(tmp_path: Path) -> MemoryLayout:
+    return MemoryLayout(
+        project_rules_dir=tmp_path / "project_rules",
+        global_rules_dir=tmp_path / "global_rules",
+        user_profile_path=tmp_path / "profile.md",
+        archive_path=tmp_path / "archive.md",
+        graph_path=tmp_path / "graph.md",
+        scenarios_path=tmp_path / "scenarios.jsonl",
+        cross_project_root=tmp_path / "cross",
+    )
+
+
+def _mock_embed(text: str) -> list[float]:
+    """确定性 mock embedding：关键词 one-hot 向量。"""
+    keywords = ["database", "session", "close", "redis", "cache", "config"]
+    return [1.0 if kw in text.lower() else 0.0 for kw in keywords]
+
+
+class TestScenarioAggregation:
+    """场景聚合模式：RetestRunner 从 ScenarioStore 获取回测案例。"""
+
+    def test_scenario_store_used_when_available(self, scenario_layout: MemoryLayout):
+        """有 scenario_store 且有场景时，用场景而非 source_case_ids。"""
+        store = ScenarioStore(scenario_layout, GraphRegistry(scenario_layout))
+        store.add_scenario(ScenarioEntry(
+            scenario_id=store.get_next_id(),
+            rule_id="R001",
+            trigger_context="close database session after use",
+            expected_behavior="",
+        ))
+
+        rule = _make_rule(rule_id="R001", content="close database session")
+        state = PromotionState(
+            current_layer=PromotionLayer.PROJECT,
+            source_case_ids=["redis cache pattern mismatch"],
+        )
+        runner = RetestRunner(TraeAdapter(), scenario_store=store)
+        outcome = runner.run(rule, state)
+        assert outcome.result == RetestResult.ALL_PASS
+        assert outcome.total_count == 1
+
+    def test_fallback_to_source_case_ids_when_store_empty(
+        self, scenario_layout: MemoryLayout
+    ):
+        """scenario_store 无场景时降级到 source_case_ids。"""
+        store = ScenarioStore(scenario_layout, GraphRegistry(scenario_layout))
+
+        rule = _make_rule(rule_id="R001", content="close database session")
+        state = PromotionState(
+            current_layer=PromotionLayer.PROJECT,
+            source_case_ids=["close database session"],
+        )
+        runner = RetestRunner(TraeAdapter(), scenario_store=store)
+        outcome = runner.run(rule, state)
+        assert outcome.result == RetestResult.ALL_PASS
+        assert outcome.total_count == 1
+
+    def test_fallback_without_scenario_store(self):
+        """无 scenario_store 时直接用 source_case_ids（向后兼容）。"""
+        rule = _make_rule(content="close database session")
+        state = PromotionState(
+            current_layer=PromotionLayer.PROJECT,
+            source_case_ids=["close database session"],
+        )
+        runner = RetestRunner(TraeAdapter())
+        outcome = runner.run(rule, state)
+        assert outcome.result == RetestResult.ALL_PASS
+
+    def test_inherited_scenarios_in_retest(self, scenario_layout: MemoryLayout):
+        """有 COVERS 关系时，回测用继承的子规则场景。"""
+        store = ScenarioStore(scenario_layout, GraphRegistry(scenario_layout))
+        graph = store._graph
+
+        for nid in ("R001", "r1"):
+            graph.register_node(GraphNode(
+                node_id=nid, node_type="rule", name=nid, location="",
+            ))
+        graph.add_relation(GraphRelation(
+            source_id="R001", target_id="r1",
+            relation_type=GraphRelationType.COVERS,
+        ))
+
+        store.add_scenario(ScenarioEntry(
+            scenario_id=store.get_next_id(),
+            rule_id="r1",
+            trigger_context="close database session",
+            expected_behavior="",
+        ))
+
+        rule = _make_rule(rule_id="R001", content="close database session")
+        state = PromotionState(current_layer=PromotionLayer.PROJECT)
+        runner = RetestRunner(TraeAdapter(), scenario_store=store)
+        outcome = runner.run(rule, state)
+        assert outcome.result == RetestResult.ALL_PASS
+        assert outcome.total_count == 1
+
+
+class TestSemanticRetest:
+    """语义判定模式：RetestRunner 用 embedding 余弦相似度替代字面匹配。"""
+
+    def test_semantic_all_pass(self, scenario_layout: MemoryLayout):
+        """规则和案例 embedding 相似度高 → ALL_PASS。"""
+        store = ScenarioStore(scenario_layout, GraphRegistry(scenario_layout))
+        store.add_scenario(ScenarioEntry(
+            scenario_id=store.get_next_id(),
+            rule_id="R001",
+            trigger_context="remember to close database session",
+            expected_behavior="",
+        ))
+
+        rule = _make_rule(rule_id="R001", content="always close database session")
+        state = PromotionState(current_layer=PromotionLayer.PROJECT)
+        runner = RetestRunner(
+            TraeAdapter(),
+            scenario_store=store,
+            embedding_func=_mock_embed,
+        )
+        outcome = runner.run(rule, state)
+        assert outcome.result == RetestResult.ALL_PASS
+
+    def test_semantic_all_fail(self, scenario_layout: MemoryLayout):
+        """规则和案例 embedding 相似度低 → ALL_FAIL。"""
+        store = ScenarioStore(scenario_layout, GraphRegistry(scenario_layout))
+        store.add_scenario(ScenarioEntry(
+            scenario_id=store.get_next_id(),
+            rule_id="R001",
+            trigger_context="redis cache configuration",
+            expected_behavior="",
+        ))
+
+        rule = _make_rule(rule_id="R001", content="close database session")
+        state = PromotionState(current_layer=PromotionLayer.PROJECT)
+        runner = RetestRunner(
+            TraeAdapter(),
+            scenario_store=store,
+            embedding_func=_mock_embed,
+        )
+        outcome = runner.run(rule, state)
+        assert outcome.result == RetestResult.ALL_FAIL
+
+    def test_semantic_partial_pass(self, scenario_layout: MemoryLayout):
+        """部分场景相似度高，部分低 → PARTIAL_PASS。"""
+        store = ScenarioStore(scenario_layout, GraphRegistry(scenario_layout))
+        store.add_scenario(ScenarioEntry(
+            scenario_id=store.get_next_id(),
+            rule_id="R001",
+            trigger_context="close database session properly",
+            expected_behavior="",
+        ))
+        store.add_scenario(ScenarioEntry(
+            scenario_id=store.get_next_id(),
+            rule_id="R001",
+            trigger_context="redis cache configuration",
+            expected_behavior="",
+        ))
+
+        rule = _make_rule(rule_id="R001", content="close database session")
+        state = PromotionState(current_layer=PromotionLayer.PROJECT)
+        runner = RetestRunner(
+            TraeAdapter(),
+            scenario_store=store,
+            embedding_func=_mock_embed,
+        )
+        outcome = runner.run(rule, state)
+        assert outcome.result == RetestResult.PARTIAL_PASS
+        assert outcome.pass_count == 1
+        assert outcome.total_count == 2
         assert state.status == PromotionStatus.PROMOTING

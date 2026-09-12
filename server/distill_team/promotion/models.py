@@ -126,6 +126,11 @@ class PromotionState:
     # 原始错误案例（用于回测，只验证当前提炼轮次的原始案例）
     source_case_ids: list[str] = field(default_factory=list)
 
+    # 血统标记：规则产出来源
+    # member = 成员独立产出；center = 中心提炼产出（高维规则）
+    # 中心产出的规则被子机采纳后，其场景标记 origin=center，聚类时不作为独立证据
+    origin: str = "member"
+
     # 归档信息
     archived: bool = False
     archive_id: str | None = None  # archive.md 中的经验 ID（如 E001）
@@ -182,6 +187,7 @@ class PromotionState:
             "last_retest_result": self.last_retest_result,
             "last_strategy": self.last_strategy,
             "source_case_ids": self.source_case_ids,
+            "origin": self.origin,
             "archived": self.archived,
             "archive_id": self.archive_id,
             "archived_at": self.archived_at.isoformat() if self.archived_at else None,
@@ -249,6 +255,73 @@ class TriggerFailureCase:
     fix_action: str  # 修补动作
 
 
+# ---------------------------------------------------------------------------
+# 场景测试集
+# ---------------------------------------------------------------------------
+
+
+class ScenarioSource(str):
+    """场景来源类型。"""
+
+    ERROR_CASE = "error_case"  # 错误案例（原始会话中的报错）
+    SESSION_EXCERPT = "session_excerpt"  # 会话片段（交互中的真实场景）
+    MANUAL_TEST = "manual_test"  # 手动构造的测试用例
+    INHERITED = "inherited"  # 从子规则继承而来（合并/升维时继承）
+
+
+@dataclass
+class ScenarioEntry:
+    """场景测试条目。
+
+    每条场景描述一个真实的触发上下文和预期行为，
+    用于回测高维规则是否覆盖所有子规则场景。
+    随子规则持久积累，子规则被合并/升维时场景继承到高维规则的回测池。
+    """
+
+    scenario_id: str  # 如 S0001
+    rule_id: str  # 所属规则 ID（如 R041）
+    trigger_context: str  # 触发上下文（原始会话片段 / 错误日志 / 代码场景）
+    expected_behavior: str  # 预期规则应给出的判定 / 动作
+    source_type: str = ScenarioSource.ERROR_CASE  # 场景来源
+    source_rule_id: str | None = None  # 继承来源的子规则 ID（INHERITED 时有值）
+    # 血统标记：场景来源（member / center）
+    # center = 中心产出被子机采纳后的回流副本，聚类时不作为独立证据
+    origin: str = "member"
+    created_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scenario_id": self.scenario_id,
+            "rule_id": self.rule_id,
+            "trigger_context": self.trigger_context,
+            "expected_behavior": self.expected_behavior,
+            "source_type": self.source_type,
+            "source_rule_id": self.source_rule_id,
+            "origin": self.origin,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+    @staticmethod
+    def from_dict(data: dict[str, Any]) -> ScenarioEntry:
+        created_raw = data.get("created_at")
+        created = None
+        if created_raw:
+            try:
+                created = datetime.fromisoformat(created_raw)
+            except (ValueError, TypeError):
+                pass
+        return ScenarioEntry(
+            scenario_id=data["scenario_id"],
+            rule_id=data["rule_id"],
+            trigger_context=data["trigger_context"],
+            expected_behavior=data["expected_behavior"],
+            source_type=data.get("source_type", ScenarioSource.ERROR_CASE),
+            source_rule_id=data.get("source_rule_id"),
+            origin=data.get("origin", "member"),
+            created_at=created,
+        )
+
+
 __all__ = [
     "ArchiveEntry",
     "CircuitBreakerLimits",
@@ -262,5 +335,7 @@ __all__ = [
     "PromotionStatus",
     "RetestResult",
     "RetestStrategy",
+    "ScenarioEntry",
+    "ScenarioSource",
     "TriggerFailureCase",
 ]

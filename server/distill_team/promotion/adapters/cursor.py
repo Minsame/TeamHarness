@@ -39,6 +39,7 @@ class CursorAdapter(CodingSoftwareAdapter):
             user_profile_path=global_rules / "cursor_global_rules.md",
             archive_path=global_rules / "archive.md",
             graph_path=global_rules / "graph.md",
+            scenarios_path=global_rules / "scenarios.jsonl",
             cross_project_root=home / ".cursor" / "projects",
             rules_file_ext=".mdc",
             supports_frontmatter=True,

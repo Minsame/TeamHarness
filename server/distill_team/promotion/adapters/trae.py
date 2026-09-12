@@ -53,6 +53,7 @@ class TraeAdapter(CodingSoftwareAdapter):
             user_profile_path=global_root / "memory" / "user_profile.md",
             archive_path=global_root / "meta" / "archive.md",
             graph_path=global_root / "meta" / "graph.md",
+            scenarios_path=global_root / "meta" / "scenarios.jsonl",
             cross_project_root=global_root / "memory" / "projects",
             rules_file_ext=".md",
             supports_frontmatter=True,

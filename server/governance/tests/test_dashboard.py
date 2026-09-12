@@ -251,3 +251,177 @@ class TestGovernanceDashboardEndpoint:
 
         resp = client.get("/v1/governance/dashboard")
         assert resp.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# HTTP 端点 GET /v1/governance/convergence（收敛性看板）
+# ---------------------------------------------------------------------------
+
+
+class TestGovernanceConvergenceEndpoint:
+    """GET /v1/governance/convergence HTTP 端点。
+
+    覆盖：
+    - happy path：注入服务后返回 200 + 收敛性快照
+    - 服务未注入 → 503
+    - 未注入依赖时返回 available=False（不抛异常）
+    """
+
+    def _build_app(self):
+        from fastapi import FastAPI
+
+        from server.governance.metrics import governance_router
+
+        app = FastAPI()
+        app.include_router(governance_router)
+        return app
+
+    def test_convergence_service_not_configured_returns_503(self, monkeypatch):
+        """服务未注入时 GET /v1/governance/convergence 返回 503。"""
+        from fastapi.testclient import TestClient
+
+        monkeypatch.setattr(
+            "server.governance.metrics._GOVERNANCE_CONVERGENCE", None
+        )
+        client = TestClient(self._build_app())
+        resp = client.get("/v1/governance/convergence")
+        assert resp.status_code == 503
+
+    def test_convergence_service_configured_returns_snapshot(self, monkeypatch):
+        """注入服务后返回 200 + 收敛性快照字段。"""
+        from fastapi.testclient import TestClient
+
+        from server.distill_team.promotion.dashboard_service import (
+            ConvergenceDashboardService,
+        )
+
+        # 未注入 graph/scenarios，应返回 available=False（不抛异常）
+        svc = ConvergenceDashboardService(graph=None, scenarios=None)
+        monkeypatch.setattr(
+            "server.governance.metrics._GOVERNANCE_CONVERGENCE", svc
+        )
+        client = TestClient(self._build_app())
+        resp = client.get("/v1/governance/convergence")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is False
+        assert data["rule_count"] == 0
+        assert data["scenario_count"] == 0
+        assert data["converged"] is None
+
+    def test_convergence_service_with_real_metrics(self, monkeypatch, tmp_path):
+        """注入完整 ConvergenceDashboardService 后返回真实指标。"""
+        from fastapi.testclient import TestClient
+
+        from server.distill_team.promotion.adapters.base import MemoryLayout
+        from server.distill_team.promotion.dashboard_service import (
+            ConvergenceDashboardService,
+        )
+        from server.distill_team.promotion.graph import GraphRegistry
+        from server.distill_team.promotion.models import (
+            GraphNode,
+            ScenarioEntry,
+        )
+        from server.distill_team.promotion.scenarios import ScenarioStore
+
+        layout = MemoryLayout(
+            project_rules_dir=tmp_path / "project_rules",
+            global_rules_dir=tmp_path / "global_rules",
+            user_profile_path=tmp_path / "profile.md",
+            archive_path=tmp_path / "archive.md",
+            graph_path=tmp_path / "graph.md",
+            scenarios_path=tmp_path / "scenarios.jsonl",
+            cross_project_root=tmp_path / "cross",
+        )
+        graph = GraphRegistry(layout)
+        scenarios = ScenarioStore(layout, graph)
+
+        # 注册 2 个规则 + 3 个场景
+        for rid in ("R001", "R002"):
+            graph.register_node(GraphNode(
+                node_id=rid,
+                node_type="rule",
+                name=rid,
+                location="",
+            ))
+        for i in range(3):
+            scenarios.add_scenario(ScenarioEntry(
+                scenario_id=scenarios.get_next_id(),
+                rule_id="R001",
+                trigger_context=f"case {i}",
+                expected_behavior="",
+            ))
+
+        svc = ConvergenceDashboardService(graph=graph, scenarios=scenarios)
+        monkeypatch.setattr(
+            "server.governance.metrics._GOVERNANCE_CONVERGENCE", svc
+        )
+        client = TestClient(self._build_app())
+        resp = client.get("/v1/governance/convergence")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["rule_count"] == 2
+        assert data["scenario_count"] == 3
+        assert data["avg_scenarios_per_rule"] == 1.5
+        assert data["converged"] is None  # 单次快照无法判断收敛
+
+
+# ---------------------------------------------------------------------------
+# DashboardService.convergence_provider 集成测试
+# ---------------------------------------------------------------------------
+
+
+class TestDashboardConvergenceIntegration:
+    """DashboardService 的 convergence_provider 集成。"""
+
+    def test_dashboard_without_convergence_provider(
+        self, database, archive_root
+    ):
+        """未注入 convergence_provider → convergence 字段为 None。"""
+        svc = DashboardService(database, archive_root=archive_root)
+        data = svc.get_dashboard()
+        assert data.convergence is None
+
+        d = data.to_dict()
+        assert d["convergence"] is None
+
+    def test_dashboard_with_convergence_provider(
+        self, database, archive_root
+    ):
+        """注入 convergence_provider → convergence 字段为 dict。"""
+        def provider():
+            return {
+                "available": True,
+                "rule_count": 5,
+                "scenario_count": 10,
+                "avg_scenarios_per_rule": 2.0,
+            }
+
+        svc = DashboardService(
+            database,
+            archive_root=archive_root,
+            convergence_provider=provider,
+        )
+        data = svc.get_dashboard()
+        assert data.convergence is not None
+        assert data.convergence["available"] is True
+        assert data.convergence["rule_count"] == 5
+        assert data.convergence["scenario_count"] == 10
+
+    def test_dashboard_with_failing_provider_returns_error_dict(
+        self, database, archive_root
+    ):
+        """provider 抛异常 → convergence 字段返回 {available:False, error:...}。"""
+        def failing_provider():
+            raise RuntimeError("test failure")
+
+        svc = DashboardService(
+            database,
+            archive_root=archive_root,
+            convergence_provider=failing_provider,
+        )
+        data = svc.get_dashboard()
+        assert data.convergence is not None
+        assert data.convergence["available"] is False
+        assert "test failure" in data.convergence["error"]

@@ -42,9 +42,11 @@ from server.distill_team.promotion.models import (
     PromotionState,
     PromotionStatus,
     RetestResult,
+    ScenarioEntry,
 )
 from server.distill_team.promotion.promote import PromotionManager, PromotionResult
 from server.distill_team.promotion.retest import RetestOutcome, RetestRunner
+from server.distill_team.promotion.scenarios import ScenarioStore
 
 logger = logging.getLogger(__name__)
 
@@ -139,10 +141,11 @@ class PromotionOrchestrator:
 
         # 初始化子模块
         self._dedup = DedupChecker(adapter)
-        self._retest = RetestRunner(adapter)
         self._promote = PromotionManager(adapter)
         self._archive = ArchiveManager(layout)
         self._graph = GraphRegistry(layout)
+        self._scenarios = ScenarioStore(layout, self._graph)
+        self._retest = RetestRunner(adapter, scenario_store=self._scenarios)
         self._cross_project = CrossProjectPromoter(adapter, self._graph, self._archive)
         self._cascade = CascadeUpdater(self._graph)
 
@@ -157,6 +160,10 @@ class PromotionOrchestrator:
     @property
     def archive(self) -> ArchiveManager:
         return self._archive
+
+    @property
+    def scenarios(self) -> ScenarioStore:
+        return self._scenarios
 
     # ------------------------------------------------------------------
     # 核心编排：完整升维流程
@@ -206,6 +213,10 @@ class PromotionOrchestrator:
         )
 
         outcome = PromotionOutcome(rule_id=rule.rule_id, state=state)
+
+        # 写入场景测试集（持久积累，不随提炼轮次丢失）
+        if source_cases:
+            self._scenarios.add_scenarios_from_cases(rule.rule_id, source_cases)
 
         try:
             current_rule = rule

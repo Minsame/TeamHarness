@@ -264,6 +264,8 @@ class DashboardData:
     recall_hit_rates: list[ModuleRecallHitRate] = field(default_factory=list)
     adoption_rates: list[dict[str, Any]] = field(default_factory=list)
     repo_size_alerts: list[DashboardAlert] = field(default_factory=list)
+    # 收敛性看板（提炼循环健康度，未注入时为 None）
+    convergence: dict[str, Any] | None = None
     generated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -274,6 +276,7 @@ class DashboardData:
             "recall_hit_rates": [r.to_dict() for r in self.recall_hit_rates],
             "adoption_rates": list(self.adoption_rates),
             "repo_size_alerts": [a.to_dict() for a in self.repo_size_alerts],
+            "convergence": self.convergence,
             "generated_at": self.generated_at,
         }
 

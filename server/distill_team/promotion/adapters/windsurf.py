@@ -40,6 +40,7 @@ class WindsurfAdapter(CodingSoftwareAdapter):
             user_profile_path=global_rules / "windsurf_global_rules.md",
             archive_path=global_rules / "archive.md",
             graph_path=global_rules / "graph.md",
+            scenarios_path=global_rules / "scenarios.jsonl",
             cross_project_root=home / ".codeium" / "windsurf" / "projects",
             rules_file_ext=".md",
             supports_frontmatter=True,

@@ -1,7 +1,7 @@
 """成员 AI 通信模块（服务端）。
 
 提供 /v1/comm/* 端点，作为 central 拓扑下的消息中转与状态查询层。
-对应 spec `.trae/specs/add-shadow-comm-module/spec.md` 中设计但未实现的服务端端点。
+对应 spec `.trae/specs/add-shadow-comm-module/spec.md` 的服务端端点（已实现）。
 
 端点：
 - GET  /v1/comm/peers              列出 peer（含在线状态 + 标签）

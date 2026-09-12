@@ -19,8 +19,6 @@
 #
 # 数据卷：postgres / gitea / qdrant / 服务日志均挂持久卷，便于升级与备份。
 
-version: "3.9"
-
 x-teamharness-env: &teamharness-env
   TEAMHARNESS_DEPLOY_MODE: docker-compose
   TEAMHARNESS_IN_DOCKER: "true"

@@ -42,6 +42,7 @@ class ClaudeCodeAdapter(CodingSoftwareAdapter):
             user_profile_path=home / ".claude" / "CLAUDE.md",
             archive_path=global_rules / "archive.md",
             graph_path=global_rules / "graph.md",
+            scenarios_path=global_rules / "scenarios.jsonl",
             cross_project_root=home / ".claude" / "projects",
             rules_file_ext=".md",
             supports_frontmatter=True,

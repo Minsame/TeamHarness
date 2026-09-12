@@ -152,30 +152,39 @@ class AllInOneRuntime:
         """初始化内嵌向量后端。
 
         sqlite-vec 是 SQLite 扩展，提供 KNN 向量检索能力，替代 PGVector / Qdrant。
-        若运行环境未安装 sqlite-vec，降级为纯 SQLite（仅存 embedding 二进制，
-        不提供 KNN 检索，召回退化为 BM25 关键词检索）。
+        若运行环境未安装 sqlite-vec 或扩展加载失败，降级为纯 SQLite
+        （仅存 embedding 二进制，不提供 KNN 检索，召回退化为 BM25 关键词检索）。
         """
         try:
             import sqlite_vec  # type: ignore[import-not-found]
-
-            conn = self.sqlite_conn
-            try:
-                # sqlite-vec 0.1.x: db = sqlite_vec.load(conn)
-                db = sqlite_vec.load(conn)
-                # 注入 vector0 / vec0 虚拟表模块
-                conn.enable_load_extension(True)
-            except AttributeError:
-                # 较新版本通过 loadable_extension 路径加载
-                db = None
-            self.vector_backend = _SqliteVecBackend(conn, db)
-            # 创建向量虚拟表（dim 默认 1536，与 OpenAI text-embedding-3-small 对齐）
-            self.vector_backend.ensure_table("asset_embedding", dim=1536)
-            logger.info("向量后端就绪: sqlite-vec（KNN 检索可用）")
         except ImportError:
             self.vector_backend = _PureSqliteBackend(self.sqlite_conn)
             self.vector_backend.ensure_table("asset_embedding", dim=1536)
             logger.warning(
                 "sqlite-vec 未安装，降级为纯 SQLite 向量存储（无 KNN，召回走 BM25）"
+            )
+            return
+
+        conn = self.sqlite_conn
+        try:
+            # sqlite_vec.load() 内部直接调 conn.load_extension()，
+            # 依赖调用方先启用扩展加载（顺序不能颠倒，否则 SQLite 报 not authorized）
+            if hasattr(conn, "enable_load_extension"):
+                conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            if hasattr(conn, "enable_load_extension"):
+                conn.enable_load_extension(False)
+            self.vector_backend = _SqliteVecBackend(conn, None)
+            # 创建向量虚拟表（dim 默认 1536，与 OpenAI text-embedding-3-small 对齐）
+            self.vector_backend.ensure_table("asset_embedding", dim=1536)
+            logger.info("向量后端就绪: sqlite-vec（KNN 检索可用）")
+        except Exception as exc:
+            # 扩展加载失败（not authorized / DLL 缺失 / vec0 模块不可用）→ 降级
+            self.vector_backend = _PureSqliteBackend(self.sqlite_conn)
+            self.vector_backend.ensure_table("asset_embedding", dim=1536)
+            logger.warning(
+                "sqlite-vec 加载失败（%s），降级为纯 SQLite 向量存储（无 KNN，召回走 BM25）",
+                exc,
             )
 
     # ---- Git Provider（libgit2/pygit2） ----

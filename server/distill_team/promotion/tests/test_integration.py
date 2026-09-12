@@ -44,6 +44,7 @@ def make_layout(base: Path) -> MemoryLayout:
         user_profile_path=trae_cn / "memory" / "user_profile.md",
         archive_path=trae_cn / "rules" / "archive.md",
         graph_path=trae_cn / "rules" / "graph.md",
+        scenarios_path=trae_cn / "rules" / "scenarios.jsonl",
         cross_project_root=trae_cn / "memory" / "projects",
         rules_file_ext=".md",
         supports_frontmatter=True,

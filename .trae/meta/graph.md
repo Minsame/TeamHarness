@@ -9,6 +9,10 @@
 
 ### 项目规则节点
 
+> **下钻协议**（2026-09-09 起）：每条规则的完整版存于 `.trae/meta/rules-full/<节点ID>.md`
+> （如 R036 → `rules-full/R036.md`），下钻只读该单文件，勿全量读入 rules-full.md 索引。
+> 技术栈规则完整版在全局 `~/.trae-cn/rules/`，项目内不下钻。
+
 | 节点ID | 名称 | 分类 | gotchas.md 位置 | 全局图谱登记 | 状态 |
 |--------|------|------|----------------|-------------|------|
 | R036 | 测试注入路径与生产注入路径一致性 | API 设计 | §API 设计 → 测试注入路径与生产注入路径一致性 | 是（项目级） | 活跃 |
@@ -21,20 +25,22 @@
 | R047 | 登录态异步校验与浏览器导航集成 | 前端安全与健壮性 | §前端安全与健壮性 → 登录态异步校验与浏览器导航集成 | 是（项目级） | 活跃 |
 | R048 | 资产同步与代码审查门禁 | 工程流程治理 | §工程流程治理 → 资产同步与代码审查门禁 | 是（项目级） | 活跃 |
 | R049 | Gitea 分支保护 | 工程流程治理 | §工程流程治理 → Gitea 分支保护 | 是（项目级） | 活跃 |
+| R050 | 日常迭代用 pytest-testmon 增量测试 | 测试策略 | §测试策略 → 日常迭代用 pytest-testmon 增量测试 | 是（项目级 + 全局 pytest-rules.md 已同步 2026-08-27） | 活跃 |
 
 ### 关联的全局规则节点
 
 > 以下全局规则源自 TeamHarness 项目，已迁移至全局规则文件，但与本项目代码强相关。
 > 2026-08-19 起核心高频规则（fastapi/db/pytest/python）已复制到项目级 `.trae/rules/`，TRAE 自动加载；browser/terminal 留全局按需读取。
+> 2026-08-31 起项目级技术栈副本已删除（全面分层，用户确认）：与全局逐字节相同的 4 个文件属纯重复；技术栈规则统一走全局按需读取。规则全文档案：`.trae/meta/rules-full.md`（断言版 gotchas.md 对应的完整版，按需下钻）。
 
 | 全局节点ID | 名称 | 全局位置 | 项目级副本位置 | 与项目的关系 |
 |-----------|------|---------|--------------|------------|
-| R025 | 服务类 ↔ HTTP 路由注册一致性（契约三件套）| rules/fastapi-rules.md | `.trae/rules/fastapi-rules.md`（自动加载）| 源自 TeamHarness 多 Agent 协作，适用于本项目所有 FastAPI 路由注册场景 |
-| R028 | 参数传递完整性（注入 + 透传 + 契约同步）| rules/python-rules.md | `.trae/rules/python-rules.md`（自动加载）| 源自 TeamHarness 多 Agent 协作，与 R036 互补（R036 管注入路径，R028 管参数传递）|
-| R031 | import 语句不支持条件表达式 | rules/python-rules.md | `.trae/rules/python-rules.md`（自动加载）| 源自 TeamHarness 多 Agent 协作 |
-| R035 | 冷启动期功能容错 | rules/python-rules.md | `.trae/rules/python-rules.md`（自动加载）| 源自 TeamHarness 多 Agent 协作，适用于本项目的聚类 / 召回模块 |
-| R037 | 配置文件路由表 ↔ 代码 router 一致性校验 | rules/fastapi-rules.md | `.trae/rules/fastapi-rules.md`（自动加载）| 源自 TeamHarness，适用于本项目 nginx + FastAPI 架构 |
-| R038 | 测试 DB 后端必须覆盖生产 DB 驱动与特性 | rules/db-rules.md | `.trae/rules/db-rules.md`（自动加载）| 适用于本项目 SQLite 测试 + PG 生产架构 |
+| R025 | 服务类 ↔ HTTP 路由注册一致性（契约三件套）| rules/fastapi-rules.md | 已移除（2026-08-31 全面分层）| 源自 TeamHarness 多 Agent 协作，适用于本项目所有 FastAPI 路由注册场景 |
+| R028 | 参数传递完整性（注入 + 透传 + 契约同步）| rules/python-rules.md | 已移除（2026-08-31 全面分层）| 源自 TeamHarness 多 Agent 协作，与 R036 互补（R036 管注入路径，R028 管参数传递）|
+| R031 | import 语句不支持条件表达式 | rules/python-rules.md | 已移除（2026-08-31 全面分层）| 源自 TeamHarness 多 Agent 协作 |
+| R035 | 冷启动期功能容错 | rules/python-rules.md | 已移除（2026-08-31 全面分层）| 源自 TeamHarness 多 Agent 协作，适用于本项目的聚类 / 召回模块 |
+| R037 | 配置文件路由表 ↔ 代码 router 一致性校验 | rules/fastapi-rules.md | 已移除（2026-08-31 全面分层）| 源自 TeamHarness，适用于本项目 nginx + FastAPI 架构 |
+| R038 | 测试 DB 后端必须覆盖生产 DB 驱动与特性 | rules/db-rules.md | 已移除（2026-08-31 全面分层）| 适用于本项目 SQLite 测试 + PG 生产架构 |
 
 ## 关系
 
@@ -56,3 +62,6 @@
 | 2026-08-12 | 初始化项目级 graph.md，登记 R036（原有）+ R041-R049（从 project_memory.md 沉淀的 9 条项目特定规则）+ 6 条关联的全局规则节点 | R036, R041-R049 |
 | 2026-08-12 | 建立项目规则间关系：R036↔R028/R025 互补、R041↔R043 互补、R042→R043 前置、R044↔R047 互补、R046→R047 前置、R048↔R049 依赖/互补 | R036, R028, R025, R041-R049 |
 | 2026-08-19 | 按用户要求恢复 2026-08-07 设计（混合方案）：核心高频规则（fastapi/db/pytest/python）从全局复制到项目级 `.trae/rules/`，TRAE 自动加载；browser/terminal 留全局按需读取。在"关联的全局规则节点"表格加"项目级副本位置"列 | R025, R028, R031, R035, R037, R038 |
+| 2026-08-31 | 全面分层（用户确认，取代 2026-08-19 混合方案）：删除项目级 4 个技术栈规则副本（与全局逐字节相同，纯重复 27.3KB/会话）；gotchas.md 瘦身为断言版（10.7KB→约1.5KB，规则标题保留、细节下沉）；新建全文档案 `.trae/meta/rules-full.md` 并在此登记 | R025, R028, R031, R035, R037, R038, R036, R041-R049 |
+| 2026-08-31 | 新增 R050（pytest-testmon 增量测试）：断言版入 gotchas.md"测试策略"节，完整版入 rules-full.md；决策为规则而非 skill（单 flag 用法不够 skill 门槛）；理想位置全局 pytest-rules.md 因工作区外权限暂缓，待用户批准后同步 | R050 |
+| 2026-09-09 | rules-full.md 按条拆分（用户指出"下钻查看会全量读入"——单文件 41.8KB 下钻等于分层前自动加载 38KB，收益被完全抵消）：11 条项目规则各自独立为 `rules-full/<ID>.md`（约 1KB/条）；技术栈归档快照移至 `meta/archive/techstack-rules-20260831.md`（仅回滚用）；rules-full.md 重写为索引；gotchas.md 断言版每条加 Rxxx ID 前缀（下钻路径自包含，零查表）；R050 已同步全局 pytest-rules.md | R036, R041-R050 |

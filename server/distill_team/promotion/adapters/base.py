@@ -35,6 +35,8 @@ class MemoryLayout:
     archive_path: Path
     # 图谱索引路径（graph.md）
     graph_path: Path
+    # 场景测试集路径（scenarios.jsonl，随子规则持久积累）
+    scenarios_path: Path
     # 跨项目记忆扫描根路径（用于跨项目再升维）
     cross_project_root: Path
     # 规则文件扩展名（如 .md / .mdc）
@@ -57,6 +59,7 @@ class MemoryLayout:
             self.user_profile_path,
             self.archive_path,
             self.graph_path,
+            self.scenarios_path,
         ):
             f.parent.mkdir(parents=True, exist_ok=True)
 

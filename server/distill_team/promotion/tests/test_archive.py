@@ -28,6 +28,7 @@ def _make_layout(tmp_path: Path) -> MemoryLayout:
         user_profile_path=tmp_path / "profile.md",
         archive_path=tmp_path / "archive.md",
         graph_path=tmp_path / "graph.md",
+        scenarios_path=tmp_path / "scenarios.jsonl",
         cross_project_root=tmp_path / "cross",
         rules_file_ext=".md",
         supports_frontmatter=True,

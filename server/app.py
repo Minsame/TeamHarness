@@ -14,6 +14,7 @@ import argparse
 import logging
 import os
 import sys
+from pathlib import Path
 
 logger = logging.getLogger("server.app")
 
@@ -133,6 +134,44 @@ def _configure_services(role: str, db) -> None:
         _configure_distill_services(db)
 
 
+def _build_convergence_service():
+    """构造 ConvergenceDashboardService（可选）。
+
+    从环境变量读取 promotion 相关配置，构造 PromotionOrchestrator，
+    取其 graph + scenarios 构造 ConvergenceDashboardService。
+
+    依赖环境变量：
+    - CODING_SOFTWARE：编码软件（trae/cursor/claude_code/windsurf/cline，默认 trae）
+    - GIT_REPO_PATH：仓库根路径（默认当前目录）
+
+    构造失败时返回 None（governance 看板的 convergence 字段为 None，
+    /v1/governance/convergence 端点返回 503）。
+    """
+    try:
+        from pathlib import Path
+
+        from server.distill_team.promotion.dashboard_service import (
+            ConvergenceDashboardService,
+        )
+        from server.distill_team.promotion.manager import PromotionOrchestrator
+
+        software = os.environ.get("CODING_SOFTWARE", "trae").strip().lower() or None
+        repo_root = os.environ.get("GIT_REPO_PATH", ".").strip() or None
+        project_root = Path(repo_root) if repo_root else None
+
+        orchestrator = PromotionOrchestrator(
+            software=software,
+            project_root=project_root,
+        )
+        return ConvergenceDashboardService(
+            graph=orchestrator.graph,
+            scenarios=orchestrator.scenarios,
+        )
+    except Exception as exc:
+        logger.warning("ConvergenceDashboardService 构造失败（端点将返回 503）: %s", exc)
+        return None
+
+
 def _configure_asset_services(db) -> None:
     """注入 asset 角色的全部 Service（binding + governance + webhook）。"""
     # --- binding 域 ---
@@ -158,9 +197,23 @@ def _configure_asset_services(db) -> None:
         from server.governance.metrics import configure_governance, GovernanceMetrics
         from server.governance.dashboard import DashboardService
 
+        # 收敛性看板（可选注入：构造 PromotionOrchestrator 获取 graph + scenarios）
+        convergence_service = _build_convergence_service()
+
+        # 注入 dashboard 时绑定 convergence_provider（与独立端点共用同一 service）
+        dashboard_svc = DashboardService(
+            db,
+            convergence_provider=(
+                convergence_service.get_snapshot_dict
+                if convergence_service is not None
+                else None
+            ),
+        )
+
         configure_governance(
             GovernanceMetrics(db),
-            dashboard=DashboardService(db),
+            dashboard=dashboard_svc,
+            convergence=convergence_service,
         )
         logger.info("governance 服务注入完成")
     except Exception as exc:
@@ -384,6 +437,90 @@ class _MockLLMProvider:
 # FastAPI app 构建
 # ---------------------------------------------------------------------------
 
+def _resolve_frontend_dir():
+    """解析前端静态文件目录。
+
+    优先级：
+    1. 环境变量 TEAMHARNESS_FRONTEND_DIR（显式指定）
+    2. All-in-One / 单机模式：包内 frontend/ 目录（PyInstaller 打包后位于 _MEIPASS/frontend）
+    3. docker-compose 模式：不挂载（由 nginx 服务前端）
+
+    返回 Path | None：未配置时返回 None（不挂载前端）。
+    """
+    env_dir = os.environ.get("TEAMHARNESS_FRONTEND_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        if p.is_dir():
+            return p
+        logger.warning("TEAMHARNESS_FRONTEND_DIR 指定的目录不存在: %s", p)
+        return None
+
+    # 打包环境：PyInstaller _MEIPASS / sys._MEIPASS
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        p = Path(meipass) / "frontend"
+        if p.is_dir():
+            return p
+
+    # 开发环境：项目根目录下的 frontend/
+    # server/app.py 位于 <root>/server/app.py，前端在 <root>/frontend/
+    server_dir = Path(__file__).resolve().parent  # server/
+    root = server_dir.parent  # 项目根
+    p = root / "frontend"
+    if p.is_dir():
+        return p
+
+    return None
+
+
+def _mount_frontend(app, frontend_dir) -> None:
+    """挂载前端静态文件到根路径（同源部署，Vue SPA）。
+
+    路由策略：
+    - /v1/* / healthz / .well-known 等已注册的 API 路由优先
+    - 其余路径回退到前端静态文件
+    - /index.html 禁止缓存（确保前端更新即时生效）
+
+    实现方式：StaticFiles + catch-all 路由。
+    已注册的 API 路由优先级高于 StaticFiles mount。
+    """
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.responses import FileResponse
+
+    # 前端静态资源挂在 /static（vendor/ services/ 等），根路径返回 index.html
+    static_dir = frontend_dir
+    # 显式挂载子目录为静态资源（vendor / services）
+    for sub in ("vendor", "services"):
+        sub_path = static_dir / sub
+        if sub_path.is_dir():
+            app.mount(f"/{sub}", StaticFiles(directory=str(sub_path)), name=f"frontend-{sub}")
+
+    # 根路径返回 index.html
+    index_path = static_dir / "index.html"
+
+    @app.get("/", include_in_schema=False)
+    async def serve_index():
+        return FileResponse(
+            str(index_path),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
+    # 其余前端路径回退到 index.html（Vue Router history 模式）
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        # 已注册的 API 路由会优先匹配，这里只处理前端路径
+        candidate = static_dir / full_path
+        if candidate.is_file():
+            return FileResponse(str(candidate))
+        # 回退到 index.html
+        return FileResponse(
+            str(index_path),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
+    logger.info("前端静态文件挂载完成: %s", static_dir)
+
+
 def create_app(role: str):
     """创建 FastAPI app 并按 role 注册路由。"""
     from fastapi import FastAPI
@@ -417,6 +554,12 @@ def create_app(role: str):
     @app.get("/healthz")
     async def healthz():
         return {"status": "ok", "role": role}
+
+    # 挂载前端静态文件（同源部署：桌面 / All-in-One / 单机模式）
+    # docker-compose 模式下由 nginx 服务前端，不挂载
+    frontend_dir = _resolve_frontend_dir()
+    if frontend_dir is not None:
+        _mount_frontend(app, frontend_dir)
 
     logger.info("FastAPI app 创建完成 (role=%s)", role)
     return app

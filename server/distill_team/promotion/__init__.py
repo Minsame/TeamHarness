@@ -14,8 +14,10 @@ from server.distill_team.promotion.archive import ArchiveManager
 from server.distill_team.promotion.dedup import DedupChecker
 from server.distill_team.promotion.graph import GraphRegistry
 from server.distill_team.promotion.manager import PromotionOrchestrator
+from server.distill_team.promotion.models import ScenarioEntry, ScenarioSource
 from server.distill_team.promotion.promote import PromotionManager
 from server.distill_team.promotion.retest import RetestRunner
+from server.distill_team.promotion.scenarios import ScenarioStore
 
 __all__ = [
     "ArchiveManager",
@@ -24,4 +26,7 @@ __all__ = [
     "PromotionManager",
     "PromotionOrchestrator",
     "RetestRunner",
+    "ScenarioEntry",
+    "ScenarioSource",
+    "ScenarioStore",
 ]

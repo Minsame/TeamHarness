@@ -1,28 +1,29 @@
 """回测验证模块（对应经验提炼流程.md 步骤4）。
 
 职责：
-- 对提炼后的规则用原始错误案例进行回测验证（只验证当前提炼轮次的原始案例，不做全量历史回测）
+- 对提炼后的规则用场景测试集进行回测验证
+  - 优先从 ScenarioStore 获取所有场景（含子规则继承，追溯 COVERS 关系）
+  - 无 ScenarioStore 或场景为空时降级到 state.source_case_ids（向后兼容）
+- 语义判定：有 embedding_func 时用余弦相似度替代字面匹配
 - 根据回测结果选择修正策略（策略判断决策树）
 - 应用策略修正规则（ADD_CONSTRAINT / SPLIT_RULE / CHANGE_ANGLE / RESTART）
 - 回测循环熔断检查（普通层级 4 次 / 顶层 8 次）
 
 对外契约：
-- retest_rule(rule, cases) → RetestResult：单次回测
+- retest_rule(rule, cases) → RetestResult：单次回测（字面匹配，模块级函数）
 - select_strategy(result, pass_count, total_count, *, was_merged) → RetestStrategy：策略决策树
 - apply_strategy(rule, strategy, cases) → RuleEntry：应用策略修正规则
-- RetestRunner(adapter).run(rule, state) → RetestOutcome：回测流程编排
-
-注：source_case_ids 在当前实现中直接作为案例文本用于回测。
-若上层将案例 ID 存入 source_case_ids，应在调用 run() 前解析为案例文本，
-或扩展 CodingSoftwareAdapter 提供案例拉取能力。
+- RetestRunner(adapter, scenario_store=..., embedding_func=...).run(rule, state) → RetestOutcome：回测流程编排
 """
 
 from __future__ import annotations
 
 import difflib
 import logging
+import math
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from server.distill_team.promotion.adapters.base import (
@@ -35,6 +36,7 @@ from server.distill_team.promotion.models import (
     RetestResult,
     RetestStrategy,
 )
+from server.distill_team.promotion.scenarios import ScenarioStore
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,10 @@ ADD_CONSTRAINT_KEYWORD_LIMIT = 5
 # 通过率 >= 此值 → 规则覆盖了核心场景但遗漏边界条件（ADD_CONSTRAINT）
 # 通过率 < 此值 → 规则能覆盖场景但抽象层级不对（CHANGE_ANGLE）
 ADD_CONSTRAINT_PASS_RATIO = 0.5
+
+# 语义相似度阈值：embedding 余弦相似度 >= 此值视为该场景通过
+# 高于字面匹配阈值（0.5），因为 embedding 语义相似度天然更高
+SEMANTIC_SIMILARITY_THRESHOLD = 0.75
 
 # 停用词表（用于关键词提取，过滤无意义的高频词）
 _STOP_WORDS = frozenset({
@@ -96,6 +102,21 @@ class RetestOutcome:
 # ---------------------------------------------------------------------------
 # 内部辅助函数
 # ---------------------------------------------------------------------------
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    """计算两个向量的余弦相似度。
+
+    任一向量为空或范数为 0 时返回 0.0。
+    """
+    if not vec_a or not vec_b:
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=False))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
 
 
 def _tokenize(text: str) -> list[str]:
@@ -296,8 +317,17 @@ def apply_strategy(
 class RetestRunner:
     """回测流程编排器。
 
+    支持两种回测模式：
+    - 场景聚合模式（scenario_store != None）：从 ScenarioStore 获取所有场景
+      （含子规则继承，追溯 COVERS 关系），用场景的 trigger_context 作为案例
+    - 降级模式（无 scenario_store 或场景为空）：用 state.source_case_ids
+
+    支持两种判定方式：
+    - 语义判定（embedding_func != None）：余弦相似度 >= SEMANTIC_SIMILARITY_THRESHOLD
+    - 字面判定（无 embedding_func）：关键词匹配 + difflib（现有行为）
+
     用法：
-        runner = RetestRunner(adapter)
+        runner = RetestRunner(adapter, scenario_store=store, embedding_func=embed_fn)
         outcome = runner.run(rule, state)
         if outcome.should_promote:
             # 进入升维
@@ -308,23 +338,75 @@ class RetestRunner:
             # 修正后重新回测（进入下一轮循环）
     """
 
-    def __init__(self, adapter: CodingSoftwareAdapter) -> None:
+    def __init__(
+        self,
+        adapter: CodingSoftwareAdapter,
+        *,
+        scenario_store: ScenarioStore | None = None,
+        embedding_func: Callable[[str], list[float]] | None = None,
+    ) -> None:
         self._adapter = adapter
+        self._scenario_store = scenario_store
+        self._embedding_func = embedding_func
+
+    # ------------------------------------------------------------------
+    # 案例获取
+    # ------------------------------------------------------------------
+
+    def _get_cases(self, rule: RuleEntry, state: PromotionState) -> list[str]:
+        """获取回测案例。
+
+        优先从 ScenarioStore 获取（含子规则继承），降级到 state.source_case_ids。
+        """
+        if self._scenario_store is not None:
+            scenarios = self._scenario_store.get_all_scenarios(rule.rule_id)
+            if scenarios:
+                return [s.trigger_context for s in scenarios]
+        return list(state.source_case_ids)
+
+    # ------------------------------------------------------------------
+    # 判定
+    # ------------------------------------------------------------------
+
+    def _count_passes(self, rule: RuleEntry, cases: list[str]) -> int:
+        """统计通过数。有 embedding_func 时用语义判定，否则字面匹配。"""
+        if self._embedding_func is not None:
+            return self._count_passes_semantic(rule, cases)
+        return _count_passes(rule, cases)
+
+    def _count_passes_semantic(self, rule: RuleEntry, cases: list[str]) -> int:
+        """语义判定：用 embedding 余弦相似度统计通过数。
+
+        规则文本和案例分别 embedding，余弦相似度 >= SEMANTIC_SIMILARITY_THRESHOLD 视为通过。
+        """
+        rule_text = rule.title + "\n" + rule.content
+        rule_vec = self._embedding_func(rule_text)  # type: ignore[misc]
+        pass_count = 0
+        for case in cases:
+            case_vec = self._embedding_func(case)  # type: ignore[misc]
+            sim = _cosine_similarity(rule_vec, case_vec)
+            if sim >= SEMANTIC_SIMILARITY_THRESHOLD:
+                pass_count += 1
+        return pass_count
+
+    # ------------------------------------------------------------------
+    # 回测流程
+    # ------------------------------------------------------------------
 
     def run(self, rule: RuleEntry, state: PromotionState) -> RetestOutcome:
         """执行回测流程。
 
-        1. 用 state.source_case_ids 拉取原始案例
-        2. 回测
+        1. 获取回测案例（场景聚合 or source_case_ids 降级）
+        2. 回测（语义判定 or 字面匹配）
         3. 全通过 → 返回 ALL_PASS，should_promote=True，进入升维
         4. 不通过 → 选策略 → increment_retest → 检查熔断
         """
-        # 1. 拉取原始案例（当前实现：source_case_ids 直接作为案例文本）
-        cases = list(state.source_case_ids)
+        # 1. 获取回测案例
+        cases = self._get_cases(rule, state)
         total_count = len(cases)
 
-        # 2. 回测（直接用 _count_passes 避免与 retest_rule 重复计算）
-        pass_count = _count_passes(rule, cases)
+        # 2. 回测
+        pass_count = self._count_passes(rule, cases)
         if pass_count == total_count:
             result = RetestResult.ALL_PASS
         elif pass_count == 0:
@@ -346,8 +428,6 @@ class RetestRunner:
             )
 
         # 4. 不通过 → 选策略 → increment_retest → 检查熔断
-        # was_merged：当前 PromotionState 无显式合并标志，默认 False
-        # 上层若知道规则来自合并，可通过扩展 state 或在调用前标记
         strategy = select_strategy(
             result,
             pass_count,

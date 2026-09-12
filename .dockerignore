@@ -1,0 +1,38 @@
+# TeamHarness Docker 构建上下文排除清单
+# build context 为仓库根（compose context: ..），排除与镜像无关的大目录
+
+# 版本控制
+.git
+.gitignore
+
+# PyInstaller 桌面端构建产物（Windows EXE，不入 Linux 服务端镜像）
+deploy/build
+deploy/dist
+
+# Node 生态（前端为纯静态文件，无需构建）
+node_modules
+
+# 运行时数据 / 本地环境
+.teamharness
+.trae
+.codegraph
+.pw-cache
+.pytest_cache
+**/__pycache__
+*.pyc
+
+# 测试产物（截图 / 报告）
+tests
+server/**/tests
+**/screenshots
+**/*-results.txt
+**/*-fail.png
+
+# 文档
+docs
+*.md
+!README.md
+
+# IDE
+.vscode
+.idea

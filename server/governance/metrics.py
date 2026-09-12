@@ -388,6 +388,9 @@ _GOVERNANCE_METRICS: GovernanceMetrics | None = None
 # 未注入时对应端点返回 503（与 _GOVERNANCE_METRICS 一致）
 _GOVERNANCE_DEDUP: PRReviewDedupService | None = None
 _GOVERNANCE_DASHBOARD: DashboardService | None = None
+# 全局 ConvergenceDashboardService 实例（可选注入）
+# 未注入时 GET /v1/governance/convergence 返回 503
+_GOVERNANCE_CONVERGENCE: Any = None
 
 
 def configure_governance(
@@ -395,18 +398,22 @@ def configure_governance(
     *,
     dedup: PRReviewDedupService | None = None,
     dashboard: DashboardService | None = None,
+    convergence: Any = None,
 ) -> None:
     """注入 GovernanceMetrics 及相关治理服务实例（FastAPI 启动事件调用）。
 
-    dedup / dashboard 为可选注入：
+    dedup / dashboard / convergence 为可选注入：
     - dedup：POST /v1/review/dedup 端点依赖
     - dashboard：GET /v1/governance/dashboard 端点依赖
-    未注入时这两个端点返回 503（不阻断 /v1/metrics* 路由）。
+    - convergence：GET /v1/governance/convergence 端点依赖
+    未注入时对应端点返回 503（不阻断 /v1/metrics* 路由）。
     """
     global _GOVERNANCE_METRICS, _GOVERNANCE_DEDUP, _GOVERNANCE_DASHBOARD
+    global _GOVERNANCE_CONVERGENCE
     _GOVERNANCE_METRICS = metrics
     _GOVERNANCE_DEDUP = dedup
     _GOVERNANCE_DASHBOARD = dashboard
+    _GOVERNANCE_CONVERGENCE = convergence
 
 
 def _get_metrics() -> GovernanceMetrics:
@@ -425,6 +432,12 @@ def _get_dashboard() -> DashboardService:
     if _GOVERNANCE_DASHBOARD is None:
         raise HTTPException(status_code=503, detail="DashboardService 未配置")
     return _GOVERNANCE_DASHBOARD
+
+
+def _get_convergence() -> Any:
+    if _GOVERNANCE_CONVERGENCE is None:
+        raise HTTPException(status_code=503, detail="ConvergenceDashboardService 未配置")
+    return _GOVERNANCE_CONVERGENCE
 
 
 def build_router(metrics: GovernanceMetrics | None = None) -> APIRouter:
@@ -532,10 +545,27 @@ def governance_dashboard_endpoint() -> dict[str, Any]:
     契约（overview.md §1 GovernanceService）：
       → {module_stats, split_suggestions, alerts}
     返回模块资产数、拆分建议、未登记告警、召回命中率、采纳率、
-    仓库大小告警等聚合数据。服务未注入时返回 503。
+    仓库大小告警、收敛性看板等聚合数据。服务未注入时返回 503。
     """
     dashboard = _get_dashboard()
     return dashboard.get_dashboard().to_dict()
+
+
+@governance_router.get("/governance/convergence")
+def governance_convergence_endpoint() -> dict[str, Any]:
+    """GET /v1/governance/convergence：收敛性看板（提炼循环健康度）。
+
+    返回规则总数、场景总数、平均场景覆盖率、升维链长度分布、
+    信息增益可用性、收敛判断等指标。服务未注入时返回 503。
+
+    指标含义：
+    - rule_count × avg_scenarios_per_rule：稳定或上升 → 良性循环
+    - info_gain_available：是否有 embedding 可用于精确信息增益计算
+    - promotion_chain_lengths：升维链长度分布，{长度: 链数量}
+    - converged：收敛判断（需历史快照对比，单次为 None）
+    """
+    convergence = _get_convergence()
+    return convergence.get_snapshot_dict()
 
 
 __all__ = [

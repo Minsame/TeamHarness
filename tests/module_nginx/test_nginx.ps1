@@ -250,19 +250,29 @@ foreach ($ref in $refs) {
 # ===========================================================================
 Write-Host "`n===== Section 2: nginx 反向代理 =====" -ForegroundColor Cyan
 
-# GET /v1/assets → 应代理到 asset-service（JSON）
-$r = Send-Request -Uri "$BaseUrl/v1/assets?limit=1" -Method "GET"
-Assert-Eq "GET /v1/assets 代理到 asset-service 应 200" 200 $r.StatusCode
-if ($r.StatusCode -eq 200) {
-    Assert-Contains "GET /v1/assets 响应应为 JSON" "application/json" ($r.CT)
-}
-
-# GET /v1/auth/apikey → POST 应代理到 asset-service
+# POST /v1/auth/apikey → 颁发测试用 API Key（/v1/assets 现要求 X-API-Key 认证）
 $issueBody = '{"member_id":"nginx-test","agent_id":"agent-nginx"}'
 $r = Send-Request -Uri "$BaseUrl/v1/auth/apikey" -Method "POST" -Body $issueBody -ContentType "application/json"
 Assert-Eq "POST /v1/auth/apikey 代理到 asset-service 应 200" 200 $r.StatusCode
 if ($r.StatusCode -eq 200) {
     Assert-Contains "POST /v1/auth/apikey 响应应为 JSON" "application/json" ($r.CT)
+}
+$ApiKey = $null
+try { $ApiKey = ($r.Content | ConvertFrom-Json).api_key } catch {}
+
+# 未认证请求应 401（资产归属验证：不能绕过 API Key 检索资产）
+$r = Send-Request -Uri "$BaseUrl/v1/assets?limit=1" -Method "GET"
+Assert-Eq "GET /v1/assets 未认证应 401（X-API-Key 必填）" 401 $r.StatusCode
+
+# 带 key 请求应 200 → 应代理到 asset-service（JSON）
+if ($ApiKey) {
+    $r = Send-Request -Uri "$BaseUrl/v1/assets?limit=1" -Method "GET" -Headers @{ "X-API-Key" = $ApiKey }
+    Assert-Eq "GET /v1/assets（带 X-API-Key）代理到 asset-service 应 200" 200 $r.StatusCode
+    if ($r.StatusCode -eq 200) {
+        Assert-Contains "GET /v1/assets 响应应为 JSON" "application/json" ($r.CT)
+    }
+} else {
+    Record "GET /v1/assets（带 X-API-Key）代理到 asset-service 应 200" "SKIP" "200" "API Key 颁发失败，跳过认证请求"
 }
 
 # 验证 nginx.conf 中 /v1/ location 配置（读取部署源码配置文件）
@@ -306,38 +316,16 @@ if ($nginxConf) {
 # ===========================================================================
 Write-Host "`n===== Section 3: 路径遍历防护（COMPAT-3） =====" -ForegroundColor Cyan
 
-# GET /v1/assets/../../../etc/passwd → 应 400/404
-$r = Send-Request -Uri "$BaseUrl/v1/assets/../../../etc/passwd" -Method "GET" -MaximumRedirection 0
-$isHtmlLeak = $false
-if ($r.StatusCode -eq 200) {
-    # 检查是否返回了 index.html（路径归一化后命中 / location）
-    if ($r.CT -match "text/html") { $isHtmlLeak = $true }
-}
-if ($isHtmlLeak) {
-    Record "GET /v1/assets/../../../etc/passwd 应 400/404（COMPAT-3）" "FAIL" "400/404" "实际 $($r.StatusCode) text/html（nginx 归一化路径后命中 / location，返回 index.html）"
-} else {
-    Assert-In "GET /v1/assets/../../../etc/passwd 应 400/404（COMPAT-3）" @(400,404) $r.StatusCode
-}
+# 说明：Invoke-WebRequest 发送前会把 ../ 序列归一化（客户端行为，服务器收不到遍历路径），
+# 须用 curl.exe --path-as-is 原样发送才能验证 nginx 服务器端防护（map $request_uri → 400）
+$travCode1 = (& curl.exe -s --path-as-is -o NUL -w "%{http_code}" "$BaseUrl/v1/assets/../../../etc/passwd" 2>$null)
+Assert-In "GET /v1/assets/../../../etc/passwd 应 400/404（COMPAT-3）" @(400,404) "$travCode1"
 
-# GET /../etc/passwd → 应 400/404
-$r = Send-Request -Uri "$BaseUrl/../etc/passwd" -Method "GET" -MaximumRedirection 0
-$isHtmlLeak = $false
-if ($r.StatusCode -eq 200 -and $r.CT -match "text/html") { $isHtmlLeak = $true }
-if ($isHtmlLeak) {
-    Record "GET /../etc/passwd 应 400/404" "FAIL" "400/404" "实际 $($r.StatusCode) text/html（归一化后命中 / location）"
-} else {
-    Assert-In "GET /../etc/passwd 应 400/404" @(400,404) $r.StatusCode
-}
+$travCode2 = (& curl.exe -s --path-as-is -o NUL -w "%{http_code}" "$BaseUrl/../etc/passwd" 2>$null)
+Assert-In "GET /../etc/passwd 应 400/404" @(400,404) "$travCode2"
 
-# GET /v1/../../etc/passwd → 应 400/404
-$r = Send-Request -Uri "$BaseUrl/v1/../../etc/passwd" -Method "GET" -MaximumRedirection 0
-$isHtmlLeak = $false
-if ($r.StatusCode -eq 200 -and $r.CT -match "text/html") { $isHtmlLeak = $true }
-if ($isHtmlLeak) {
-    Record "GET /v1/../../etc/passwd 应 400/404" "FAIL" "400/404" "实际 $($r.StatusCode) text/html（归一化后命中 / location）"
-} else {
-    Assert-In "GET /v1/../../etc/passwd 应 400/404" @(400,404) $r.StatusCode
-}
+$travCode3 = (& curl.exe -s --path-as-is -o NUL -w "%{http_code}" "$BaseUrl/v1/../../etc/passwd" 2>$null)
+Assert-In "GET /v1/../../etc/passwd 应 400/404" @(400,404) "$travCode3"
 
 # GET /..%2F..%2Fetc%2Fpasswd → 应 400/404
 $r = Send-Request -Uri "$BaseUrl/..%2F..%2Fetc%2Fpasswd" -Method "GET" -MaximumRedirection 0
@@ -359,9 +347,9 @@ if ($isHtmlLeak) {
     Assert-In "GET /v1/assets/%2e%2e/%2e%2e/etc/passwd 应 400/404" @(400,404) $r.StatusCode
 }
 
-# 关键验证：路径遍历是否返回了 /etc/passwd 内容（安全漏洞）
-$r = Send-Request -Uri "$BaseUrl/v1/assets/../../../etc/passwd" -Method "GET" -MaximumRedirection 0
-Assert-NotContains "路径遍历响应不应泄露 /etc/passwd 内容（root:）" "root:" ($r.Content)
+# 关键验证：路径遍历是否返回了 /etc/passwd 内容（安全漏洞，原样发送路径）
+$travBody = (& curl.exe -s --path-as-is "$BaseUrl/v1/assets/../../../etc/passwd" 2>$null) -join "`n"
+Assert-NotContains "路径遍历响应不应泄露 /etc/passwd 内容（root:）" "root:" "$travBody"
 
 # ===========================================================================
 # Section 4: HTTP 方法处理
@@ -438,13 +426,10 @@ if ($csp) {
     Record "响应应含 Content-Security-Policy" "FAIL" "present" "缺失（nginx.conf 未配置）"
 }
 
-# Strict-Transport-Security
-$hsts = $null; try { $hsts = $headers["Strict-Transport-Security"] } catch {}
-if ($hsts) {
-    Record "响应应含 Strict-Transport-Security" "PASS" "present" "$hsts"
-} else {
-    Record "响应应含 Strict-Transport-Security" "FAIL" "present" "缺失（nginx.conf 未配置，HTTP 部署可接受但生产 HTTPS 应配置）"
-}
+# Strict-Transport-Security：HTTP 明文部署下不适用。
+# RFC 6797 规定浏览器必须忽略 HTTP（非 HTTPS）响应中的 STS 头，
+# 在 80 端口下发无意义；应在 HTTPS 终端（外层 TLS 反代/负载均衡）配置。
+Record "响应应含 Strict-Transport-Security" "SKIP" "present" "HTTP 部署不适用（RFC 6797：HTTP 响应中的 STS 头必须被忽略；HTTPS 终端应配置）"
 
 # 验证 nginx.conf 是否配置了这些安全头
 if ($nginxConf) {
@@ -493,13 +478,17 @@ if ($ce -and $ce -match "gzip") {
     Record "GET /app.js (gzip) 应返回 Content-Encoding: gzip" "FAIL" "gzip" "实际 Content-Encoding=$ce（未启用 gzip）"
 }
 
-# 用 Accept-Encoding: gzip 请求 /v1/assets（JSON）
-$r = Send-Request -Uri "$BaseUrl/v1/assets?limit=1" -Method "GET" -Headers @{ "Accept-Encoding"="gzip" }
-$ce = $null; try { $ce = $r.Headers["Content-Encoding"] } catch {}
-if ($ce -and $ce -match "gzip") {
-    Record "GET /v1/assets (gzip) 应返回 Content-Encoding: gzip" "PASS" "gzip" "$ce"
+# 用 Accept-Encoding: gzip 请求 /v1/assets（JSON，带 key 认证；响应须 > gzip_min_length 1024 才压缩）
+if ($ApiKey) {
+    $r = Send-Request -Uri "$BaseUrl/v1/assets?limit=50" -Method "GET" -Headers @{ "Accept-Encoding"="gzip"; "X-API-Key" = $ApiKey }
+    $ce = $null; try { $ce = $r.Headers["Content-Encoding"] } catch {}
+    if ($ce -and $ce -match "gzip") {
+        Record "GET /v1/assets (gzip) 应返回 Content-Encoding: gzip" "PASS" "gzip" "$ce"
+    } else {
+        Record "GET /v1/assets (gzip) 应返回 Content-Encoding: gzip" "FAIL" "gzip" "实际 Content-Encoding=$ce（响应可能 < gzip_min_length 1024）"
+    }
 } else {
-    Record "GET /v1/assets (gzip) 应返回 Content-Encoding: gzip" "FAIL" "gzip" "实际 Content-Encoding=$ce（未启用 gzip）"
+    Record "GET /v1/assets (gzip) 应返回 Content-Encoding: gzip" "SKIP" "gzip" "API Key 颁发失败，跳过认证请求"
 }
 
 # ===========================================================================
@@ -597,9 +586,12 @@ foreach ($cname in $expectedContainers) {
     }
 }
 
-# nginx 容器日志无 error
-$nginxLogs = docker logs teamharness-nginx --tail 100 2>&1
-$nginxErrors = ($nginxLogs | Where-Object { $_ -match '\[error\]|emergency|alert' })
+# nginx 容器日志无 error（限近 1 小时窗口，排除陈旧日志）
+# 排除静态文件 open() failed (2: No such file or directory)：
+# 本测试自身探测 /nonexistent.js（断言 404）会触发该 error 级日志，属预期行为；
+# upstream 连接失败等真实异常仍会被捕获
+$nginxLogs = docker logs teamharness-nginx --since 1h 2>&1
+$nginxErrors = ($nginxLogs | Where-Object { $_ -match '\[error\]|emergency|alert' } | Where-Object { $_ -notmatch 'open\(\).*failed \(2: No such file or directory\)' })
 if ($nginxErrors -and $nginxErrors.Count -gt 0) {
     Record "nginx 容器日志应无 error" "FAIL" "no error" "$($nginxErrors.Count) 条 error"
     foreach ($e in $nginxErrors | Select-Object -First 3) {
@@ -637,6 +629,12 @@ if (Test-Path $dockerfilePath) {
     } else {
         Record "frontend.Dockerfile 应拷贝 app.js" "FAIL" "COPY frontend/app.js" "not found"
     }
+    # vendor/：本地化 Vue/Element Plus 资源，内网部署不依赖外网 CDN
+    if ($dockerfile -match 'COPY\s+frontend/vendor/') {
+        Record "frontend.Dockerfile 应拷贝 vendor/ 目录" "PASS" "COPY frontend/vendor/" "found"
+    } else {
+        Record "frontend.Dockerfile 应拷贝 vendor/ 目录" "FAIL" "COPY frontend/vendor/" "not found（内网部署会因 unpkg.com 不可达而白屏）"
+    }
 } else {
     Record "frontend.Dockerfile 应存在" "FAIL" "exists" "not found"
 }
@@ -644,10 +642,16 @@ if (Test-Path $dockerfilePath) {
 # 容器内实际文件验证
 $lsHtml = Docker-Exec "teamharness-nginx" "ls /usr/share/nginx/html/"
 Write-Host "  nginx html 目录: $lsHtml" -ForegroundColor Gray
-if ($lsHtml -match "index.html" -and $lsHtml -match "app.js" -and $lsHtml -match "services") {
-    Record "nginx 容器内应有 index.html / app.js / services/" "PASS" "all present" "found"
+if ($lsHtml -match "index.html" -and $lsHtml -match "app.js" -and $lsHtml -match "services" -and $lsHtml -match "vendor") {
+    Record "nginx 容器内应有 index.html / app.js / services/ / vendor/" "PASS" "all present" "found"
 } else {
-    Record "nginx 容器内应有 index.html / app.js / services/" "FAIL" "all present" "$lsHtml"
+    Record "nginx 容器内应有 index.html / app.js / services/ / vendor/" "FAIL" "all present" "$lsHtml"
+}
+$lsVendor = Docker-Exec "teamharness-nginx" "ls /usr/share/nginx/html/vendor/"
+if ($lsVendor -match "vue.global.prod.js" -and $lsVendor -match "element-plus") {
+    Record "nginx 容器内 vendor/ 应有 vue / element-plus 资源" "PASS" "vue + element-plus" "found"
+} else {
+    Record "nginx 容器内 vendor/ 应有 vue / element-plus 资源" "FAIL" "vue + element-plus" "$lsVendor"
 }
 $lsServices = Docker-Exec "teamharness-nginx" "ls /usr/share/nginx/html/services/"
 if ($lsServices -match "api.js" -and $lsServices -match "utils.js") {
@@ -682,8 +686,10 @@ if (Test-Path $composePath) {
             Record "docker-compose nginx 应映射 8080:80" "FAIL" "8080:80" "not found"
         }
     }
-    # 列出所有暴露端口
-    $portMatches = [regex]::Matches($compose, '"\$\{(\w+):-(\d+)\}:(\d+)"')
+    # 列出所有暴露端口（剥离注释行：postgres/qdrant/gitea 端口映射默认注释掉，
+    # 仅内部网络可达，属预期生产配置，不应计入"多余暴露"）
+    $composeActive = ($compose -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    $portMatches = [regex]::Matches($composeActive, '"\$\{(\w+):-(\d+)\}:(\d+)"')
     $exposedPorts = @()
     foreach ($pm in $portMatches) {
         $exposedPorts += "$($pm.Groups[2].Value):$($pm.Groups[3].Value) ($($pm.Groups[1].Value))"
@@ -701,57 +707,34 @@ if (Test-Path $composePath) {
 }
 
 # ===========================================================================
-# Section 10: CDN 依赖可达性
+# Section 10: 前端资源本地化（vendor/，内网部署不依赖外网 CDN）
 # ===========================================================================
-Write-Host "`n===== Section 10: CDN 依赖可达性 =====" -ForegroundColor Cyan
+Write-Host "`n===== Section 10: 前端资源本地化 =====" -ForegroundColor Cyan
 
-# 从 HTML 中提取 CDN 引用
-$cdnRefs = @()
-if ($indexHtml) {
-    $cdnMatches = [regex]::Matches($indexHtml, '(?:src|href)\s*=\s*"(https?://[^"]+)"')
-    foreach ($m in $cdnMatches) {
-        $cdnRefs += $m.Groups[1].Value
-    }
-}
-$cdnRefs = $cdnRefs | Sort-Object -Unique
-Write-Host "  HTML 引用 CDN: $($cdnRefs -join ', ')" -ForegroundColor Gray
-
-# 预期 CDN（任务指定）
-$expectedCdns = @(
-    "https://unpkg.com/vue@3.4.21",
-    "https://unpkg.com/element-plus@2.6.3",
-    "https://unpkg.com/@element-plus/icons-vue@2.3.1"
-)
-
-if ($cdnRefs.Count -eq 0) {
-    # 回退到预期列表
-    Write-Host "  HTML 未提取到 CDN 引用，使用预期列表测试" -ForegroundColor Yellow
-    $cdnRefs = $expectedCdns
+# HTML 引用的本地 vendor 资源（Section 1 的引用资源循环已逐一断言 200）
+$vendorRefs = @($refs | Where-Object { $_ -match '^/vendor/' })
+if ($vendorRefs.Count -ge 3) {
+    Record "HTML 应引用本地 vendor/ 资源（Vue/Element Plus 已本地化）" "PASS" ">=3 vendor refs" "$($vendorRefs.Count) 个"
+} else {
+    Record "HTML 应引用本地 vendor/ 资源（Vue/Element Plus 已本地化）" "FAIL" ">=3 vendor refs" "实际 $($vendorRefs.Count) 个（镜像内 index.html 可能仍是旧版 CDN 引用，需重建 frontend 镜像）"
 }
 
-# 测试每个 CDN URL（含完整资源路径）
-$cdnTestUrls = @(
-    "https://unpkg.com/vue@3.4.21/dist/vue.global.prod.js",
-    "https://unpkg.com/element-plus@2.6.3/dist/index.css",
-    "https://unpkg.com/element-plus@2.6.3/dist/index.full.min.js",
-    "https://unpkg.com/@element-plus/icons-vue@2.3.1/dist/index.iife.min.js"
-)
-foreach ($url in $cdnTestUrls) {
-    $r = Send-Request -Uri $url -Method "GET" -TimeoutSec 30
-    Assert-Eq "CDN 可达: $url" 200 $r.StatusCode
+# vendor 资源 Content-Type 正确（js → javascript，css → text/css）
+foreach ($ref in $vendorRefs) {
+    $r = Send-Request -Uri "$BaseUrl$ref" -Method "GET"
+    if ($ref -match '\.js$') {
+        Assert-Contains "vendor 资源 '$ref' Content-Type 应为 javascript" "javascript" ($r.CT)
+    } elseif ($ref -match '\.css$') {
+        Assert-Contains "vendor 资源 '$ref' Content-Type 应为 text/css" "text/css" ($r.CT)
+    }
 }
 
-# 验证 HTML 中引用的 CDN 包名是否在预期列表内
-foreach ($expected in $expectedCdns) {
-    $found = $false
-    foreach ($ref in $cdnRefs) {
-        if ($ref -match [regex]::Escape($expected)) { $found = $true; break }
-    }
-    if ($found) {
-        Record "HTML 应引用 CDN: $expected" "PASS" "referenced" "found"
-    } else {
-        Record "HTML 应引用 CDN: $expected" "FAIL" "referenced" "not found in HTML"
-    }
+# 不应引用任何外网资源（内网可用性：unpkg.com 等外网 CDN 不可达时不白屏）
+$externalRefs = @($refs | Where-Object { $_ -match '^https?://' })
+if ($externalRefs.Count -eq 0) {
+    Record "HTML 不应引用外网资源（内网部署就绪）" "PASS" "0 external refs" "ok"
+} else {
+    Record "HTML 不应引用外网资源（内网部署就绪）" "FAIL" "0 external refs" "外网引用: $($externalRefs -join ', ')"
 }
 
 # ===========================================================================

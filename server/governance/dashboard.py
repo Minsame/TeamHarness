@@ -7,19 +7,21 @@
 - recall_hit_rates：召回命中率（recall_log 实时聚合）
 - adoption_rates：采纳率（服务端可采，recall_log 主信号）
 - repo_size_alerts：仓库大小告警（500MB 阈值）
+- convergence：收敛性看板（提炼循环健康度，未注入时为 None）
 
 设计要点：
 - 全部数据实时派生，不依赖缓存（看板请求时聚合）
 - module_stats / split_suggestions 委托 ModuleStatsService（缺陷 8.1 修复核心）
 - recall_hit_rates / adoption_rates 从 recall_log 实时聚合（服务端可采红线遵守）
 - repo_size_alerts 委托 ArchiveLifecycleService 或直接计算
+- convergence 通过可选的 convergence_provider 注入（避免 governance 域硬依赖 promotion 模块）
 """
 
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import case, func, select
 
@@ -52,6 +54,9 @@ class DashboardService:
         svc = DashboardService(database, archive_root="archive")
         data = svc.get_dashboard()
         overview = svc.get_overview()
+
+    可选注入 convergence_provider（返回 dict 的 callable），
+    用于聚合提炼循环收敛性指标。未注入时 convergence 字段为 None。
     """
 
     def __init__(
@@ -59,11 +64,13 @@ class DashboardService:
         database: Database,
         *,
         archive_root: str | Any = "archive",
+        convergence_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._db = database
         self._module_stats = ModuleStatsService(database)
         self._adoption = AdoptionMetricsService(database)
         self._archive = SemanticArchiveService(database, archive_root=archive_root)
+        self._convergence_provider = convergence_provider
 
     # ------------------------------------------------------------------
     # 对外契约 API
@@ -112,6 +119,15 @@ class DashboardService:
                     )
                 )
 
+        # 收敛性看板（可选注入，未注入时为 None）
+        convergence = None
+        if self._convergence_provider is not None:
+            try:
+                convergence = self._convergence_provider()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("收敛性看板聚合失败: %s", exc)
+                convergence = {"available": False, "error": str(exc)}
+
         return DashboardData(
             module_stats=module_stats,
             split_suggestions=split_suggestions,
@@ -119,6 +135,7 @@ class DashboardService:
             recall_hit_rates=recall_hit_rates,
             adoption_rates=[a.to_dict() for a in adoption_rates],
             repo_size_alerts=repo_size_alerts,
+            convergence=convergence,
             generated_at=datetime.now(timezone.utc).isoformat(),
         )
 

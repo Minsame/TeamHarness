@@ -25,7 +25,7 @@ from server.deploy.all_in_one import (
     run_all_in_one,
     selfcheck,
 )
-from server.deploy.config import DeployMode
+from server.deploy.config import DeployMode, reset_deploy_config
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +210,10 @@ class TestGitProviderDegrade:
 
 
 class TestSelfcheck:
-    def test_返回结构完整(self) -> None:
+    def test_返回结构完整(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # selfcheck 读取真实环境变量，须显式标记 All-in-One 模式
+        monkeypatch.setenv("TEAMHARNESS_ALL_IN_ONE", "true")
+        reset_deploy_config()
         result = selfcheck()
         assert "version" in result
         assert "mode" in result
@@ -221,12 +224,16 @@ class TestSelfcheck:
         assert "libgit2" in result["components"]
         assert "storage_backend" in result
 
-    def test_sqlite_component_available(self) -> None:
+    def test_sqlite_component_available(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEAMHARNESS_ALL_IN_ONE", "true")
+        reset_deploy_config()
         result = selfcheck()
         # sqlite 是 stdlib，必可用
         assert result["components"]["sqlite"]["available"] is True
 
-    def test_storage_backend反映AllInOne默认(self) -> None:
+    def test_storage_backend反映AllInOne默认(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEAMHARNESS_ALL_IN_ONE", "true")
+        reset_deploy_config()
         result = selfcheck()
         backend = result["storage_backend"]
         assert backend["meta_db"] == "sqlite"

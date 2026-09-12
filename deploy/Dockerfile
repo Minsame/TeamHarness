@@ -1,5 +1,11 @@
 # TeamHarness 服务端镜像（SubTask 3.2）
 # 三服务（asset / recall / distill）共用同一镜像，启动时通过 --role 切换。
+#
+# 镜像瘦身说明：
+# - 全部 Python 依赖（含 pydantic-core/cryptography/asyncpg/psycopg/pygit2）
+#   均有 manylinux 预编译 wheel，无需 build-essential/libgit2-dev 编译链
+# - pygit2 wheel 自带 libgit2（libgit2 extra），支持 GIT_PROVIDER=libgit2 直连本地仓库
+#   （docker-compose 模式默认 GIT_PROVIDER=gitea，走 Gitea API）
 
 FROM python:3.12-slim AS base
 
@@ -13,16 +19,11 @@ ENV TZ=Asia/Shanghai \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # 系统依赖：
-# - libgit2 与 pygit2 编译需要 libgit2-dev / cmake / gcc
+# - git：Gitea provider / 客户端 sync 兜底（subprocess 调用）
 # - sqlite3 命令行供备份脚本兜底
 # - curl 供 healthcheck
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential \
-        cmake \
-        pkg-config \
-        libgit2-dev \
-        libssl-dev \
-        libffi-dev \
+        git \
         sqlite3 \
         curl \
         ca-certificates \
@@ -35,7 +36,8 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
     --trusted-host pypi.tuna.tsinghua.edu.cn \
-    -r requirements.txt
+    -r requirements.txt \
+    'pygit2>=1.15'
 
 # 复制应用代码
 COPY server/ ./server/
