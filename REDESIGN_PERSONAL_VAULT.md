@@ -195,7 +195,7 @@ vault/
 客户端  按 manifest 增量合入，拿不准的进 pending/
 ```
 
-**批次边界钉在 commit 上。** 夜间分析不跑在活仓库上，否则分析到一半又来新推送就错位。`analysis_run(batch_id, as_of_commit, started_at, finished_at, status)` 先冻结快照再分析，任务幂等可重跑，失败不阻塞白天使用。
+**批次边界钉在 commit 上。** 夜间分析不跑在活仓库上，否则分析到一半又来新推送就错位。批次记录先冻结 `as_of_commit` 再分析，任务幂等可重跑，失败不阻塞白天使用。落地形态是 `distilled/<run_id>/run.json`，不建表（理由见第 7 节）。
 
 **跨设备去重的判据是「2+ 台独立复现」。** `cross_member` 改为 `cross_device`：同一模式在家用机和笔记本各自踩过才算稳定，才够升维；只有一台机器产生的先在项目内待着。
 
@@ -205,27 +205,33 @@ vault/
 
 ### 5.5 合入决策交给模型
 
-不做硬编码的三档人工确认。模型每次合入输出结构化判定，路由由可计算的阈值决定：
+不做硬编码的三档人工确认。模型每次判定输出结构化结果，路由由可计算的阈值决定：
 
 ```json
-{"asset_id":"R055","decision":"adopt|merge|reject",
+{"decision":"merge|keep_both|supersede|reject",
  "confidence":0.0-1.0,
- "verdict":"exact|subset|cross|none",
- "retest":"all_pass|partial|all_fail",
- "reason":"一句话", "evidence":["G001","G007"]}
+ "verdict":"same|cross|different",
+ "retest":"pass|fail|partial|skipped",
+ "reason":"一句话",
+ "evidence":["R001 说立即归还","R002 补充了不能拖到请求结束"],
+ "merged_content":"合并后的完整正文，仅 merge / supersede 时给"}
 ```
 
-`confidence < 0.75` 或 `verdict = cross` 或 `retest = partial` → 落 `pending/`；其余自动执行。模型有把握就让它定，不必每条都问人。
+`confidence < 0.75` 或 `retest = partial` 或（`verdict = cross` 且要动手改内容）→ 落 `pending`；其余自动执行。模型有把握就让它定，不必每条都问人。
+
+`verdict` 用 `same / cross / different` 而不是原来那套 `exact / subset / cross / none`：判定对象是「两条资产是不是在讲同一件事」，`subset` 那一档在个人金库场景下由模型自己表述更准，没必要逼它选一个边界模糊的枚举。`retest` 保留四态，`skipped` 用来表示「这次没有可回测的场景用例」。
 
 现有枚举够用，无需新造：`DedupVerdict` 四判、`RetestResult` 三态、`PromotionStatus.PENDING_CONFIRMATION`（注释就是「熔断，待人工确认」）、`circuit_breaker_reason` 字段——这套状态机原本就是为这个场景准备的。
 
-**三条红线，模型碰不到**（判断错误不可逆，conf=1.0 也不放行）：
+**五条红线，模型碰不到**（判断错误不可逆，conf=1.0 也不放行）：
 
-1. 不物理删除，只打 `status=deprecated`；
-2. 不覆盖未提交改动；
-3. 覆盖前必留 `.bak`（沿用 `materialize.py` 现有行为）。
+1. 不物理删除——`decision` 枚举里根本没有 `delete`，模型无法表达删除意图；
+2. 不覆盖未提交改动——服务端本就只读仓库；
+3. 覆盖前必留 `.bak`（沿用 `materialize.py` 现有行为）；
+4. 跨项目合并必须人定——合并升维是结构变更，不是内容变更；
+5. 要动手的语义交叉必须人看——`verdict = cross` 说明适用范围可能变了。
 
-**两条可复现性要求**：`prompt_version` 入库，同一份 manifest 重放必须得同一结论；`reason` + `evidence` 落 `analysis_run`，否则一周后看到 pending 里躺着一条，没人知道模型当时在纠结什么。
+**两条可复现性要求**：`prompt_version` 随清单落盘，同一份输入重放必须得同一结论；`reason` + `evidence` + `blockers` 落 `run.json`，否则一周后看到待确认里躺着一条，没人知道模型当时在纠结什么、又是因为哪条红线卡住的。
 
 **成本现实**：夜间批不能逐条调模型，两千条规则就是两千次调用，`BudgetManager` 当天打爆。先做确定性预筛——`content_hash` 相同直接判 `exact` 跳过，`difflib` 相似度 <0.6 直接判 `none`，只把 0.6–0.9 区间和需要抽象合并的批次送模型。`dedup.py` 本来就是先算相似度再分档，把「中间档交模型」接上去即可，能筛掉八成。
 
@@ -255,25 +261,26 @@ harness bootstrap                # 一条命令恢复全部上下文
 
 ---
 
-## 7. 数据模型增量（最小改动）
+## 7. 数据模型：个人金库不引入关系库
 
-先**不**新建 `project` 表：现有 `module_path` 直接承载项目，`recall` 的索引下钻逻辑不用改。
+M3 落地时改了原计划，这里如实记录原因。
 
-只加两张表 + 三列：
+原方案打算加 `analysis_run` + `pending_candidate` 两张表。实际做下来发现**个人金库不需要数据库**：
+
+夜间批的输入是仓库里的 md 文件，输出是「次日下发的清单」，两者都在仓库目录内。批次记录塞进关系库，反而多一个要备份、要迁移、会在换机时丢的东西——而换机正是这个项目的核心场景。
+
+所以改成**文件即真相**：
 
 ```
-analysis_run(batch_id, as_of_commit, started_at, finished_at, status,
-             prompt_version, model, stats_json)        # 夜间批的批次记录，幂等可重跑
-
-pending_candidate(id, asset_id, payload_json, confidence, verdict, retest,
-                  reason, evidence_json, batch_id, created_at)   # 模型拿不准的落盘
-
-asset_index += account_id, device_id, aliases, contributors
+distilled/<run_id>/run.json      批次审计：as_of_commit / status / stats / 判定明细
+distilled/manifest.json          下发清单：entries（合并产出的新条目）+ pending（待确认判定）
 ```
 
-`aliases` / `contributors` 是合并识别的关键：次日客户端拿 manifest 合入时，靠 `aliases` 认出「这条规则吞并了我本地哪几条」。`owner` 保留兼容，`member × team` 在 vault 模型下恒等于「本人 × 空团队」。
+两者都在 `distilled/` 下，被 `.gitignore` 排除，不进仓库、不随客户端同步；由服务端产出、客户端取走。批次号是 `<日期>-<commit 前 12 位>`，同一 commit 同一天重跑命中幂等分支，直接复用上一份结果；没有 commit 锚点时退成 `<日期>-nogit-<时分秒>`，避免同一天多次运行互相顶掉。
 
-`migrations/` 已有 alembic，走正常版本迁移。
+数据库只在「多租户服务化」时才需要——那时才会有跨账号查询、权限、审计的诉求。个人单账号场景下，`grep` 一下 `run.json` 比建表快。
+
+`asset_index` 的 `aliases` / `contributors` 仍然重要，只是它们活在清单条目里而不是表里：次日客户端靠 `aliases` 认出「这条规则吞并了我本地哪几条」。`owner` 字段保留兼容，`member × team` 在 vault 模型下恒等于「本人 × 空团队」。
 
 ---
 
@@ -284,7 +291,7 @@ asset_index += account_id, device_id, aliases, contributors
 | M0 | 基线：uv + Python **3.12**（3.13 上 pygit2/pydantic 生态不稳），跑通现有测试子集 | 现有测试通过，知道哪些是红的 |
 | M1 | 身份与骨架：profile 分身、`login`、vault 布局、`bootstrap` 物化 | 新目录 clone 后 harness 自动落盘到软件记忆目录 |
 | M2 | 同步：`git_ops` 补 fetch/push/脏检查 + `sync` 编排 + `manifest` 下发与 adopt 合入 | 两机并行改规则 24h，`sync` 零数据丢失，冲突全部留档可查 |
-| M3 | 夜间批：`analysis_run` 冻结快照 + 确定性预筛 + 模型判定 + pending 落盘 | 同一 `as_of_commit` 重跑两次结论一致 |
+| M3 | 夜间批：确定性预筛 + 模型判定 + 待确认队列；批次按 commit 冻结、幂等可重跑 | 同一 `as_of_commit` 重跑两次结论一致；产出能原样过一遭 `adopt` |
 | M4 | 分析与续接：项目档案 job + resume + MCP `get_context` + DSH 每轮注入接本地 | 开箱带背景，无需复述；断网可注入 |
 | M5 | 瘦身：摘 team/comm 路由、迁移脚本、重写 README/TECH_PROPOSAL | 文档与代码一致，无死代码路径 |
 
@@ -323,11 +330,23 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M0 基线 | 完成 | Python 3.12 + uv 环境；全量 2747 passed / 3 failed（3 个均为既有红，与改造无关） |
 | M1 身份与骨架 | 完成 | 新增 `server/vault/`（约 1150 行实现 + 700 行测试），命令 `harness login / bootstrap / status / materialize` |
 | M2 同步 | 完成 | 新增 `sync.py` / `manifest.py`，`git_ops` 补 fetch/push/脏检查/merge 原语；命令 `harness sync / adopt` |
-| M3 夜间批 | 未开始 | 待加 `analysis_run` / `pending_candidate`，接确定性预筛与模型判定 |
+| M3 夜间批 | 完成 | 新增 `nightly.py`（约 620 行实现 + 470 行测试）；命令 `harness analyze`；产出走 `distilled/`，不引入数据库 |
 | M4 分析与续接 | 未开始 | 待接 `context.md` 到 MCP 工具、项目档案 job、DSH 每轮注入 |
 | M5 瘦身 | 未开始 | 待摘 team/comm 路由 |
 
 全量回归：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
+
+M3 之后 `server/vault` 是 **115 条全绿**（原 81 + 夜间批 30 + CLI 与扫描新增 4）。同时修掉了那两个 `test_llm_provider` 红——它们不是环境噪音：本机若配了 `LLM_BASE_URL` / `LLM_API_KEY`，构造函数里的 `or` 会把显式传入的空字符串当成「没传」，静默捡起真实凭据发网络请求。改成只有 `None` 才回落环境变量后，缺配置重新有了明确报错路径。
+
+M3 的行为边界（与第 5.4 / 5.5 节设计一致）：
+
+- **服务端只产建议，不改资产**。判定「该合并」也只生成带 `aliases` 的新条目交给客户端，绝不回写推上来的文件。判错的最坏结果是客户端不采纳，而不是把规则改坏。
+- **确定性先跑**：指纹相同直接判重、相似度低于 0.6 直接放过，只有中间区间的才花模型调用；无模型时降级为「全部转人工」而不是整批失败。
+- **五条红线在代码里**：枚举外决策、`confidence < 0.75`、`retest = partial`、`verdict = cross` 且要动手、跨项目合并——任一命中就进待确认，模型说了不算。模型连 `delete` 这个选项都没有。
+- **判定要落地还得有料**：模型说该合并却没给 `merged_content` 时，不拿左的原文凑数（那会丢掉右的增量），转人工并写明原因。
+- **指纹按最终写入的文本算**。这是实测踩到的坑：对着去尾换行的字符串算哈希、却把带换行的正文写进文件，客户端 `adopt` 重算后永远不相等，每次合入都被判成「版本不同」。
+- **同项目才自动合并**。两个项目各自有 `R001` 是常态；跨项目内容相同只作「各自保留」，升维到顶层属于结构变更，必须人定。
+- **待确认项必须说明卡在哪**。`blockers` 里区分「模型不敢下结论」和「结论有了但落不了地」，降级原因排最前。
 
 M2 的行为边界（实现层面的取舍，与第 4 节设计一致）：
 

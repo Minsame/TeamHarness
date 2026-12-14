@@ -122,7 +122,10 @@ def test_entry_path_defaults() -> None:
 
 
 def test_scan_local_covers_three_layers(vault_root: Path) -> None:
-    """扫描要覆盖顶层规则与各项目内的规则/踩坑/场景。"""
+    """扫描要覆盖顶层规则与各项目内的规则/踩坑/场景。
+
+    键是限定 ID（项目/短 ID），因为短 ID 只在项目内唯一。
+    """
     _seed_asset(vault_root, "harness/rules/R041.md", "# R041\n")
     _seed_asset(vault_root, "projects/demo/rules/R100.md", "# R100\n")
     _seed_asset(vault_root, "projects/demo/gotchas/G001.md", "# G001\n")
@@ -130,8 +133,26 @@ def test_scan_local_covers_three_layers(vault_root: Path) -> None:
 
     assets = scan_local(vault_root)
 
-    assert set(assets) == {"R041", "R100", "G001", "S0001"}
-    assert assets["G001"].rel_path == "projects/demo/gotchas/G001.md"
+    assert set(assets) == {"R041", "demo/R100", "demo/G001", "demo/S0001"}
+    assert assets["demo/G001"].rel_path == "projects/demo/gotchas/G001.md"
+    assert assets["demo/G001"].asset_id == "G001"
+    assert assets["demo/G001"].kind == "gotcha"
+    assert assets["demo/G001"].project == "demo"
+
+
+def test_scan_local_keeps_same_id_across_projects(vault_root: Path) -> None:
+    """两个项目各有一条 R001，必须都被扫到，不能互相覆盖。
+
+    这是真实形态：项目内规则编号各自从 1 开始，同名是常态。
+    早先直接用短 ID 当 dict 键，后写入的会顶掉先写入的，夜间批因此漏看资产。
+    """
+    _seed_asset(vault_root, "projects/alpha/rules/R001.md", "# alpha R001\n")
+    _seed_asset(vault_root, "projects/beta/rules/R001.md", "# beta R001\n")
+
+    assets = scan_local(vault_root)
+
+    assert set(assets) == {"alpha/R001", "beta/R001"}
+    assert assets["alpha/R001"].content_hash != assets["beta/R001"].content_hash
 
 
 # ---------------------------------------------------------------------------

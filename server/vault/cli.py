@@ -1,7 +1,10 @@
-"""vault 命令行入口：login / bootstrap / status / materialize。
+"""vault 命令行入口。
 
-命令设计只覆盖「换机换账号」这条主线，不做 git 的通用封装——
-pull/push 在 M2 会挂在 `sync` 子命令上，M1 先把身份与骨架打通。
+命令划分对应两个角色：
+- 客户端（笔记本）：login / bootstrap / status / materialize / sync / adopt
+- 服务端（家里那台）：analyze
+
+命令设计只覆盖「换机换账号」这条主线，不做 git 的通用封装。
 
 退出码约定（供脚本与 CI 使用）：
 - 0：全部成功
@@ -29,6 +32,7 @@ from server.vault.profile import (
     set_active_account,
 )
 from server.vault.paths import app_home, profile_dir
+from server.vault.nightly import run_batch
 from server.vault.sync import sync
 
 
@@ -240,6 +244,96 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+def _resolve_vault_root(args: argparse.Namespace) -> Path | None:
+    """按 --account / --local-root 定位 vault 目录；定位不到返回 None。"""
+    account = args.account or get_active_account()
+    if not account:
+        print("尚未登录任何账号，请先执行：harness login <账号>", file=sys.stderr)
+        return None
+    profile = load_profile(account)
+    if profile is None:
+        print(f"账号 {account} 没有 profile 记录", file=sys.stderr)
+        return None
+    root = Path(args.local_root) if args.local_root else Path(
+        profile.local_root or default_local_root(account)
+    )
+    if not root.is_dir():
+        print(f"vault 目录不存在：{root}", file=sys.stderr)
+        return None
+    return root
+
+
+def _try_build_llm() -> tuple[object | None, str]:
+    """按环境变量构造 LLM 客户端。
+
+    没有配置时返回 None：夜间批降级为「只做确定性预筛，其余转人工」，
+    而不是拿一个空地址去发请求再一路超时。
+    """
+    try:
+        from server.distill_personal.llm_provider import create_llm_provider
+
+        provider = create_llm_provider()
+    except Exception as exc:  # noqa: BLE001 - 配置错误不该让整条命令崩掉
+        return None, f"模型初始化失败：{exc}"
+    if not getattr(provider, "base_url", ""):
+        return None, "未配置 LLM_BASE_URL，本次只做确定性预筛"
+    return provider, ""
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    """跑一次夜间批：确定性预筛 + 模型判定，产出次日下发的清单。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+
+    llm: object | None = None
+    note = ""
+    if not args.no_llm:
+        llm, note = _try_build_llm()
+
+    result = run_batch(root, llm=llm, force=args.force, write=not args.dry_run)
+
+    if args.json:
+        print(json.dumps(result.to_report(), ensure_ascii=False, indent=2))
+        return 0
+
+    prefix = "[预演] " if args.dry_run else ""
+    stats = result.stats
+    print(f"{prefix}批次 {result.run_id}（状态 {result.status}）")
+    print(
+        f"{prefix}扫描 {stats.get('assets_scanned', 0)} 条，"
+        f"疑似重复 {stats.get('pairs_found', 0)} 对"
+        f"（指纹相同 {stats.get('exact_pairs', 0)}，"
+        f"需判定 {stats.get('candidate_pairs', 0)}）"
+    )
+    print(
+        f"{prefix}模型调用 {stats.get('model_calls', 0)} 次，"
+        f"自动合并 {stats.get('auto_merged', 0)}，"
+        f"各自保留 {stats.get('kept_both', 0)}，"
+        f"待确认 {stats.get('pending', 0)}"
+    )
+    if note:
+        print(f"说明：{note}")
+
+    if result.pending:
+        print("")
+        print("以下判定需要人确认（没有自动下发）：")
+        for item in result.pending[:10]:
+            print(
+                f"  - {item.get('pair')} → {item.get('decision')}"
+                f"（置信度 {item.get('confidence')}）"
+            )
+            for blocker in item.get("blockers") or []:
+                print(f"      · {blocker}")
+        if len(result.pending) > 10:
+            print(f"  …… 另有 {len(result.pending) - 10} 条")
+
+    if not args.dry_run:
+        print("")
+        print(f"清单已写出：{root / MANIFEST_RELPATH}")
+    return 0
+
+
 def _cmd_adopt(args: argparse.Namespace) -> int:
     """把夜间分析产出的清单合入本地。"""
     account = args.account or get_active_account()
@@ -297,6 +391,20 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
             print(f"  - {asset_id}")
         if result.pending_dir:
             print(f"  队列目录：{result.pending_dir}")
+
+    # 夜间分析的判定建议：这一批服务端认为该合并/该取代，但需要人定口径
+    if manifest.pending:
+        print("")
+        print(f"夜间分析另有 {len(manifest.pending)} 条判定待确认：")
+        for item in manifest.pending[:10]:
+            print(
+                f"  - {item.get('pair')} → {item.get('decision')}"
+                f"（置信度 {item.get('confidence')}）"
+            )
+            for blocker in item.get("blockers") or []:
+                print(f"      · {blocker}")
+        if len(manifest.pending) > 10:
+            print(f"  …… 另有 {len(manifest.pending) - 10} 条")
 
     for error in result.errors:
         print(f"  错误：{error}", file=sys.stderr)
@@ -410,6 +518,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_adopt.add_argument("--no-backup", action="store_true", help="覆盖前不留备份（不建议）")
     p_adopt.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_adopt.set_defaults(func=_cmd_adopt)
+
+    p_analyze = sub.add_parser("analyze", help="跑一次夜间批（确定性预筛 + 模型判定）")
+    p_analyze.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_analyze.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_analyze.add_argument("--force", action="store_true", help="忽略幂等，强制重跑这一批")
+    p_analyze.add_argument("--no-llm", action="store_true", help="只做确定性预筛，不调模型")
+    p_analyze.add_argument("--dry-run", action="store_true", help="只报告，不写清单与审计")
+    p_analyze.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_analyze.set_defaults(func=_cmd_analyze)
 
     return parser
 

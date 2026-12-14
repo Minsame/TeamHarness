@@ -282,9 +282,16 @@ class LocalLLMProvider:
         timeout_seconds: int = 60,
         http_client: Any | None = None,
     ) -> None:
-        self.base_url = (base_url or os.environ.get("LLM_BASE_URL", "")).rstrip("/")
-        self.api_key = api_key or os.environ.get("LLM_API_KEY", "")
-        self.model = model or os.environ.get("LLM_MODEL", "gpt-4o-mini")
+        # 只有 None 才回落到环境变量；显式传空字符串表示"明确不配置"。
+        # 用 `or` 会让 "" 被当成未传，静默捡起本机真实凭据并发起网络请求，
+        # 导致单测在有凭据的机器上行为不确定，也让缺配置失去明确报错路径。
+        self.base_url = (
+            base_url if base_url is not None else os.environ.get("LLM_BASE_URL", "")
+        ).rstrip("/")
+        self.api_key = api_key if api_key is not None else os.environ.get("LLM_API_KEY", "")
+        self.model = (
+            model if model is not None else os.environ.get("LLM_MODEL", "gpt-4o-mini")
+        )
         self.timeout_seconds = timeout_seconds
         self._http_client = http_client
 
@@ -393,11 +400,19 @@ class AnthropicLLMProvider:
         timeout_seconds: int = 60,
         http_client: Any | None = None,
     ) -> None:
+        # 与 LocalLLMProvider 一致：只有 None 才回落环境变量，
+        # 显式空字符串视为"明确不配置"，避免静默继承另一家厂商的地址与密钥。
         self.base_url = (
-            base_url or os.environ.get("LLM_BASE_URL", "https://api.anthropic.com")
+            base_url
+            if base_url is not None
+            else os.environ.get("LLM_BASE_URL", "https://api.anthropic.com")
         ).rstrip("/")
-        self.api_key = api_key or os.environ.get("LLM_API_KEY", "")
-        self.model = model or os.environ.get("LLM_MODEL", "claude-3-5-sonnet-20241022")
+        self.api_key = api_key if api_key is not None else os.environ.get("LLM_API_KEY", "")
+        self.model = (
+            model
+            if model is not None
+            else os.environ.get("LLM_MODEL", "claude-3-5-sonnet-20241022")
+        )
         self.timeout_seconds = timeout_seconds
         self._http_client = http_client
 

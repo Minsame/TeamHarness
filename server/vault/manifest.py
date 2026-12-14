@@ -75,6 +75,16 @@ class ManifestEntry:
             return f"harness/rules/{self.asset_id}.md"
         return f"projects/{self.project}/{folder}/{self.asset_id}.md"
 
+    @property
+    def qualified_id(self) -> str:
+        """跨项目唯一的键（`proj/R001` 或顶层 `R001`）。
+
+        短 ID 只在单个项目内唯一——两个项目各自有 R001 是常态而非异常。
+        凡是「按目录扫出来的」集合都必须用它做键，否则同名资产互相覆盖，
+        只剩字典里最后写入的那一条。
+        """
+        return f"{self.project}/{self.asset_id}" if self.project else self.asset_id
+
     def to_dict(self) -> dict:
         return {
             "asset_id": self.asset_id,
@@ -102,6 +112,9 @@ class Manifest:
     generated_at: str = ""
     prompt_version: str = ""
     entries: list[ManifestEntry] = field(default_factory=list)
+    # 需要人工确认的判定。它们不写进仓库（服务端不改客户端资产），
+    # 只随清单下发，由客户端展示给人和开发时的模型。
+    pending: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -111,6 +124,7 @@ class Manifest:
             "generated_at": self.generated_at or datetime.now().isoformat(timespec="seconds"),
             "prompt_version": self.prompt_version,
             "entries": [entry.to_dict() for entry in self.entries],
+            "pending": self.pending,
         }
 
 
@@ -122,6 +136,10 @@ class LocalAsset:
     path: Path
     rel_path: str
     content_hash: str
+    # 限定 ID（project/短 ID，顶层则为短 ID）。dict 键用它，asset_id 保留短形式
+    qualified_id: str = ""
+    project: str = ""
+    kind: str = "rule"
 
 
 @dataclass
@@ -217,6 +235,7 @@ def load_manifest(path: Path | str) -> Manifest | None:
         generated_at=raw.get("generated_at", ""),
         prompt_version=raw.get("prompt_version", ""),
         entries=entries,
+        pending=list(raw.get("pending") or []),
     )
 
 
@@ -273,13 +292,50 @@ def scan_local(root: Path | str) -> dict[str, LocalAsset]:
         except (OSError, UnicodeDecodeError):
             continue
         asset_id = _asset_id_from_file(path)
-        assets[asset_id] = LocalAsset(
+        rel = path.relative_to(base)
+        parts = rel.parts
+        # 两种合法路径形态：harness/rules/x.md、projects/<项目>/<分区>/x.md
+        if parts[0] == "projects" and len(parts) >= 4:
+            project = parts[1]
+            kind = _kind_from_folder(parts[2])
+        else:
+            project = ""
+            kind = _kind_from_folder(parts[1]) if len(parts) >= 3 else "rule"
+        qualified = f"{project}/{asset_id}" if project else asset_id
+        assets[qualified] = LocalAsset(
             asset_id=asset_id,
             path=path,
-            rel_path=str(path.relative_to(base)).replace("\\", "/"),
+            rel_path=str(rel).replace("\\", "/"),
             content_hash=compute_hash(text),
+            qualified_id=qualified,
+            project=project,
+            kind=kind,
         )
     return assets
+
+
+def _kind_from_folder(folder: str) -> str:
+    """分区目录名 → 资产类型。未知目录按规则处理，与 resolved_path 的兜底一致。"""
+    return {"rules": "rule", "gotchas": "gotcha", "scenarios": "scenario"}.get(
+        folder, "rule"
+    )
+
+
+def _resolve_alias(local: dict[str, LocalAsset], project: str, alias: str) -> str | None:
+    """把清单里的短 ID 别名解析成 scan_local 的限定键。
+
+    解析顺序：先在同一项目下找（合并通常发生在项目内），再找顶层，最后才在
+    各项目里找唯一匹配。多项目同名时返回 None 而不是任取一个——误吞别人的
+    规则比漏处理更糟。
+    """
+    if project:
+        qualified = f"{project}/{alias}"
+        if qualified in local:
+            return qualified
+    if alias in local:
+        return alias
+    hits = [key for key, asset in local.items() if asset.asset_id == alias]
+    return hits[0] if len(hits) == 1 else None
 
 
 def _write_text(path: Path, content: str) -> None:
@@ -344,11 +400,11 @@ def adopt(
 
     local = scan_local(base)
 
-    # 别名反查：本地某个 ID 可能是清单里另一条资产的旧名
-    alias_owner: dict[str, str] = {}
+    # 别名反查：本地某个 ID 可能是清单里另一条资产的旧名。
+    # 记短 ID 集合即可——「本地独有」判定只关心这个 ID 是否已被别的条目认领。
+    alias_short: set[str] = set()
     for entry in manifest.entries:
-        for alias in entry.aliases:
-            alias_owner[alias] = entry.asset_id
+        alias_short.update(entry.aliases)
 
     seen: set[str] = set()
     backup_ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -357,35 +413,40 @@ def adopt(
 
     for entry in manifest.entries:
         asset_id = entry.asset_id
-        seen.add(asset_id)
+        seen.add(entry.qualified_id)
         target_rel = entry.resolved_path()
         target = base / target_rel
         incoming_hash = entry.resolved_hash()
 
-        current = local.get(asset_id)
+        current = local.get(entry.qualified_id)
         # 别名里哪些在本机真实存在：它们代表「这条新规则吞掉的旧条目」。
         # 必须先查这个再做「本地有没有」的判断——合并产出的新 ID（R055）
         # 在本机必然不存在，若先判 current is None 就会走成「新增」，
         # 旧文件留在原地，注入时同一条规则出现两次。
-        local_aliases = [alias for alias in entry.aliases if alias in local]
+        # 别名是短 ID，要经 _resolve_alias 解析成限定键再落回字典。
+        alias_hits: list[tuple[str, str]] = []
+        for alias in entry.aliases:
+            resolved = _resolve_alias(local, entry.project, alias)
+            if resolved is not None:
+                alias_hits.append((alias, resolved))
 
-        if local_aliases:
+        if alias_hits:
             if not dry_run:
                 if backup:
-                    for alias in local_aliases:
-                        _copy_backup(local[alias].path, backup_root, local[alias].rel_path)
+                    for _, key in alias_hits:
+                        _copy_backup(local[key].path, backup_root, local[key].rel_path)
                 if entry.content:
                     _write_text(target, entry.content)
                 else:
                     result.errors.append(f"{asset_id}：清单条目缺少正文，跳过")
                     continue
                 # 旧文件删掉，否则注入时同一条规则会出现两次
-                for alias in local_aliases:
+                for _, key in alias_hits:
                     try:
-                        local[alias].path.unlink()
+                        local[key].path.unlink()
                     except OSError as exc:
-                        result.errors.append(f"{alias}：旧文件删除失败：{exc}")
-            result.replaced.append(f"{','.join(local_aliases)}→{asset_id}")
+                        result.errors.append(f"{key}：旧文件删除失败：{exc}")
+            result.replaced.append(f"{','.join(a for a, _ in alias_hits)}→{asset_id}")
             continue
 
         if current is None:
@@ -408,9 +469,9 @@ def adopt(
         result.pending.append(asset_id)
 
     # 本地有、清单没有：本地新增尚未上报，原样保留
-    for asset_id in local:
-        if asset_id not in seen and asset_id not in alias_owner:
-            result.local_only.append(asset_id)
+    for key, asset in local.items():
+        if key not in seen and asset.asset_id not in alias_short:
+            result.local_only.append(key)
 
     return result
 
