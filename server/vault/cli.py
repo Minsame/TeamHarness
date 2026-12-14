@@ -1,0 +1,426 @@
+"""vault 命令行入口：login / bootstrap / status / materialize。
+
+命令设计只覆盖「换机换账号」这条主线，不做 git 的通用封装——
+pull/push 在 M2 会挂在 `sync` 子命令上，M1 先把身份与骨架打通。
+
+退出码约定（供脚本与 CI 使用）：
+- 0：全部成功
+- 1：有失败步骤（CLI 会把原因打到 stderr）
+- 2：参数错误（argparse 默认）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from server.vault.bootstrap import bootstrap, default_local_root
+from server.vault.layout import vault_summary
+from server.vault.manifest import MANIFEST_RELPATH, adopt, load_manifest
+from server.vault.materialize import detect_softwares, materialize
+from server.vault.profile import (
+    ensure_profile,
+    get_active_account,
+    list_profiles,
+    load_profile,
+    set_active_account,
+)
+from server.vault.paths import app_home, profile_dir
+from server.vault.sync import sync
+
+
+def _ensure_utf8_stdout() -> None:
+    """把标准输出切到 UTF-8。
+
+    Windows 控制台默认代码页常是 GBK，直接 print 中文在部分终端会抛
+    UnicodeEncodeError；统一重配为 utf-8 并允许替换字符，保证不因编码崩掉。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            # 被重定向到不支持 reconfigure 的对象时忽略，保持默认行为
+            continue
+
+
+def _parse_softwares(raw: str | None) -> list[str] | None:
+    """解析 --software 参数（逗号分隔）；空值返回 None 表示自动探测。"""
+    if not raw:
+        return None
+    items = [item.strip() for item in raw.split(",") if item.strip()]
+    return items or None
+
+
+# ---------------------------------------------------------------------------
+# 子命令实现
+# ---------------------------------------------------------------------------
+
+
+def _cmd_login(args: argparse.Namespace) -> int:
+    """登记（或切换）账号：只写 profile，不动仓库。"""
+    profile = ensure_profile(
+        args.account,
+        vault_url=args.vault_url or "",
+        local_root=args.local_root or "",
+    )
+    set_active_account(args.account)
+
+    print(f"已登录账号：{profile.account}")
+    print(f"  device_id ：{profile.device_id}")
+    print(f"  本机目录  ：{profile_dir(profile.account)}")
+    if profile.local_root:
+        print(f"  vault 路径：{profile.local_root}")
+    else:
+        print(f"  vault 路径：（尚未 bootstrap，默认将落在 {default_local_root(profile.account)}）")
+    print("下一步：harness bootstrap")
+    return 0
+
+
+def _cmd_bootstrap(args: argparse.Namespace) -> int:
+    """执行 bootstrap 并打印逐步结果。"""
+    account = args.account or get_active_account()
+    if not account:
+        print("尚未登录任何账号，请先执行：harness login <账号>", file=sys.stderr)
+        return 1
+
+    result = bootstrap(
+        account,
+        vault_url=args.vault_url or "",
+        local_root=args.local_root,
+        device_id=args.device_id or "",
+        force=args.force,
+        dry_run=args.dry_run,
+        softwares=_parse_softwares(args.software),
+        skip_materialize=args.skip_materialize,
+    )
+
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(f"bootstrap：{result.account}（device {result.device_id}）")
+        print(f"vault 路径：{result.local_root}")
+        for step in result.steps:
+            mark = "OK  " if step.ok else "FAIL"
+            print(f"  [{mark}] {step.name:<12} {step.detail}")
+
+        report = result.materialize_report
+        if report and not args.dry_run:
+            # 冲突单独列出来：这是唯一需要人看一眼的状态
+            conflict = [a for a in report.actions if a.action == "conflict"]
+            if conflict:
+                print("")
+                print("有文件因本机内容不同被保留（未覆盖）：")
+                for action in conflict:
+                    print(f"  - {action.target}")
+
+        if result.context_path:
+            print("")
+            print(f"上下文快照已生成：{result.context_path}")
+            print("agent 开场可以直接读这份文件，不必再让人复述背景。")
+
+    return 0 if result.ok else 1
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    """展示当前账号、仓库与物化基线。"""
+    active = get_active_account()
+    profiles = list_profiles()
+    payload: dict = {
+        "app_home": str(app_home()),
+        "active_account": active,
+        "profiles": [
+            {
+                "account": p.account,
+                "device_id": p.device_id,
+                "local_root": p.local_root,
+                "vault_url": p.vault_url,
+            }
+            for p in profiles
+        ],
+    }
+
+    if active:
+        profile = load_profile(active)
+        if profile is not None:
+            root = Path(profile.local_root) if profile.local_root else default_local_root(active)
+            payload["summary"] = vault_summary(root)
+            payload["installed_softwares"] = detect_softwares()
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if active else 1
+
+    if not active:
+        print("尚未登录任何账号。")
+        print("执行：harness login <账号> [--vault-url <仓库地址>]")
+        return 1
+
+    profile = load_profile(active)
+    print(f"当前账号：{active}")
+    if profile is not None:
+        print(f"  device_id ：{profile.device_id}")
+        print(f"  vault 地址：{profile.vault_url or '（本地仓库，无远端）'}")
+        root = Path(profile.local_root) if profile.local_root else default_local_root(active)
+        print(f"  vault 路径：{root}")
+        summary = payload.get("summary") or {}
+        print(
+            f"  资产      ：规则 {summary.get('rules_total', 0)} 条"
+            f"，踩坑 {summary.get('gotchas_total', 0)} 条"
+            f"，场景 {summary.get('scenario_total', 0)} 条"
+            f"，项目 {len(summary.get('projects') or [])} 个"
+        )
+        print(f"  Git 仓库  ：{'是' if summary.get('has_git') else '否'}")
+        software = payload.get("installed_softwares") or []
+        print(f"  已装软件  ：{'、'.join(software) if software else '（未探测到已知软件）'}")
+
+    others = [p.account for p in profiles if p.account != active]
+    if others:
+        print(f"  其它账号  ：{'、'.join(others)}")
+    return 0
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    """预演并执行一次同步。"""
+    account = args.account or get_active_account()
+    if not account:
+        print("尚未登录任何账号，请先执行：harness login <账号>", file=sys.stderr)
+        return 1
+
+    profile = load_profile(account)
+    if profile is None:
+        print(f"账号 {account} 没有 profile 记录", file=sys.stderr)
+        return 1
+
+    root = Path(args.local_root) if args.local_root else Path(
+        profile.local_root or default_local_root(account)
+    )
+    if not root.is_dir():
+        print(f"vault 目录不存在：{root}（请先 bootstrap）", file=sys.stderr)
+        return 1
+
+    result = sync(
+        root,
+        remote=args.remote,
+        branch=args.branch,
+        dry_run=args.dry_run,
+        auto_commit=not args.no_commit,
+        commit_message=args.message,
+        push_enabled=not args.no_push,
+    )
+
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if result.ok else 1
+
+    prefix = "[预演] " if args.dry_run else ""
+    for step in result.steps:
+        mark = "OK  " if step.ok else "FAIL"
+        print(f"{prefix}[{mark}] {step.name:<8} {step.detail}")
+
+    plan = result.plan
+    if plan and plan.has_remote:
+        print("")
+        print(f"本地改动 {len(plan.local_changes)} 项，远端改动 {len(plan.remote_changes)} 项")
+
+    if result.archived:
+        print("")
+        print(f"两侧都改、已保留本机版本的文件（远端版本留档）：{len(result.archived)} 个")
+        for rel in result.archived[:10]:
+            print(f"  - {rel}")
+        if len(result.archived) > 10:
+            print(f"  …… 其余 {len(result.archived) - 10} 个见留档目录")
+        if result.conflict_dir:
+            print(f"  留档目录：{result.conflict_dir}")
+
+    print("")
+    print(result.message or ("同步完成" if result.ok else "同步未完成"))
+    return 0 if result.ok else 1
+
+
+def _cmd_adopt(args: argparse.Namespace) -> int:
+    """把夜间分析产出的清单合入本地。"""
+    account = args.account or get_active_account()
+    if not account:
+        print("尚未登录任何账号，请先执行：harness login <账号>", file=sys.stderr)
+        return 1
+
+    profile = load_profile(account)
+    if profile is None:
+        print(f"账号 {account} 没有 profile 记录", file=sys.stderr)
+        return 1
+
+    root = Path(args.local_root) if args.local_root else Path(
+        profile.local_root or default_local_root(account)
+    )
+    if not root.is_dir():
+        print(f"vault 目录不存在：{root}（请先 bootstrap）", file=sys.stderr)
+        return 1
+
+    manifest_path = Path(args.manifest) if args.manifest else root / MANIFEST_RELPATH
+    try:
+        manifest = load_manifest(manifest_path)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if manifest is None:
+        print(f"未找到清单：{manifest_path}")
+        print("夜间分析尚未产出，或还没有执行过同步。")
+        return 0
+
+    result = adopt(
+        root,
+        manifest,
+        dry_run=args.dry_run,
+        backup=not args.no_backup,
+    )
+
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if result.ok else 1
+
+    prefix = "[预演] " if args.dry_run else ""
+    print(f"{prefix}批次 {manifest.batch_id or '（未标注）'}，清单 {len(manifest.entries)} 条")
+    print(
+        f"{prefix}新增 {len(result.added)}，替换 {len(result.replaced)}，"
+        f"待确认 {len(result.pending)}，跳过 {len(result.skipped)}，"
+        f"本地独有 {len(result.local_only)}"
+    )
+
+    if result.pending:
+        print("")
+        print("以下条目本地与清单版本不同，已放进待确认队列（没有自动覆盖）：")
+        for asset_id in result.pending[:10]:
+            print(f"  - {asset_id}")
+        if result.pending_dir:
+            print(f"  队列目录：{result.pending_dir}")
+
+    for error in result.errors:
+        print(f"  错误：{error}", file=sys.stderr)
+
+    return 0 if result.ok else 1
+
+
+def _cmd_materialize(args: argparse.Namespace) -> int:
+    """单独重跑物化（改了 harness 但不想重走整个 bootstrap 时用）。"""
+    account = args.account or get_active_account()
+    if not account:
+        print("尚未登录任何账号，请先执行：harness login <账号>", file=sys.stderr)
+        return 1
+    profile = load_profile(account)
+    if profile is None:
+        print(f"账号 {account} 没有 profile 记录，请先执行：harness login {account}", file=sys.stderr)
+        return 1
+
+    root = Path(args.local_root) if args.local_root else Path(profile.local_root or default_local_root(account))
+    if not root.is_dir():
+        print(f"vault 目录不存在：{root}（请先 bootstrap）", file=sys.stderr)
+        return 1
+
+    report = materialize(
+        root,
+        account=account,
+        softwares=_parse_softwares(args.software),
+        force=args.force,
+        dry_run=args.dry_run,
+    )
+
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.ok else 1
+
+    counts = report.counts()
+    prefix = "[预演] " if args.dry_run else ""
+    print(f"{prefix}物化完成：写入 {counts['copied']}、跳过 {counts['skipped']}、"
+          f"冲突 {counts['conflict']}、失败 {counts['error']}")
+    for note in report.notes:
+        print(f"  提示：{note}")
+    for error in report.errors:
+        print(f"  错误：{error}")
+    for action in report.actions:
+        if action.action in ("conflict", "error"):
+            print(f"  - {action.action}: {action.target or action.software}（{action.detail}）")
+    return 0 if report.ok else 1
+
+
+# ---------------------------------------------------------------------------
+# 参数解析
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造命令行解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="harness",
+        description="个人金库：跨账号、跨机器同步 harness、项目与对话记录",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_login = sub.add_parser("login", help="登记或切换账号（不拉仓库）")
+    p_login.add_argument("account", help="账号名")
+    p_login.add_argument("--vault-url", default="", help="远端 vault 仓库地址")
+    p_login.add_argument("--local-root", default="", help="本机 vault 落盘目录")
+    p_login.set_defaults(func=_cmd_login)
+
+    p_boot = sub.add_parser("bootstrap", help="一条命令恢复本机上下文（克隆/初始化 + 物化 + 快照）")
+    p_boot.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_boot.add_argument("--vault-url", default="", help="远端 vault 仓库地址")
+    p_boot.add_argument("--local-root", default=None, help="本机 vault 落盘目录")
+    p_boot.add_argument("--device-id", default="", help="显式指定 device_id（迁移用）")
+    p_boot.add_argument("--force", action="store_true", help="允许覆盖本机内容不同的同名文件")
+    p_boot.add_argument("--dry-run", action="store_true", help="只预演，不写任何文件")
+    p_boot.add_argument("--software", default="", help="限定物化目标，逗号分隔（如 trae,claude_code）")
+    p_boot.add_argument("--skip-materialize", action="store_true", help="跳过物化，只做骨架与快照")
+    p_boot.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_boot.set_defaults(func=_cmd_bootstrap)
+
+    p_status = sub.add_parser("status", help="查看当前账号、仓库与软件探测结果")
+    p_status.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_mat = sub.add_parser("materialize", help="把 harness 重新物化到本机记忆目录")
+    p_mat.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mat.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mat.add_argument("--software", default="", help="限定目标，逗号分隔")
+    p_mat.add_argument("--force", action="store_true", help="允许覆盖本机内容不同的文件")
+    p_mat.add_argument("--dry-run", action="store_true", help="只预演")
+    p_mat.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mat.set_defaults(func=_cmd_materialize)
+
+    p_sync = sub.add_parser("sync", help="与远端同步（本机为准，冲突留档）")
+    p_sync.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_sync.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_sync.add_argument("--remote", default="origin", help="远端名")
+    p_sync.add_argument("--branch", default="", help="分支，缺省用当前分支")
+    p_sync.add_argument("--dry-run", action="store_true", help="只预演，不提交不推送")
+    p_sync.add_argument("--no-commit", action="store_true", help="不自动提交，要求工作区干净")
+    p_sync.add_argument("--no-push", action="store_true", help="只拉不推")
+    p_sync.add_argument("--message", default="", help="自定义提交信息")
+    p_sync.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_sync.set_defaults(func=_cmd_sync)
+
+    p_adopt = sub.add_parser("adopt", help="合入夜间分析产出的清单")
+    p_adopt.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_adopt.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_adopt.add_argument("--manifest", default="", help="清单路径，缺省 <vault>/distilled/manifest.json")
+    p_adopt.add_argument("--dry-run", action="store_true", help="只报告，不写文件")
+    p_adopt.add_argument("--no-backup", action="store_true", help="覆盖前不留备份（不建议）")
+    p_adopt.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_adopt.set_defaults(func=_cmd_adopt)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI 入口。"""
+    _ensure_utf8_stdout()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

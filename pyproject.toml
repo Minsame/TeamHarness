@@ -28,6 +28,10 @@ dependencies = [
     "cryptography>=42.0",
 ]
 
+[project.scripts]
+# 个人金库命令行：login / bootstrap / status / materialize
+harness = "server.vault.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
