@@ -21,9 +21,10 @@ _tmp_*
 *.tmp
 *.log
 
-# 环境与密钥
+# 环境与密钥（示例文件除外，用于给出必填变量清单）
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 

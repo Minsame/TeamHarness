@@ -18,13 +18,48 @@ from pathlib import Path
 
 logger = logging.getLogger("server.app")
 
+# 旧团队链路（team / comm / A2A 发现）默认关闭：个人金库部署不需要多成员路由，
+# 留一个环境变量开回即可，回退成本为零。
+LEGACY_TEAM_ROUTES_ENV = "TEAMHARNESS_ENABLE_LEGACY_ROUTES"
+
+# 跨域白名单：前端与 API 同源（nginx / 桌面包内挂载），只放行本机调试来源；
+# 需要额外来源时用 TEAMHARNESS_CORS_ORIGINS 逗号分隔配置，且不允许 "*"。
+CORS_ORIGINS_ENV = "TEAMHARNESS_CORS_ORIGINS"
+DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+)
+
+
+def legacy_team_routes_enabled() -> bool:
+    """是否注册已停用的团队链路路由（team / comm / well-known）。"""
+    raw = os.environ.get(LEGACY_TEAM_ROUTES_ENV, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def cors_origins() -> list[str]:
+    """跨域白名单（去重保序）；显式写 "*" 会被忽略，避免与 credentials 并存。"""
+    raw = os.environ.get(CORS_ORIGINS_ENV, "").strip()
+    candidates = (
+        [item.strip() for item in raw.split(",")] if raw else list(DEFAULT_CORS_ORIGINS)
+    )
+    seen: list[str] = []
+    for origin in candidates:
+        if origin and origin != "*" and origin not in seen:
+            seen.append(origin)
+    return seen
+
 
 # ---------------------------------------------------------------------------
 # 各 role 的 router 注册表
 # ---------------------------------------------------------------------------
 
 def _register_asset_routers(app) -> None:
-    """asset 角色路由：webhook / binding / governance / assets / team / system。"""
+    """asset 角色路由：webhook / binding / governance / assets（+ 可选的 team / comm）。
+
+    team / comm / well-known（A2A 发现）属于旧团队链路，个人金库默认不注册；
+    需要时设 TEAMHARNESS_ENABLE_LEGACY_ROUTES=1 开回。
+    """
     from server.infra_git.webhook import router as webhook_router
     from server.binding.api import (
         auth_router,
@@ -34,8 +69,6 @@ def _register_asset_routers(app) -> None:
     )
     from server.governance.metrics import governance_router
     from server.assets.api import assets_router
-    from server.team.api import team_router
-    from server.comm.api import comm_router, well_known_router
 
     app.include_router(webhook_router)
     app.include_router(binding_router)
@@ -44,11 +77,24 @@ def _register_asset_routers(app) -> None:
     app.include_router(tool_router)
     app.include_router(governance_router)
     app.include_router(assets_router)
-    app.include_router(team_router)
-    app.include_router(comm_router)
-    # A2A 公开发现端点（无鉴权）：GET /.well-known/agent-card.json
-    app.include_router(well_known_router)
-    logger.info("asset role: webhook + binding + governance + assets + team + comm + well-known routers registered")
+
+    if legacy_team_routes_enabled():
+        from server.team.api import team_router
+        from server.comm.api import comm_router, well_known_router
+
+        app.include_router(team_router)
+        app.include_router(comm_router)
+        # A2A 公开发现端点（无鉴权）：GET /.well-known/agent-card.json
+        app.include_router(well_known_router)
+        logger.info(
+            "asset role: webhook + binding + governance + assets + legacy team/comm/well-known routers registered"
+        )
+    else:
+        logger.info(
+            "asset role: webhook + binding + governance + assets routers registered"
+            "（team/comm/well-known 默认停用，设 %s=1 可开回）",
+            LEGACY_TEAM_ROUTES_ENV,
+        )
 
 
 def _register_recall_routers(app) -> None:
@@ -238,7 +284,12 @@ def _configure_asset_services(db) -> None:
     except Exception as exc:
         logger.warning("assets 服务注入失败: %s", exc)
 
-    # --- team 域（团队与成员管理） ---
+    # --- team 域（团队与成员管理，旧团队链路） ---
+    # 未注册 team/comm 路由时无需注入对应服务
+    if not legacy_team_routes_enabled():
+        logger.info("旧团队链路（team / comm）默认停用，跳过服务注入")
+        return
+
     try:
         from server.team.api import configure_team_api
 
@@ -535,10 +586,10 @@ def create_app(role: str):
         description=f"TeamHarness {role} 服务（docker-compose 部署）",
     )
 
-    # CORS 中间件：允许跨域访问（同源时无副作用，跨域时放行预检）
+    # CORS 中间件：前端与 API 同源，只放行白名单来源（禁止 "*" + credentials 并存）
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=cors_origins(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

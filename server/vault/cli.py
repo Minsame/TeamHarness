@@ -1,7 +1,7 @@
 """vault 命令行入口。
 
 命令划分对应两个角色：
-- 客户端（笔记本）：login / bootstrap / status / materialize / sync / adopt / resume / context / inject
+- 客户端（笔记本）：login / bootstrap / status / materialize / migrate / sync / adopt / resume / context / inject
 - 服务端（家里那台）：analyze / dossier
 
 命令设计只覆盖「换机换账号」这条主线，不做 git 的通用封装。
@@ -26,6 +26,7 @@ from server.vault.dossier import DossierError, apply_dossier, run_dossier
 from server.vault.layout import vault_summary
 from server.vault.manifest import MANIFEST_RELPATH, adopt, load_manifest
 from server.vault.materialize import detect_softwares, materialize
+from server.vault.migrate import migrate_legacy
 from server.vault.profile import (
     ensure_profile,
     get_active_account,
@@ -621,6 +622,65 @@ def _cmd_materialize(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    """旧 TeamHarness 仓库布局 → vault 布局（只改名挪位置，不覆盖）。"""
+    account = args.account or get_active_account() or ""
+    if args.source:
+        source_root = Path(args.source)
+    else:
+        if not account:
+            print("尚未登录任何账号，请先执行：harness login <账号> 或传 --account", file=sys.stderr)
+            return 1
+        profile = load_profile(account)
+        if profile is None:
+            print(f"账号 {account} 没有 profile 记录", file=sys.stderr)
+            return 1
+        source_root = Path(args.local_root) if args.local_root else Path(
+            profile.local_root or default_local_root(account)
+        )
+    if not source_root.is_dir():
+        print(f"源目录不存在：{source_root}", file=sys.stderr)
+        return 1
+    if not account:
+        print("迁移需要归属账号：请传 --account 或先 harness login <账号>", file=sys.stderr)
+        return 1
+
+    try:
+        result = migrate_legacy(
+            source_root,
+            account=account,
+            target=args.target or None,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if result.ok else 1
+
+    counts = result.counts()
+    prefix = "[预演] " if args.dry_run else ""
+    print(f"{prefix}迁移 {result.source_root} → {result.target_root}")
+    print(f"{prefix}移动 {counts['moved']}、跳过 {counts['skipped']}、"
+          f"冲突 {counts['conflict']}、更新 {counts['updated']}")
+    for note in result.notes:
+        print(f"  提示：{note}")
+    conflicts = [a for a in result.actions if a.kind == "conflict"]
+    if conflicts:
+        print("以下文件目标已存在且内容不同（双方均保留原样，请人工合并）：")
+        for action in conflicts[:10]:
+            print(f"  - {action.source} → {action.target}")
+        if len(conflicts) > 10:
+            print(f"  …… 另有 {len(conflicts) - 10} 条")
+    for error in result.errors:
+        print(f"  错误：{error}", file=sys.stderr)
+    if not args.dry_run and counts["moved"]:
+        print("下一步：检查后提交（git add -A && git commit），再 harness bootstrap")
+    return 0 if result.ok else 1
+
+
 # ---------------------------------------------------------------------------
 # 参数解析
 # ---------------------------------------------------------------------------
@@ -739,6 +799,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_dossier.add_argument("--no-backup", action="store_true", help="--apply 覆盖前不留备份（不建议）")
     p_dossier.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_dossier.set_defaults(func=_cmd_dossier)
+
+    p_migrate = sub.add_parser(
+        "migrate",
+        help="把旧 TeamHarness 仓库布局（rules/ + modules/）迁移到 vault 布局（harness/ + projects/）",
+    )
+    p_migrate.add_argument("source", nargs="?", default="", help="旧仓库目录；省略时用当前账号 vault 目录")
+    p_migrate.add_argument("--target", default="", help="目标 vault 目录；省略时原地迁移")
+    p_migrate.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_migrate.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_migrate.add_argument("--dry-run", action="store_true", help="只预演，不移动任何文件")
+    p_migrate.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_migrate.set_defaults(func=_cmd_migrate)
 
     return parser
 

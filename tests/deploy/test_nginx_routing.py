@@ -49,11 +49,17 @@ ROLES = ("asset", "recall", "distill")
 
 @dataclass(frozen=True)
 class NginxLocation:
-    """一条 location 规则。modifier: ""（前缀）/ "="（精确）/ "~"|"~*"（正则）。"""
+    """一条 location 规则。
+
+    modifier: ""（前缀）/ "="（精确）/ "^~"（前缀优先，不再匹配正则）/ "~"|"~*"（正则）。
+    upstream: proxy_pass 目标 upstream 名；None 表示非代理（静态 / return）。
+    returns:  body 里 return 的状态码（如 "404"）；无 return 为空字符串。
+    """
 
     modifier: str
     path: str
     upstream: str | None  # proxy_pass 目标 upstream 名；None = 非代理（静态/return）
+    returns: str = ""  # return 的状态码；非 return location 为空
 
 
 @dataclass(frozen=True)
@@ -75,25 +81,34 @@ def parse_nginx_conf(text: str) -> NginxConf:
         path = m.group(2)
         body = m.group(3)
         pm = re.search(r"proxy_pass\s+http://([\w-]+)\s*;", body)
-        locations.append(NginxLocation(modifier, path, pm.group(1) if pm else None))
+        rm = re.search(r"return\s+(\d{3})\b", body)
+        locations.append(
+            NginxLocation(modifier, path, pm.group(1) if pm else None, rm.group(1) if rm else "")
+        )
     return NginxConf(upstreams, locations)
 
 
-def resolve_upstream(path: str, locations: list[NginxLocation]) -> str | None:
-    """模拟 nginx location 匹配（仅 API 路径场景）。
+def resolve_location(path: str, locations: list[NginxLocation]) -> NginxLocation | None:
+    """模拟 nginx location 匹配（仅 API 路径场景），返回命中的 location。
 
-    规则：精确（=）优先 → 最长前缀匹配（含 ^~）。
-    正则 location（~ / ~*，当前配置仅 \\.js$ 静态资源）不参与 API 路径模拟。
+    规则：精确（=）优先 → 最长前缀匹配（含 ^~）；正则 location（~ / ~*，
+    当前配置仅 \\.js$ 静态资源）不参与 API 路径模拟。
     """
     for loc in locations:
         if loc.modifier == "=" and loc.path == path:
-            return loc.upstream
+            return loc
     best: NginxLocation | None = None
     for loc in locations:
         if loc.modifier in ("", "^~") and path.startswith(loc.path):
             if best is None or len(loc.path) > len(best.path):
                 best = loc
-    return best.upstream if best else None
+    return best
+
+
+def resolve_upstream(path: str, locations: list[NginxLocation]) -> str | None:
+    """命中 location 的 proxy_pass 目标 upstream；命中 404 阻断或未命中返回 None。"""
+    loc = resolve_location(path, locations)
+    return loc.upstream if loc else None
 
 
 # ---------------------------------------------------------------------------
@@ -185,13 +200,27 @@ class TestConfParsing:
             f"upstream 集合应为 {set(UPSTREAM_ROLE)}，实际 {set(conf.upstreams)}"
         )
 
-    def test_v1_location均有upstream(self, conf: NginxConf) -> None:
+    def test_v1_location要么代理到合法upstream要么显式404(
+        self, conf: NginxConf
+    ) -> None:
+        """每条 /v1 location 要么有合法 upstream，要么是显式 404 阻断（旧团队链路）。"""
         v1_locs = [loc for loc in conf.locations if loc.path.startswith("/v1")]
         assert v1_locs, "未解析到任何 /v1 location"
+        proxied = 0
         for loc in v1_locs:
+            if loc.returns:
+                assert loc.returns == "404", (
+                    f"location {loc.modifier} {loc.path} 只允许显式 404 阻断，实际 return {loc.returns}"
+                )
+                assert loc.upstream is None, (
+                    f"location {loc.modifier} {loc.path} 同时配置了 return 与 proxy_pass"
+                )
+                continue
+            proxied += 1
             assert loc.upstream in UPSTREAM_ROLE, (
                 f"location {loc.modifier} {loc.path} 的 proxy_pass 目标非法: {loc.upstream}"
             )
+        assert proxied >= 4, f"代理到上游的 /v1 location 数量异常: {proxied}"
 
     def test_存在v1兜底location(self, conf: NginxConf) -> None:
         fallbacks = [
@@ -209,7 +238,9 @@ class TestLocationHasRoutes:
     def test_每条v1_location目标角色拥有匹配路由(
         self, conf: NginxConf, role_routes: dict
     ) -> None:
-        v1_locs = [loc for loc in conf.locations if loc.path.startswith("/v1")]
+        v1_locs = [
+            loc for loc in conf.locations if loc.path.startswith("/v1") and loc.upstream
+        ]
         for loc in v1_locs:
             role = UPSTREAM_ROLE[loc.upstream]
             routes = role_routes[role]
@@ -247,8 +278,6 @@ KEY_ENDPOINTS = [
     ("POST", "/v1/llm/chat", "distill"),
     ("GET", "/v1/llm/budget", "distill"),
     ("POST", "/v1/webhook/git", "asset"),
-    ("GET", "/v1/comm/peers", "asset"),
-    ("POST", "/v1/comm/heartbeat", "asset"),
     ("GET", "/v1/system/info", "asset"),
 ]
 
@@ -308,7 +337,8 @@ class TestFullCoverage:
                             f"{method} {concrete}（{role} 注册，模板 {tpl}）"
                             f"经 nginx 转发到 {upstream}，但 {target} 角色无此路由"
                         )
-        assert checked > 50, f"反向检查覆盖路由数异常偏少: {checked}"
+        # 默认配置下旧团队链路（team/comm/well-known）不注册，路由数约 40 条
+        assert checked > 30, f"反向检查覆盖路由数异常偏少: {checked}"
         assert not failures, (
             f"{len(failures)} 条路由存在 nginx 转发黑洞:\n" + "\n".join(failures[:20])
         )
@@ -354,3 +384,44 @@ class TestBoundary:
         ]
         assert resolve_upstream("/v1/exact", locs) == "distill-service"
         assert resolve_upstream("/v1/other", locs) == "asset-service"
+
+
+# ---------------------------------------------------------------------------
+# Section 6: 旧团队链路入口层阻断 + webhook / 上传体积收口
+# ---------------------------------------------------------------------------
+
+
+class TestLegacyRoutesBlocked:
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/v1/comm/peers",
+            "/v1/comm/ask",
+            "/v1/team/members",
+            "/v1/team/teams/tree",
+            "/.well-known/agent-card.json",
+        ],
+    )
+    def test_旧团队链路在nginx层直接404(
+        self, conf: NginxConf, path: str
+    ) -> None:
+        loc = resolve_location(path, conf.locations)
+        assert loc is not None, f"{path} 未命中任何 location"
+        assert loc.returns == "404", (
+            f"{path} 应被 nginx 显式 404 阻断，实际命中 {loc.modifier} {loc.path}"
+        )
+        assert loc.upstream is None, f"{path} 不应再转发到上游"
+
+    def test_webhook仅允许容器与内网网段(self) -> None:
+        text = NGINX_CONF.read_text(encoding="utf-8")
+        match = re.search(r"location\s*=\s*/v1/webhook/git\s*\{([^}]*)\}", text)
+        assert match, "缺少 /v1/webhook/git location"
+        body = match.group(1)
+        assert "allow 172.16.0.0/12;" in body
+        assert "allow 10.0.0.0/8;" in body
+        assert "deny all;" in body
+        assert body.index("deny all;") < body.index("proxy_pass")
+
+    def test_上传体积上限放宽到200m(self) -> None:
+        text = NGINX_CONF.read_text(encoding="utf-8")
+        assert "client_max_body_size 200m;" in text

@@ -335,9 +335,21 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M2 同步 | 完成 | 新增 `sync.py` / `manifest.py`，`git_ops` 补 fetch/push/脏检查/merge 原语；命令 `harness sync / adopt` |
 | M3 夜间批 | 完成 | 新增 `nightly.py`（约 620 行实现 + 470 行测试）；命令 `harness analyze`；产出走 `distilled/`，不引入数据库 |
 | M4 分析与续接 | 完成 | 新增 `resume.py` / `context.py` / `dossier.py`；命令 `harness resume / context / inject / dossier`；MCP 新增 `get_context`；`bootstrap` 快照带续接简报 |
-| M5 瘦身 | 未开始 | 待摘 team/comm 路由 |
+| M5 瘦身 | 完成 | 新增 `migrate.py`（约 340 行实现 + 230 行测试）；命令 `harness migrate`；`app.py` 摘 team/comm/well-known 路由并收敛 CORS；nginx / docker-compose 安全收口；重写 README / TECH_PROPOSAL |
 
 全量回归（M3 交付时）：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
+
+M5 之后 `server/vault` 200 条（原 172 + `test_migrate` 23 + CLI 5）+ `server/mcp_server` 54 条 = **254 条全绿**；`tests/deploy/test_nginx_routing.py`（26）、`test_app_security.py`（22）、`test_deploy_hardening.py`（24）共 **72 条全绿**。
+
+M5 的行为边界（与第 5.3 节、第 12.6 节一致）：
+
+- **摘路由不删代码**：`_register_asset_routers` 默认只注册 webhook / binding / governance / assets；team / comm / well-known 由 `TEAMHARNESS_ENABLE_LEGACY_ROUTES`（1/true/yes/on）控制，未注册时 `_configure_asset_services` 也跳过 team/comm 服务注入。
+- **CORS 白名单**：默认 `http://127.0.0.1:8080`、`http://localhost:8080`；`TEAMHARNESS_CORS_ORIGINS` 逗号分隔追加并去重；显式写 `*` 会被忽略（即使只写 `*` 结果也是空列表），不与 `allow_credentials` 并存。
+- **nginx 入口层 404**：`location ^~ /v1/comm/`、`location ^~ /v1/team/`、`location = /.well-known/agent-card.json` 直接 `return 404`，不转发上游；路由一致性测试同时识别「代理到 upstream」与「显式 404 阻断」两类 location。
+- **webhook 与上传**：`/v1/webhook/git` 只放行 `172.16.0.0/12`、`10.0.0.0/8`、`192.168.0.0/16`、`127.0.0.1` 后 `deny all`；`client_max_body_size 200m`。
+- **compose 安全默认**：nginx 端口 `127.0.0.1:${NGINX_PORT:-8080}:80`；Gitea 端口绑 `${GITEA_BIND_ADDR:-127.0.0.1}`（3000 与 2222 各一条）；`POSTGRES_PASSWORD` / `GITEA_SECRET_KEY` / `WEBHOOK_SECRET` / `GITEA_ADMIN_PASS` 用 `${VAR:?…}` 必填，不再保留 `change-me-in-prod` 一类弱默认；`gitea-init` token scope 收至 `["write:repository"]` 且不再写入共享卷；新增 `deploy/.env.example`（`.gitignore` 加 `!.env.example` 放行）。
+- **迁移只改名不覆盖**：根级五分区 → `harness/*`；`modules/<m>/…` → `projects/<m>/…`；`submodules/<s>/…` 逐层压平成 `projects/<m>-<s>/…`（嵌套目录会被 `scan_local` 漏扫）；项目下非 R/G/S 旧分区原样保留并在 notes 里说明；`.teamharness/private/` 资产按同一规则纳入 vault、无法归类的进 `secret/private/`；已有 `.gitignore` 只追加缺失的必需忽略项；同名同内容记 `skipped`、不同内容记 `conflict` 且双方保留；有冲突或错误时退出码 1；重复执行幂等；`--dry-run` 不创建骨架、不移动文件。
+- **文档与代码一致**：README 与 TECH_PROPOSAL 重写为当前实现的个人金库架构；旧团队链路在文档中明确标注「保留代码、默认停用」，不再作为现状描述。
 
 M3 之后 `server/vault` 是 **115 条全绿**（原 81 + 夜间批 30 + CLI 与扫描新增 4）。同时修掉了那两个 `test_llm_provider` 红——它们不是环境噪音：本机若配了 `LLM_BASE_URL` / `LLM_API_KEY`，构造函数里的 `or` 会把显式传入的空字符串当成「没传」，静默捡起真实凭据发网络请求。改成只有 `None` 才回落环境变量后，缺配置重新有了明确报错路径。
 
@@ -470,7 +482,11 @@ M1 已落地的行为边界（实现层面的取舍，与第 2–3 节设计一�
 
 两条都要做：仓库 private（已默认）、关闭注册（已做）、`GITEA_TOKEN` 改为环境变量注入而非落共享卷、token scope 收到 `write:repository` 单项。
 
+> M5 落地情况：compose 已把 Gitea 端口绑定到 `${GITEA_BIND_ADDR:-127.0.0.1}` 的 3000/2222（默认回环，设成私有网卡地址即在私有网可达）；`gitea-init` 的 token 只取 `write:repository` 且不再写共享卷；服务端访问 Gitea API 的 `GITEA_TOKEN` 改为 `deploy/.env` 显式注入。
+
 ### 12.6 代码层需要改的四处
+
+> 以下四处均已在 M5 落地（`tests/deploy/test_app_security.py`、`test_deploy_hardening.py`、`test_nginx_routing.py` 守护）。
 
 | # | 位置 | 改法 |
 |---|---|---|

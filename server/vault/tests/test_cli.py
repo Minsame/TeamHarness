@@ -255,3 +255,86 @@ def test_dossier_generate_then_apply(
     assert "决定用 SQLite 存索引" in (
         vault_root / "projects" / "demo" / "docs" / "decisions.md"
     ).read_text(encoding="utf-8")
+
+
+def _make_cli_legacy_repo(legacy: Path) -> None:
+    (legacy / "rules").mkdir(parents=True, exist_ok=True)
+    (legacy / "rules" / "R001.md").write_text("rule\n", encoding="utf-8")
+    (legacy / "modules" / "demo" / "rules").mkdir(parents=True, exist_ok=True)
+    (legacy / "modules" / "demo" / "rules" / "R010.md").write_text("p\n", encoding="utf-8")
+
+
+def test_migrate_command_dry_run_then_real(
+    tmp_path: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """migrate 先预演再执行，JSON 汇总与落盘结果一致。"""
+    legacy = tmp_path / "legacy"
+    _make_cli_legacy_repo(legacy)
+
+    code = main(["migrate", str(legacy), "--account", "alice", "--dry-run", "--json"])
+    preview = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert preview["dry_run"] is True
+    assert preview["counts"]["moved"] == 2
+    assert not (legacy / "harness").exists()
+
+    code = main(["migrate", str(legacy), "--account", "alice", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["counts"]["moved"] == 2
+    assert (legacy / "harness" / "rules" / "R001.md").is_file()
+    assert (legacy / "projects" / "demo" / "rules" / "R010.md").is_file()
+
+
+def test_migrate_command_text_output(
+    tmp_path: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """缺省文本输出包含动作计数与下一步提示。"""
+    legacy = tmp_path / "legacy"
+    _make_cli_legacy_repo(legacy)
+
+    code = main(["migrate", str(legacy), "--account", "alice"])
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert "移动 2" in output
+    assert "下一步" in output
+
+
+def test_migrate_command_conflict_returns_1(
+    tmp_path: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """目标同名不同内容时返回 1 并列出冲突文件。"""
+    legacy = tmp_path / "legacy"
+    _make_cli_legacy_repo(legacy)
+    (legacy / "harness" / "rules").mkdir(parents=True, exist_ok=True)
+    (legacy / "harness" / "rules" / "R001.md").write_text("different\n", encoding="utf-8")
+
+    code = main(["migrate", str(legacy), "--account", "alice"])
+    output = capsys.readouterr().out
+
+    assert code == 1
+    assert "冲突 1" in output
+    assert "rules/R001.md" in output
+
+
+def test_migrate_command_missing_source_returns_1(
+    tmp_path: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """源目录不存在：返回 1 并给出错误信息。"""
+    code = main(["migrate", str(tmp_path / "missing"), "--account", "alice"])
+    assert code == 1
+    assert "源目录不存在" in capsys.readouterr().err
+
+
+def test_migrate_command_requires_account(
+    tmp_path: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """既没登录也没传 --account：返回 1。"""
+    legacy = tmp_path / "legacy"
+    _make_cli_legacy_repo(legacy)
+    code = main(["migrate", str(legacy)])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "账号" in err and "--account" in err
