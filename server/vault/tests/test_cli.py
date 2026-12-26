@@ -148,3 +148,110 @@ def test_analyze_json_output(
     assert payload["status"] == "success"
     assert payload["stats"]["assets_scanned"] == 0
     assert payload["run_id"]
+
+
+def _bootstrap_with_demo(vault_root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """建好一个已登录、已 bootstrap 且带 demo 项目的最小 vault。"""
+    main(["login", "alice", "--local-root", str(vault_root)])
+    main(
+        [
+            "bootstrap",
+            "--account",
+            "alice",
+            "--local-root",
+            str(vault_root),
+            "--skip-materialize",
+        ]
+    )
+    rule = vault_root / "projects" / "demo" / "rules" / "R001.md"
+    rule.parent.mkdir(parents=True, exist_ok=True)
+    rule.write_text("---\ntitle: 发布前跑全量\n---\n发布前必须跑一遍全量回归\n", encoding="utf-8")
+    docs = vault_root / "projects" / "demo" / "docs"
+    docs.mkdir(parents=True, exist_ok=True)
+    (docs / "decisions.md").write_text("# 决策记录\n\n- 2026-12-20 决定用 SQLite 存索引\n", encoding="utf-8")
+    (docs / "todo.md").write_text("# 待办\n\n- [ ] 补迁移脚本\n", encoding="utf-8")
+    capsys.readouterr()
+
+
+@requires_git
+def test_resume_command_json(
+    vault_root: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """resume 不传 --project 时自动选中唯一项目，输出决策 / 待办 / 规则。"""
+    _bootstrap_with_demo(vault_root, capsys)
+
+    code = main(["resume", "--account", "alice", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert payload["project"] == "demo"
+    assert payload["decisions"][0]["text"] == "决定用 SQLite 存索引"
+    assert payload["open_todos"][0]["text"] == "补迁移脚本"
+    assert payload["rules"][0]["asset_id"] == "R001"
+
+
+@requires_git
+def test_resume_command_missing_project_exits_nonzero(
+    vault_root: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bootstrap_with_demo(vault_root, capsys)
+
+    code = main(["resume", "--account", "alice", "--project", "ghost"])
+
+    assert code == 1
+    assert "项目不存在" in capsys.readouterr().err
+
+
+@requires_git
+def test_context_command_markdown(
+    vault_root: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bootstrap_with_demo(vault_root, capsys)
+
+    code = main(["context", "--account", "alice"])
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert "# 上下文（TeamHarness 个人金库）" in output
+    assert "续接简报：demo" in output
+    assert "规则索引" in output
+
+
+@requires_git
+def test_inject_command_write(
+    vault_root: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bootstrap_with_demo(vault_root, capsys)
+
+    code = main(["inject", "--account", "alice", "--write"])
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert "注入文件已写出" in output
+    target = vault_root / ".harness-cache" / "injection.md"
+    assert target.is_file()
+    assert "当前项目：demo" in target.read_text(encoding="utf-8")
+
+
+@requires_git
+def test_dossier_generate_then_apply(
+    vault_root: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bootstrap_with_demo(vault_root, capsys)
+
+    code = main(["dossier", "demo", "--account", "alice", "--no-llm", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert report["mode"] == "deterministic"
+    assert (vault_root / "distilled" / "projects" / "demo" / "dossier" / "overview.md").is_file()
+
+    code = main(["dossier", "demo", "--account", "alice", "--apply", "--json"])
+    applied = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert "overview.md" in applied["written"]
+    # decisions.md / todo.md 草稿与现有用户文档逐字一致 → 跳过，不覆盖也不报冲突
+    assert applied["pending"] == []
+    assert set(applied["skipped"]) == {"decisions.md", "todo.md"}
+    assert "决定用 SQLite 存索引" in (
+        vault_root / "projects" / "demo" / "docs" / "decisions.md"
+    ).read_text(encoding="utf-8")

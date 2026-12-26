@@ -1,6 +1,7 @@
 # TeamHarness Shadow-Comm Plugin for DeepSeek Harness (DSH)
 #
-# 用途：让 DSH 通过 MCP 协议调用 TeamHarness 的 5 个工具
+# 用途：让 DSH 通过 MCP 协议调用 TeamHarness 的工具
+#   - get_context：读取本机个人金库上下文（本体背景 + 续接简报 + 规则索引，离线）
 #   - ask_peer：向其他成员的 AI 提问（peer_id 或 tag 路由，离线自动影子模拟）
 #   - list_peers：列出已知 peer
 #   - share_asset：资产定向共享
@@ -15,8 +16,10 @@
 #      TEAMHARNESS_SERVER_URL=http://localhost:8080
 #      TEAMHARNESS_API_KEY=th_xxx  （从服务端 /v1/auth/apikey 颁发）
 #      TEAMHARNESS_REPO_ROOT=$PWD/.teamharness
+#      HARNESS_VAULT_ROOT=<本机 vault 目录>  # get_context 读它；不填则用激活账号的 profile
 #
-# DSH 会发现 5 个 mcp__teamharness__<tool> 工具，模型可直接调用。
+# DSH 会发现 mcp__teamharness__<tool> 工具，模型可直接调用。
+# get_context 只读本地文件、不访问网络，断网可用；它与 `harness inject` 读的是同一份本地数据。
 #
 # 参考：https://github.com/deepseek-ai/deepseek-harness/blob/master/examples/mcp-memory/README.md
 
@@ -41,3 +44,5 @@
           TEAMHARNESS_MEMBER_ID: ${TEAMHARNESS_MEMBER_ID}
           # 通信拓扑：central（默认，通过服务端）/ p2p（WebSocket 直连）/ hybrid（P2P 优先 + 服务端降级）
           TEAMHARNESS_TOPOLOGY: central
+          # 个人金库目录（get_context 读它；缺省用激活账号 profile 记录的 vault 路径）
+          HARNESS_VAULT_ROOT: ${HARNESS_VAULT_ROOT}

@@ -7,7 +7,8 @@
 3. layout：补齐仓库骨架（只创建缺的，不动已有正文）
 4. detect：探测本机装了哪些 coding 软件
 5. materialize：把 harness 物化到各软件记忆目录
-6. context：生成上下文快照，供 agent 开场直接读（M4 会接进 MCP）
+6. context：生成上下文快照（本体背景 + 各项目续接简报），供 agent 开场直接读；
+   MCP 的 get_context 与 CLI 的 context / inject 读的是同一份本地数据
 
 为什么快照写在机关目录而不是仓库里：它是**这台机器**的产物（含本机路径、软件清单），
 写进仓库会被带到下一台机器上，造成误导；而它又必须跨会话可读，所以落在 profile 目录。
@@ -31,12 +32,19 @@ from server.vault.layout import ensure_layout, vault_summary
 from server.vault.materialize import MaterializeReport, detect_softwares, materialize
 from server.vault.paths import account_slug
 from server.vault.profile import Profile, ensure_profile, set_active_account
+from server.vault.resume import build_resume, render_resume
 
 # 上下文快照文件名（放在 profile 目录内）
 CONTEXT_FILENAME = "context.md"
 
 # 注入时 MEMORY.md 的截断长度：常驻上下文必须短，超长会挤占模型的可用窗口
 _IDENTITY_MAX_CHARS = 3000
+
+# 快照里最多给几个项目生成续接简报（项目多时只取目录序靠前的）
+_CONTEXT_PROJECT_LIMIT = 5
+
+# 每个项目续接简报里带多少条相关规则
+_CONTEXT_TOP_K = 5
 
 
 class WorkspaceError(RuntimeError):
@@ -179,6 +187,15 @@ def build_context(
     else:
         lines.append("- （暂无项目目录；新项目请放在 projects/<项目名>/ 并在 INDEX.md 登记）")
     lines.append("")
+
+    # 续接简报放在快照里：换机后第一句话就带着上次进度，不需要人复述
+    for name in projects[:_CONTEXT_PROJECT_LIMIT]:
+        try:
+            brief = build_resume(root, project=name, top_k=_CONTEXT_TOP_K)
+        except (OSError, ValueError):
+            continue
+        lines.append(render_resume(brief, heading_level=2).rstrip())
+        lines.append("")
 
     latest = data.get("latest_conversations") or []
     lines.append("## 最近会话")

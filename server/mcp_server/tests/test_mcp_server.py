@@ -404,9 +404,9 @@ class TestTransportBridge:
 class TestToolDefinitions:
     """工具定义测试。"""
 
-    def test_five_tools_defined(self):
-        """5 个工具定义存在。"""
-        assert len(TOOL_DEFINITIONS) == 5
+    def test_six_tools_defined(self):
+        """6 个工具定义存在（M4 新增 get_context）。"""
+        assert len(TOOL_DEFINITIONS) == 6
 
     def test_each_tool_has_required_fields(self):
         """每个工具有 name / description / inputSchema。"""
@@ -426,6 +426,7 @@ class TestToolDefinitions:
             "search_team_assets",
             "share_asset",
             "resume_conversation",
+            "get_context",
         }
 
     def test_ask_peer_required_only_includes_question(self):
@@ -695,13 +696,13 @@ class TestExecuteTool:
 class TestMcpServer:
     """McpServer 主类测试。"""
 
-    def test_list_tools_returns_five_tools(self, tmp_path: Path):
-        """list_tools 返回 5 个工具（含 resume_conversation，Task 26）。"""
+    def test_list_tools_returns_six_tools(self, tmp_path: Path):
+        """list_tools 返回 6 个工具（含 M4 新增的 get_context）。"""
         server = McpServer(_make_config(tmp_path))
 
         tools = server.list_tools()
 
-        assert len(tools) == 5
+        assert len(tools) == 6
         names = {t["name"] for t in tools}
         assert names == {
             "ask_peer",
@@ -709,7 +710,78 @@ class TestMcpServer:
             "search_team_assets",
             "share_asset",
             "resume_conversation",
+            "get_context",
         }
+
+    def test_get_context_tool_definition(self):
+        """get_context 工具存在，描述说明离线读本机金库，schema 含 project / since / query。"""
+        tool = next(t for t in TOOL_DEFINITIONS if t["name"] == "get_context")
+        assert "离线" in tool["description"]
+        assert "本机" in tool["description"]
+        properties = tool["inputSchema"].get("properties", {})
+        for key in ("project", "since", "query", "top_k"):
+            assert key in properties
+        # 所有参数都可选：不传参数也要能用（自动选唯一项目）
+        assert tool["inputSchema"].get("required", []) == []
+
+    def test_execute_get_context_reads_local_vault(self, tmp_path: Path, monkeypatch):
+        """get_context 走本地 vault：返回续接简报与 markdown，且不触碰 bridge。"""
+        import os
+
+        vault = tmp_path / "vault"
+        (vault / "projects" / "demo" / "rules").mkdir(parents=True)
+        (vault / "projects" / "demo" / "docs").mkdir(parents=True)
+        (vault / "MEMORY.md").write_text("# 本体背景\n\n我是后端工程师\n", encoding="utf-8")
+        (vault / "projects" / "demo" / "rules" / "R001.md").write_text(
+            "---\ntitle: 发布前跑全量\n---\n发布前必须跑一遍全量回归\n", encoding="utf-8"
+        )
+        (vault / "projects" / "demo" / "docs" / "decisions.md").write_text(
+            "# 决策记录\n\n- 2026-12-20 决定用 SQLite 存索引\n", encoding="utf-8"
+        )
+        (vault / "projects" / "demo" / "docs" / "todo.md").write_text(
+            "# 待办\n\n- [ ] 补迁移脚本\n- [x] 建表\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("HARNESS_VAULT_ROOT", str(vault))
+
+        result = execute_tool(StubBridge(), "get_context", {})
+
+        assert "error" not in result
+        payload = result["result"]
+        assert payload["project"] == "demo"
+        assert payload["resume"]["decisions"][0]["text"] == "决定用 SQLite 存索引"
+        assert payload["resume"]["open_todos"][0]["text"] == "补迁移脚本"
+        assert payload["rule_index"][0]["asset_id"] == "R001"
+        assert "本体背景" in payload["markdown"]
+        assert "续接简报：demo" in payload["markdown"]
+
+    def test_execute_get_context_without_vault_returns_error(self, monkeypatch):
+        """找不到 vault 时返回可读 error，而不是空上下文或抛异常。"""
+        from server.vault.context import ENV_VAULT_ROOT
+
+        monkeypatch.delenv(ENV_VAULT_ROOT, raising=False)
+        monkeypatch.setenv("HARNESS_HOME", "/nonexistent-harness-home-for-test")
+
+        result = execute_tool(StubBridge(), "get_context", {})
+
+        assert "error" in result
+        assert "result" not in result
+
+    def test_execute_get_context_budget_returns_injection_text(self, tmp_path: Path, monkeypatch):
+        """传 budget_chars 时返回受预算裁剪的每轮注入文本。"""
+        vault = tmp_path / "vault"
+        (vault / "projects" / "demo" / "rules").mkdir(parents=True)
+        (vault / "MEMORY.md").write_text("# 背景\n\n" + "很长的背景" * 400 + "\n", encoding="utf-8")
+        (vault / "projects" / "demo" / "rules" / "R001.md").write_text(
+            "---\ntitle: 规则一\n---\n规则正文\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("HARNESS_VAULT_ROOT", str(vault))
+
+        result = execute_tool(StubBridge(), "get_context", {"budget_chars": 300})
+
+        assert "error" not in result
+        text = result["result"]["markdown"]
+        assert result["result"]["chars"] == len(text)
+        assert len(text) <= 400
 
     def test_list_tools_returns_copies(self, tmp_path: Path):
         """list_tools 返回的是副本，修改不影响内部状态。"""

@@ -1,8 +1,8 @@
 """vault 命令行入口。
 
 命令划分对应两个角色：
-- 客户端（笔记本）：login / bootstrap / status / materialize / sync / adopt
-- 服务端（家里那台）：analyze
+- 客户端（笔记本）：login / bootstrap / status / materialize / sync / adopt / resume / context / inject
+- 服务端（家里那台）：analyze / dossier
 
 命令设计只覆盖「换机换账号」这条主线，不做 git 的通用封装。
 
@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Sequence
 
 from server.vault.bootstrap import bootstrap, default_local_root
+from server.vault.context import build_injection, vault_context, write_injection
+from server.vault.dossier import DossierError, apply_dossier, run_dossier
 from server.vault.layout import vault_summary
 from server.vault.manifest import MANIFEST_RELPATH, adopt, load_manifest
 from server.vault.materialize import detect_softwares, materialize
@@ -32,6 +34,7 @@ from server.vault.profile import (
     set_active_account,
 )
 from server.vault.paths import app_home, profile_dir
+from server.vault.resume import DEFAULT_TOP_K, build_resume, render_resume
 from server.vault.nightly import run_batch
 from server.vault.sync import sync
 
@@ -412,6 +415,170 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+def _cmd_resume(args: argparse.Namespace) -> int:
+    """打印某项目的续接简报（纯本地读取，断网可用）。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+
+    project = args.project
+    if not project:
+        projects = vault_summary(root).get("projects") or []
+        if len(projects) == 1:
+            project = projects[0]
+    try:
+        brief = build_resume(
+            root,
+            project=project,
+            since=args.since,
+            query=args.query,
+            top_k=args.top_k,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(brief.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    print(render_resume(brief).rstrip())
+    return 0
+
+
+def _cmd_context(args: argparse.Namespace) -> int:
+    """打印完整上下文（本体背景 + 续接简报 + 规则索引），纯本地。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        payload = vault_context(
+            root,
+            project=args.project,
+            since=args.since,
+            query=args.query,
+            top_k=args.top_k,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(payload["markdown"].rstrip())
+    return 0
+
+
+def _cmd_inject(args: argparse.Namespace) -> int:
+    """输出每轮注入文本（受字数预算约束，断网可用）。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        if args.write:
+            path = write_injection(
+                root,
+                project=args.project,
+                since=args.since,
+                query=args.query,
+                top_k=args.top_k,
+                budget_chars=args.budget,
+            )
+            text = path.read_text(encoding="utf-8")
+            payload = {"path": str(path), "chars": len(text)}
+        else:
+            text = build_injection(
+                root,
+                project=args.project,
+                since=args.since,
+                query=args.query,
+                top_k=args.top_k,
+                budget_chars=args.budget,
+            )
+            payload = {"path": "", "chars": len(text), "injection": text}
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.write:
+        print(f"注入文件已写出：{payload['path']}（{payload['chars']} 字符）")
+    else:
+        print(text, end="")
+    return 0
+
+
+def _cmd_dossier(args: argparse.Namespace) -> int:
+    """生成项目档案草稿，或把已有草稿落地到 docs/。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+
+    if args.apply:
+        try:
+            applied = apply_dossier(
+                root,
+                args.project,
+                dossier_dir=args.dossier_dir or None,
+                dry_run=args.dry_run,
+                force=args.force,
+                backup=not args.no_backup,
+            )
+        except DossierError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(applied.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if applied.ok else 1
+        prefix = "[预演] " if args.dry_run else ""
+        print(
+            f"{prefix}落地 {applied.project}：写入 {len(applied.written)}、"
+            f"跳过 {len(applied.skipped)}、待确认 {len(applied.pending)}"
+        )
+        if applied.pending:
+            print("")
+            print("以下文档本机内容与草稿不同且不是 dossier 上次写入的（已保留本机版本，--force 可覆盖）：")
+            for name in applied.pending:
+                print(f"  - {name}")
+        if applied.backed_up and applied.backup_dir:
+            print(f"  覆盖前备份：{applied.backup_dir}")
+        for error in applied.errors:
+            print(f"  错误：{error}", file=sys.stderr)
+        return 0 if applied.ok else 1
+
+    llm: object | None = None
+    note = ""
+    if not args.no_llm:
+        llm, note = _try_build_llm()
+    try:
+        result = run_dossier(root, args.project, llm=llm, write=not args.dry_run)
+    except DossierError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result.to_report(), ensure_ascii=False, indent=2))
+        return 0
+    prefix = "[预演] " if args.dry_run else ""
+    mode_label = "模型起草" if result.mode == "model" else "确定性草稿"
+    print(f"{prefix}项目档案 {result.project}（{mode_label}）")
+    stats = result.stats
+    print(
+        f"{prefix}资产 {stats.get('assets_total', 0)} 条"
+        f"（规则 {stats.get('rules', 0)}，踩坑 {stats.get('gotchas', 0)}，"
+        f"场景 {stats.get('scenarios', 0)}），缺少可回测场景的踩坑 {stats.get('gotchas_without_scenario', 0)} 条"
+    )
+    for note_line in [note, *result.notes]:
+        if note_line:
+            print(f"说明：{note_line}")
+    if not args.dry_run:
+        print(f"草稿已写出：{result.out_dir}")
+        print(f"下一步：harness dossier {result.project} --apply 落地到 projects/{result.project}/docs/")
+    return 0
+
+
 def _cmd_materialize(args: argparse.Namespace) -> int:
     """单独重跑物化（改了 harness 但不想重走整个 bootstrap 时用）。"""
     account = args.account or get_active_account()
@@ -527,6 +694,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("--dry-run", action="store_true", help="只报告，不写清单与审计")
     p_analyze.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_analyze.set_defaults(func=_cmd_analyze)
+
+    p_resume = sub.add_parser("resume", help="查看某项目的续接简报（最近决策 / 未完成 TODO / 相关规则）")
+    p_resume.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_resume.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_resume.add_argument("--project", default="", help="项目名；只装了一个项目时可省略")
+    p_resume.add_argument("--since", default="", help="只看该时间之后的条目：7d / 2w / YYYY-MM-DD")
+    p_resume.add_argument("--query", default="", help="相关规则的查询词，缺省用项目名与文档正文")
+    p_resume.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="相关规则条数")
+    p_resume.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_resume.set_defaults(func=_cmd_resume)
+
+    p_ctx = sub.add_parser("context", help="输出完整上下文（本体背景 + 续接简报 + 规则索引，离线）")
+    p_ctx.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_ctx.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_ctx.add_argument("--project", default="", help="项目名；只有一个项目时自动选中")
+    p_ctx.add_argument("--since", default="", help="只看该时间之后的条目：7d / 2w / YYYY-MM-DD")
+    p_ctx.add_argument("--query", default="", help="相关规则的查询词")
+    p_ctx.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="相关规则条数")
+    p_ctx.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_ctx.set_defaults(func=_cmd_context)
+
+    p_inject = sub.add_parser("inject", help="输出每轮注入文本（受字数预算约束，断网可用）")
+    p_inject.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_inject.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_inject.add_argument("--project", default="", help="项目名；只有一个项目时自动选中")
+    p_inject.add_argument("--since", default="", help="只看该时间之后的条目：7d / 2w / YYYY-MM-DD")
+    p_inject.add_argument("--query", default="", help="规则索引的查询词")
+    p_inject.add_argument("--top-k", type=int, default=40, help="规则索引最多条数")
+    p_inject.add_argument("--budget", type=int, default=4000, help="注入文本字数预算")
+    p_inject.add_argument("--write", action="store_true", help="写到 <vault>/.harness-cache/injection.md 而不是打印")
+    p_inject.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_inject.set_defaults(func=_cmd_inject)
+
+    p_dossier = sub.add_parser("dossier", help="生成项目档案草稿（overview / decisions / todo），或落地到 docs/")
+    p_dossier.add_argument("project", help="项目名（projects/ 下必须存在）")
+    p_dossier.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_dossier.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_dossier.add_argument("--no-llm", action="store_true", help="不起草模型版本，直接出确定性草稿")
+    p_dossier.add_argument("--apply", action="store_true", help="把已有草稿落地到 projects/<项目>/docs/")
+    p_dossier.add_argument("--dossier-dir", default="", help="草稿目录，缺省 distilled/projects/<项目>/dossier")
+    p_dossier.add_argument("--dry-run", action="store_true", help="只报告，不写文件")
+    p_dossier.add_argument("--force", action="store_true", help="--apply 时覆盖被手改过的文档（先备份）")
+    p_dossier.add_argument("--no-backup", action="store_true", help="--apply 覆盖前不留备份（不建议）")
+    p_dossier.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_dossier.set_defaults(func=_cmd_dossier)
 
     return parser
 

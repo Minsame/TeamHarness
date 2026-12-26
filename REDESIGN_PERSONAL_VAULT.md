@@ -235,10 +235,12 @@ vault/
 
 **成本现实**：夜间批不能逐条调模型，两千条规则就是两千次调用，`BudgetManager` 当天打爆。先做确定性预筛——`content_hash` 相同直接判 `exact` 跳过，`difflib` 相似度 <0.6 直接判 `none`，只把 0.6–0.9 区间和需要抽象合并的批次送模型。`dedup.py` 本来就是先算相似度再分档，把「中间档交模型」接上去即可，能筛掉八成。
 
-### 5.6 另外两块新增
+### 5.6 分析与续接
 
-1. **项目档案 job**：输入某项目的规则 + 踩坑 + 决策 → 产出 `docs/{overview,decisions,todo}.md` 草稿，存 DB 由 API 返回，客户端拉取落地。**服务端不直接 commit**。
-2. **续接简报（resume）**：`GET /v1/context/resume?project=&since=` → 最近决策、未完成 TODO、相关规则 top-k。这是换机场景真正的验收点。
+1. **项目档案 job**：输入某项目的规则 + 踩坑 + 决策 → 产出 `docs/{overview,decisions,todo}.md` 草稿。**服务端不直接 commit**，也不进数据库（理由同第 7 节）：草稿落 `distilled/projects/<项目>/dossier/`（含 `dossier.json` 带全文与指纹），客户端 `harness dossier <项目> --apply` 落地到 `projects/<项目>/docs/`。`apply` 复用物化的托管思路——只有「上次 dossier 写的、之后没被改过」的文档会被覆盖，覆盖前备份到 `distilled/backup/<时间戳>/`，用户手改或手写的文档进 `pending` 等人定（`--force` 才覆盖）。
+2. **续接简报（resume）**：`harness resume [--project P] [--since 7d|2w|YYYY-MM-DD] [--query Q] [--top-k N]` → 最近决策、未完成 TODO、相关规则 top-k。**纯本机离线**读取（第 5 节前提：注入只读本机磁盘，不校验服务端），输入是 `projects/<项目>/docs/{decisions,todo}.md` 与项目资产；有 `--query` 时用 `recall.bm25` 打分排序，没有查询词时按「本项目优先 → 规则、踩坑、场景 → ID」稳定排序。`since` 只过滤带日期的条目，无日期条目一律保留（宁可多给，不静默吞掉一条决策）。
+3. **上下文装配（context / inject）**：`harness context` 输出完整上下文（本体背景 + 续接简报 + 规则索引），`harness inject` 输出受字数预算约束的**每轮注入文本**（超预算时从规则索引尾部裁剪并注明省略条数，前面两块永远完整）。`harness inject --write` 落到 `<vault>/.harness-cache/injection.md`（已在 `.gitignore`），供只支持文件注入的客户端每轮读取。
+4. **MCP `get_context`**：第 6 个 MCP 工具，只读本机金库（`HARNESS_VAULT_ROOT` 或激活账号 profile），不经过 `TransportBridge`、不访问网络，断网可注入。`bootstrap` 第 6 步的 `context.md` 快照同样带上各项目续接简报，与 MCP 读的是同一份本地数据。
 
 ---
 
@@ -249,15 +251,16 @@ harness login <account>          # 切 profile；首次输入仓库地址 + toke
 harness bootstrap                # 一条命令恢复全部上下文
 ```
 
-`bootstrap` 五步，全部有现成积木：
+`bootstrap` 六步，全部有现成积木：
 
-1. `git clone --filter=blob:none`（部分克隆，历史够检索、首拉不慢）
-2. `coding_adapters/registry` 探测本机装了哪些 agent 软件
-3. `working_copy` + `mapping` 把 `harness/` 物化到各软件的记忆目录
-4. `desktop/auto_connect` 写 MCP 配置
-5. 拉 `resume` 简报 + `MEMORY.md` + 项目 `INDEX.md`，作为「固定上下文」注入（对应 `agent_binding` 的 `fixed`）
+1. `profile`：登记账号并激活（换账号即切目录）
+2. `workspace`：`git clone`（有远端）或本地 `init`（无远端），已存在则复用
+3. `layout`：补齐仓库骨架，已有正文不覆盖
+4. `coding_adapters/registry` 探测本机装了哪些 agent 软件
+5. `materialize` 把 `harness/` 物化到各软件的记忆目录（默认不覆盖本机手改）
+6. `context`：把 `MEMORY.md` + 各项目续接简报写成 profile 目录下的 `context.md` 快照；`resume` / `context` / `inject` / MCP `get_context` 读同一份本地数据
 
-**验收标准**：新机器一条命令后，开 Trae / Claude Code 第一句话就带着项目背景和上次进度，不需要人复述。
+**验收标准**：新机器一条命令后，开 Trae / Claude Code / DSH 第一句话就带着项目背景和上次进度，不需要人复述；断网时 `harness inject` 与 MCP `get_context` 照常工作。
 
 ---
 
@@ -331,12 +334,14 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M1 身份与骨架 | 完成 | 新增 `server/vault/`（约 1150 行实现 + 700 行测试），命令 `harness login / bootstrap / status / materialize` |
 | M2 同步 | 完成 | 新增 `sync.py` / `manifest.py`，`git_ops` 补 fetch/push/脏检查/merge 原语；命令 `harness sync / adopt` |
 | M3 夜间批 | 完成 | 新增 `nightly.py`（约 620 行实现 + 470 行测试）；命令 `harness analyze`；产出走 `distilled/`，不引入数据库 |
-| M4 分析与续接 | 未开始 | 待接 `context.md` 到 MCP 工具、项目档案 job、DSH 每轮注入 |
+| M4 分析与续接 | 完成 | 新增 `resume.py` / `context.py` / `dossier.py`；命令 `harness resume / context / inject / dossier`；MCP 新增 `get_context`；`bootstrap` 快照带续接简报 |
 | M5 瘦身 | 未开始 | 待摘 team/comm 路由 |
 
-全量回归：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
+全量回归（M3 交付时）：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
 
 M3 之后 `server/vault` 是 **115 条全绿**（原 81 + 夜间批 30 + CLI 与扫描新增 4）。同时修掉了那两个 `test_llm_provider` 红——它们不是环境噪音：本机若配了 `LLM_BASE_URL` / `LLM_API_KEY`，构造函数里的 `or` 会把显式传入的空字符串当成「没传」，静默捡起真实凭据发网络请求。改成只有 `None` 才回落环境变量后，缺配置重新有了明确报错路径。
+
+M4 之后 `server/vault` 172 条 + `server/mcp_server` 54 条 = **226 条全绿**（vault 新增 `test_resume` 20、`test_context` 12、`test_dossier` 18、CLI 4；`test_mcp_server` 新增 `get_context` 4 条并把工具计数 5→6）。全量回归：**2874 passed / 1 failed / 16 skipped**，唯一红是 M0 基线就有的 `tests/integration/test_dashboard_visual.py::TestDashboardDataBaseline::test_dashboard_data_field_order_stable`，无新增失败。真实模型冒烟：`harness dossier demo` 一次调用产出三份草稿，decisions 保留原有决策条目、todo 保留已完成项并补出由踩坑推导的待办。
 
 M3 的行为边界（与第 5.4 / 5.5 节设计一致）：
 
@@ -347,6 +352,21 @@ M3 的行为边界（与第 5.4 / 5.5 节设计一致）：
 - **指纹按最终写入的文本算**。这是实测踩到的坑：对着去尾换行的字符串算哈希、却把带换行的正文写进文件，客户端 `adopt` 重算后永远不相等，每次合入都被判成「版本不同」。
 - **同项目才自动合并**。两个项目各自有 `R001` 是常态；跨项目内容相同只作「各自保留」，升维到顶层属于结构变更，必须人定。
 - **待确认项必须说明卡在哪**。`blockers` 里区分「模型不敢下结论」和「结论有了但落不了地」，降级原因排最前。
+
+M4 的行为边界（与第 5.6 / 6 节一致）：
+
+- **档案服务端只出草稿**：`harness dossier <项目>` 只写 `distilled/projects/<项目>/dossier/`，不碰 `projects/<项目>/docs/`、不 commit；落地分两步，由客户端 `--apply` 显式执行。
+- **`apply` 不静默覆盖用户文档**：`distilled/dossier-state/<项目>.json` 记录上次 dossier 写入的哈希；只有「是 dossier 写的且之后没被改过」才会备份后覆盖，手写或手改过的文档进 `pending`（`--force` 才覆盖，覆盖前仍备份到 `distilled/backup/<时间戳>/`）。
+- **模型起草可降级**：有模型时起草 `overview / decisions / todo` 三份全文（schema 校验缺字段或调用异常一律降级为确定性草稿并写明原因）；无模型时确定性版本仍然可用：overview 是资产索引，decisions 原样保留现有记录，todo 保留未完成项并列出「没有可回测场景的踩坑」（场景正文里引用了该踩坑编号才算有回测）。
+- **续接简报纯离线**：`resume` / `context` / `inject` / MCP `get_context` 只读本机文件，不访问网络、不调模型；`since` 只过滤带日期的条目，无日期条目保留（宁可多给，不静默吞掉一条决策）。
+- **规则排序可解释**：显式 `--query` 才用 BM25 打分；没给查询词时按「本项目优先 → 规则、踩坑、场景 → ID」稳定排序，不靠自动推断的查询词制造假相关性（BM25 的中文单字 token 会把「建表」和「构建」算成相关）。
+- **注入受预算约束**：`inject` 默认 4000 字符，顺序即优先级（本体背景 → 决策 / TODO → 规则索引），只在规则索引尾部裁剪**并强制写一行省略说明**（省略说明不计入预算，否则被截断了没人知道）。
+- **每轮注入只带索引与摘要**，不带规则正文全文；模型需要正文时按索引里的路径读本机文件。`inject --write` 落 `.harness-cache/injection.md`（已在 `.gitignore`），供只支持文件注入的客户端读取。
+- **MCP `get_context` 不走 bridge**：它只读本机 vault，与团队通信链路（`ask_peer` 等，默认关闭）解耦；vault 路径按「显式参数 → `HARNESS_VAULT_ROOT` → 激活账号 profile」解析，找不到目录返回明确 error 而不是空上下文。
+- **待办保持文档顺序、决策按日期倒序**：决策的新旧顺序有意义；待办清单的先后本身就是人排的优先级，不按日期重排。
+- **占位词整行匹配**：`（暂无）` / `无` / `TODO` 这类占位必须整行就是占位词，否则「无日期待办」会被误当占位吞掉。
+- **`apply` 与无模型草稿一致**：确定性草稿的 decisions / todo 会原样带回现有文档内容，所以首次 `--apply` 时这两份往往与本地逐字一致，走 `skipped` 而不是覆盖或冲突。
+- **上下文装配的出口是 `inject` 与 MCP `get_context`**，不改写 `CLAUDE.md` / `.cursorrules` 这类用户规则文件（避免污染）；`mapping.yaml` 仍不生成——物化直接按 `coding_adapters` 的 `memory` 模板解析路径，旧映射表已被 `materialize.py` 取代。
 
 M2 的行为边界（实现层面的取舍，与第 4 节设计一致）：
 

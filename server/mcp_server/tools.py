@@ -1,13 +1,15 @@
 """MCP 工具注册。
 
-5 个工具：
+6 个工具：
 - ask_peer：向 peer AI 提问（按 peer_id 或 tag 路由）
 - search_team_assets：搜索团队资产
 - list_peers：列出已知 peer
 - share_asset：资产定向共享
 - resume_conversation：恢复暂停的对话
+- get_context：读取本机个人金库的上下文（离线，不访问网络）
 
-对应 Task 20；Task 26 扩展 ask_peer 描述与 schema，新增 resume_conversation。
+前 5 个走 TransportBridge（团队链路，默认关闭）；get_context 只读本机 vault，
+不依赖 bridge，因此断网也能用。
 """
 
 from __future__ import annotations
@@ -16,6 +18,35 @@ from typing import Any
 
 # 工具定义（名称、描述、输入 schema）
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "get_context",
+        "description": (
+            "读取本机个人金库（TeamHarness vault）的上下文，完全离线、不访问网络。"
+            "返回：本体背景（MEMORY.md）、当前项目的续接简报（最近决策、未完成 TODO、"
+            "相关规则 top-k）以及规则 / 踩坑 / 场景的索引（ID、标题、摘要、文件路径）。"
+            "开场不知道项目背景或需要找规则时调用；需要正文时按返回的路径读取本机文件。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "项目名；只有一个项目时可省略"},
+                "since": {
+                    "type": "string",
+                    "description": "只看该时间之后的决策 / 待办：7d / 2w / YYYY-MM-DD（可选）",
+                },
+                "query": {"type": "string", "description": "相关规则的查询词（可选）"},
+                "top_k": {
+                    "type": "integer",
+                    "description": "相关规则条数上限",
+                    "default": 8,
+                },
+                "budget_chars": {
+                    "type": "integer",
+                    "description": "返回文本的字数预算（可选，缺省不裁剪）",
+                },
+            },
+        },
+    },
     {
         "name": "ask_peer",
         "description": (
@@ -83,6 +114,51 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+def _execute_get_context(arguments: dict[str, Any]) -> dict[str, Any]:
+    """离线读取本机金库上下文（不触碰 bridge，不访问网络）。
+
+    vault 路径解析顺序：显式 vault_root → 环境变量 HARNESS_VAULT_ROOT →
+    激活账号的 profile；找不到目录时返回明确 error，而不是空上下文。
+    """
+    from server.vault.context import build_injection, vault_context
+
+    project = str(arguments.get("project", "") or "")
+    since = str(arguments.get("since", "") or "")
+    query = str(arguments.get("query", "") or "")
+    raw_top_k = arguments.get("top_k", 8)
+    try:
+        top_k = int(raw_top_k if raw_top_k is not None else 8)
+    except (TypeError, ValueError):
+        return {"error": f"top_k 必须是整数：{raw_top_k!r}"}
+    budget = arguments.get("budget_chars")
+    try:
+        budget_chars = int(budget) if budget not in (None, "") else 0
+    except (TypeError, ValueError):
+        return {"error": f"budget_chars 必须是整数：{budget!r}"}
+
+    try:
+        if budget_chars > 0:
+            text = build_injection(
+                root=None,
+                project=project,
+                since=since,
+                query=query,
+                top_k=top_k,
+                budget_chars=budget_chars,
+            )
+            return {"result": {"markdown": text, "chars": len(text)}}
+        payload = vault_context(
+            root=None,
+            project=project,
+            since=since,
+            query=query,
+            top_k=top_k,
+        )
+    except Exception as exc:  # noqa: BLE001 - 离线读取失败要返回可读原因
+        return {"error": str(exc)}
+    return {"result": payload}
+
+
 def execute_tool(
     bridge: Any,
     tool_name: str,
@@ -104,6 +180,8 @@ def execute_tool(
         - 执行异常：{"error": "<异常信息>"}
     """
     try:
+        if tool_name == "get_context":
+            return _execute_get_context(arguments)
         if tool_name == "ask_peer":
             peer_id = str(arguments.get("peer_id", ""))
             tag = str(arguments.get("tag", ""))
