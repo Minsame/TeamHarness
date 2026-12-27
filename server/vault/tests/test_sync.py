@@ -248,3 +248,141 @@ def test_conflict_dir_ignored_by_git(remote_repo: Path, tmp_path: Path) -> None:
     assert result.archived
     status = git_ops.run_git(["status", "--porcelain"], cwd=machine_b).stdout
     assert CONFLICT_DIRNAME not in status
+
+
+def _head_tree(repo: Path) -> set[str]:
+    completed = git_ops.run_git(["ls-tree", "-r", "--name-only", "HEAD"], cwd=repo)
+    return {p for p in completed.stdout.splitlines() if p.strip()}
+
+
+def test_disabled_project_not_pushed(remote_repo: Path, tmp_path: Path) -> None:
+    """upload: false 的项目：本机改动不提交、不推送，其它资产照常上传。"""
+    machine_a, machine_b = _init_pair(remote_repo, tmp_path)
+
+    priv = machine_b / "projects" / "private"
+    priv.mkdir(parents=True, exist_ok=True)
+    (priv / "sync.yaml").write_text("upload: false\n", encoding="utf-8")
+    (priv / "notes.md").write_text("# 私有笔记\n", encoding="utf-8")
+    (machine_b / "harness" / "rules").mkdir(parents=True, exist_ok=True)
+    (machine_b / "harness" / "rules" / "R042.md").write_text("# R042\n", encoding="utf-8")
+
+    result = sync(machine_b)
+
+    assert result.ok
+    assert result.pushed
+    tree = _head_tree(machine_b)
+    assert "harness/rules/R042.md" in tree
+    assert "projects/private/notes.md" not in tree
+    assert "projects/private/sync.yaml" not in tree
+    assert any("projects/private/notes.md" in p for p in result.skipped_upload)
+    # 远端也没有私有文件
+    assert "projects/private/notes.md" not in _head_tree(machine_a)
+
+
+def test_disabled_project_inbound_still_pulled(remote_repo: Path, tmp_path: Path) -> None:
+    """开关只挡出站：远端已有的私有项目文件，本机没动过仍会被拉下来。"""
+    machine_a, machine_b = _init_pair(remote_repo, tmp_path)
+
+    seed_commit(machine_a, {"projects/private/notes.md": "# v1\n"}, message="seed")
+    assert sync(machine_a).ok
+
+    # B 本地提交一条允许上传的规则，形成分叉；同时关掉私有项目上传
+    (machine_b / "harness" / "rules").mkdir(parents=True, exist_ok=True)
+    (machine_b / "harness" / "rules" / "R-local.md").write_text("# 本机\n", encoding="utf-8")
+    seed_commit(machine_b, {"harness/rules/R-local.md": "# 本机\n"}, message="local")
+    priv = machine_b / "projects" / "private"
+    priv.mkdir(parents=True, exist_ok=True)
+    (priv / "sync.yaml").write_text("upload: false\n", encoding="utf-8")
+
+    # A 改私有项目文件并推送
+    (machine_a / "projects" / "private" / "notes.md").write_text("# v2\n", encoding="utf-8")
+    git_ops.commit_all(machine_a, "update private")
+    assert sync(machine_a).ok
+
+    result = sync(machine_b)
+
+    assert result.ok
+    assert "projects/private/notes.md" in result.taken_from_remote
+    pulled = (machine_b / "projects" / "private" / "notes.md").read_text(encoding="utf-8")
+    assert "# v2" in pulled
+
+
+def _add_remote(repo: Path, remote: Path) -> None:
+    git_ops.run_git(["remote", "add", "origin", str(remote)], cwd=repo)
+
+
+def test_local_empty_takes_remote_head(remote_repo: Path, tmp_path: Path) -> None:
+    """本地无提交、远端有 → 直接以远端 HEAD 为起点。"""
+    _init_pair(remote_repo, tmp_path)
+
+    fresh = git_ops.init_repo(tmp_path / "machine-c")
+    git_ops.ensure_identity(fresh)
+    _add_remote(fresh, remote_repo)
+
+    result = sync(fresh)
+
+    assert result.ok
+    assert result.fast_forwarded
+    assert (fresh / "harness" / "rules" / "R041.md").is_file()
+
+
+def test_unrelated_history_keeps_local_and_archives_remote(remote_repo: Path, tmp_path: Path) -> None:
+    """两条互不相干的历史：保留本机版本，远端整棵树留档。"""
+    _init_pair(remote_repo, tmp_path)
+
+    other = git_ops.init_repo(tmp_path / "machine-c")
+    git_ops.ensure_identity(other)
+    git_ops.run_git(["config", "user.name", "dev-c"], cwd=other)
+    git_ops.run_git(["config", "user.email", "dev-c@local"], cwd=other)
+    _add_remote(other, remote_repo)
+    seed_commit(other, {"harness/rules/LOCAL.md": "# 本机独立历史\n"}, message="local init")
+
+    result = sync(other)
+
+    assert result.ok
+    assert "<整棵树>" in result.archived
+    assert (other / "harness" / "rules" / "LOCAL.md").is_file()
+    archived = Path(result.conflict_dir)
+    assert archived.is_dir()
+    assert (archived / "harness" / "rules" / "R041.md").is_file()
+
+
+def test_remote_deleted_file_local_untouched_is_removed(remote_repo: Path, tmp_path: Path) -> None:
+    """远端删除、本地没动过（本机另有改动形成分叉）→ 跟着删除。"""
+    machine_a, machine_b = _init_pair(remote_repo, tmp_path)
+
+    (machine_a / "harness" / "rules" / "R041.md").unlink()
+    git_ops.commit_all(machine_a, "delete R041")
+    assert sync(machine_a).ok
+
+    # B 另有一条本地提交，形成分叉，走三向裁决而不是快进
+    seed_commit(machine_b, {"harness/rules/RB.md": "# B\n"}, message="B")
+    result = sync(machine_b)
+
+    assert result.ok
+    assert "harness/rules/R041.md" in result.taken_from_remote
+    assert not (machine_b / "harness" / "rules" / "R041.md").exists()
+
+
+def test_push_disabled_leaves_remote_untouched(remote_repo: Path, tmp_path: Path) -> None:
+    """关掉推送：本地合入照常，远端 HEAD 不变。"""
+    machine_a, machine_b = _init_pair(remote_repo, tmp_path)
+    seed_commit(machine_a, {"harness/rules/RA.md": "# A\n"}, message="A")
+    before = git_ops.rev_parse(machine_b, "origin/main")
+
+    result = sync(machine_a, push_enabled=False)
+
+    assert result.ok
+    assert not result.pushed
+    assert git_ops.rev_parse(machine_a, "origin/main") == before
+
+
+def test_plan_fetch_failure_reports_reason(remote_repo: Path, tmp_path: Path) -> None:
+    """fetch 不通（离线/远端不可达）→ 预演明确报原因，不当成错误。"""
+    machine = make_clone(remote_repo, tmp_path / "m", name="dev-x")
+    git_ops.run_git(["remote", "set-url", "origin", str(tmp_path / "missing.git")], cwd=machine)
+
+    plan = build_plan(machine)
+
+    assert plan.can_proceed is False
+    assert "fetch 失败" in plan.reason

@@ -203,3 +203,32 @@ def test_write_injection_writes_cache_file(vault_root: Path) -> None:
     from server.vault.layout import DEFAULT_GITIGNORE
 
     assert ".harness-cache/" in DEFAULT_GITIGNORE
+
+
+def test_vault_context_empty_vault_does_not_crash(tmp_path: Path) -> None:
+    """空金库：不崩，计数为零，给出「暂无」占位。"""
+    payload = vault_context(tmp_path)
+
+    assert payload["project"] == ""
+    assert payload["counts"]["rules"] == 0
+    assert "（暂无）" in payload["markdown"]
+
+
+def test_build_injection_tiny_budget_keeps_header(vault_root: Path) -> None:
+    """预算被压到下限也要保住标题与本体背景开头。"""
+    _seed_vault(vault_root)
+
+    text = build_injection(vault_root, budget_chars=1)
+
+    assert "TeamHarness 上下文" in text
+    assert len(text) >= 1
+
+
+def test_build_injection_explicit_project(vault_root: Path) -> None:
+    """显式指定项目时注入只带该项目的上下文。"""
+    _seed_vault(vault_root)
+    _seed(vault_root, "projects/other/rules/R001.md", "---\ntitle: 另一个项目\n---\n正文\n")
+
+    text = build_injection(vault_root, project="other")
+
+    assert "当前项目：other" in text

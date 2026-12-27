@@ -25,11 +25,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 
 from server.binding.auth_service import AgentApiKeyService
+from server.binding.limiter import global_limiter
 from server.infra_db.asset_index import AssetFilter, AssetIndex
 from server.infra_db.db import Database
 
@@ -72,20 +73,35 @@ def _require_auth() -> AgentApiKeyService:
 # ---------------------------------------------------------------------------
 
 
-def require_member(x_api_key: str = Header(default="", alias="X-API-Key")) -> str:
+def require_member(
+    request: Request,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+    x_device_id: str = Header(default="", alias="X-Device-Id"),
+) -> str:
     """校验 X-API-Key 头，返回 member_id。
 
     - 缺失 / 空 key → 401
-    - 无效 / 已失效 key → 401
+    - 无效 / 过期 / 设备不符 / 已失效 key → 401
     - 有效 key → 返回 member_id（注入到端点签名）
+    - 失败按 IP + key 前缀计数，达到阈值后锁定（§12.4）
     """
+    limiter = global_limiter()
+    client_ip = request.client.host if request.client else "unknown"
+    bucket = f"ip:{client_ip}:prefix:{x_api_key[:8]}"
+
+    if limiter.is_locked(bucket):
+        raise HTTPException(status_code=429, detail="失败次数过多，请稍后再试")
     if not x_api_key:
+        limiter.record_failure(bucket)
         raise HTTPException(status_code=401, detail="缺少 X-API-Key 头")
+
     svc = _require_auth()
-    member_id = svc.lookup_member_id(x_api_key)
-    if member_id is None:
+    principal = svc.lookup_principal(x_api_key, device_id=x_device_id)
+    if principal is None:
+        limiter.record_failure(bucket)
         raise HTTPException(status_code=401, detail="无效或已失效的 API Key")
-    return member_id
+    limiter.record_success(bucket)
+    return principal.member_id
 
 
 # ---------------------------------------------------------------------------

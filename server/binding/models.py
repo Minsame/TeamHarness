@@ -98,6 +98,9 @@ class AgentApiKey(Base):
     - status：active / rotated / revoked
     - rotated_from：轮换时指向上一把 active 的 key id
     - 反查：通过 key_hash 找到 agent_id（鉴权时用）
+    - device_id：绑定设备；为空表示未绑定（兼容旧 key）
+    - scope：admin / member / read；旧 key 按 member 兜底
+    - expires_at：有效期；为空表示不过期（兼容旧 key）
     """
 
     __tablename__ = "agent_api_key"
@@ -108,6 +111,11 @@ class AgentApiKey(Base):
     key_hash: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
     key_prefix: Mapped[str] = mapped_column(String(16), nullable=False, default="")
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", index=True)
+    scope: Mapped[str] = mapped_column(String(16), nullable=False, default="member")
+    device_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     rotated_from: Mapped[str | None] = mapped_column(String(64), nullable=True)
     issued_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow

@@ -16,4 +16,12 @@
 
 from __future__ import annotations
 
-__all__ = ["paths", "profile", "layout", "materialize", "bootstrap", "migrate"]
+__all__ = [
+    "paths",
+    "profile",
+    "layout",
+    "materialize",
+    "bootstrap",
+    "migrate",
+    "sync_config",
+]

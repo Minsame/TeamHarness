@@ -221,10 +221,12 @@ def worktree_changes(path: Path | str) -> list[str]:
 
     用 `-z` 让 git 以 NUL 分隔、不转义路径：中文文件名与含空格的项目名
     在默认模式下会被加引号转义，直接比较会误判「没变」。
+    `-uall` 把未跟踪目录展开到单个文件：否则整目录折叠成一条 `?? projects/`，
+    按项目做出站开关过滤时无法定位到具体项目。
     """
     if not is_repo(path):
         return []
-    completed = run_git(["status", "--porcelain", "-z"], cwd=path)
+    completed = run_git(["status", "--porcelain", "-z", "-uall"], cwd=path)
     if completed.returncode != 0:
         return []
     raw = completed.stdout
@@ -352,7 +354,12 @@ def is_merging(path: Path | str) -> bool:
     return completed.returncode == 0
 
 
-def commit_all(path: Path | str, message: str) -> bool:
+def commit_all(
+    path: Path | str,
+    message: str,
+    *,
+    exclude_projects: set[str] | None = None,
+) -> bool:
     """暂存全部改动并提交；无改动时返回 False（不算失败）。
 
     「没有东西要提交」是 sync 的正常分支（另一台机器刚推完、本机没动），
@@ -360,6 +367,8 @@ def commit_all(path: Path | str, message: str) -> bool:
 
     但处于 merge 中间态时必须强行提交：那一步的产物就是 merge commit 本身，
     内容可能和 HEAD 完全一致，靠「有无 diff」判断会漏掉。
+
+    exclude_projects：关闭出站上传的项目名集合；这些项目目录下的改动不暂存。
     """
     if not is_repo(path):
         return False
@@ -367,6 +376,9 @@ def commit_all(path: Path | str, message: str) -> bool:
         return False
     ensure_identity(path)
     run_git(["add", "-A"], cwd=path, check=True)
+    if exclude_projects:
+        for project in sorted(exclude_projects):
+            run_git(["reset", "--", f"projects/{project}"], cwd=path)
     completed = run_git(["commit", "-m", message], cwd=path)
     return completed.returncode == 0
 

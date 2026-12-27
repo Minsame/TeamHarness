@@ -336,10 +336,13 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M3 夜间批 | 完成 | 新增 `nightly.py`（约 620 行实现 + 470 行测试）；命令 `harness analyze`；产出走 `distilled/`，不引入数据库 |
 | M4 分析与续接 | 完成 | 新增 `resume.py` / `context.py` / `dossier.py`；命令 `harness resume / context / inject / dossier`；MCP 新增 `get_context`；`bootstrap` 快照带续接简报 |
 | M5 瘦身 | 完成 | 新增 `migrate.py`（约 340 行实现 + 230 行测试）；命令 `harness migrate`；`app.py` 摘 team/comm/well-known 路由并收敛 CORS；nginx / docker-compose 安全收口；重写 README / TECH_PROPOSAL |
+| M6 加固与测试补强 | 完成 | Key 设备绑定 / 有效期 / scope / 进程内限流；按项目上传开关（`sync_config.py`）；补 sync 裁决全分支、assets 鉴权 401/429、迁移链静态校验与 dossier/context/CLI 异常用例 |
 
 全量回归（M3 交付时）：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
 
 M5 之后 `server/vault` 200 条（原 172 + `test_migrate` 23 + CLI 5）+ `server/mcp_server` 54 条 = **254 条全绿**；`tests/deploy/test_nginx_routing.py`（26）、`test_app_security.py`（22）、`test_deploy_hardening.py`（24）共 **72 条全绿**。
+
+M6 全量回归：**2996 passed / 1 failed / 16 skipped**，唯一红仍是 M0 基线就有的 `test_dashboard_data_field_order_stable`（DashboardData 多出 `convergence` 字段致字段顺序错位，与本次改造无关），无新增失败。新增覆盖：sync 无共同历史 / 本地空取远端 / 远端删除跟随 / 推送关闭 / fetch 失败 / 私有项目排除；assets 鉴权缺 key、无效 key、设备不符、锁定 429、成功清零；Key principal 设备 / 过期 / scope / 轮换继承 / 旧行兜底；限流器阈值、分桶、窗口、成功清零；迁移链线性连通与 ORM 列对齐。
 
 M5 的行为边界（与第 5.3 节、第 12.6 节一致）：
 
@@ -417,7 +420,7 @@ M1 已落地的行为边界（实现层面的取舍，与第 2–3 节设计一�
 | Gitea 未映射端口 | `docker-compose.yaml:119` | 安全，但**客户端根本推不上 Git**（功能缺口） |
 | `GITEA_TOKEN` 写在共享卷文件里 | `docker-compose.yaml:185` | 同网络内任一容器可读 |
 | 默认口令 `change-me-in-prod` / `teamharness` | `.env` 默认值 | 忘改即失守 |
-| API Key 已是 sha256 存储 + rotate/revoke | `binding/auth_service.py` | 基线不错，缺有效期与设备绑定 |
+| API Key 已是 sha256 存储 + rotate/revoke；本轮补设备绑定 / 有效期 / scope / 限流 | `binding/auth_service.py`、`binding/limiter.py` | 遗留：签发/轮换端点 admin 守卫 |
 
 威胁模型按「后果 × 概率」排序，最该防的不是黑客，而是**凭据泄漏**和**备份丢失**：
 
@@ -461,17 +464,17 @@ M1 已落地的行为边界（实现层面的取舍，与第 2–3 节设计一�
 
 ### 12.4 身份与凭据
 
-现有 `AgentApiKey`（sha256 存储 + rotate + revoke）够用，补三件事：
+现有 `AgentApiKey`（sha256 存储 + rotate + revoke）本轮已补：
 
-1. **一设备一 key**：key 绑定 `device_id`，入库时记录签发设备；`status` 与 `bootstrap` 都带 device_id，服务端拒绝「A 设备的 key 从 B 设备用」。
-2. **有效期 + 自动轮换**：默认 90 天，到期前 7 天 CLI 提示 `harness login --rotate`。
-3. **最小 scope**：读（recall/context）、写（上传会话、push）、管理（签发 key）。laptop 只拿读写，管理 key 只放在服务器本地或 tailnet 管理机。
+1. **一设备一 key**：key 绑定 `device_id`，入库记录签发设备；服务端拒绝「A 设备的 key 从 B 设备用」（`X-Device-Id` 不匹配返回 401）。
+2. **有效期**：默认 90 天（`expires_at`），过期拒绝；轮换继承旧 key 的设备与 scope 并重算有效期。CLI 到期提示属后续体验项。
+3. **最小 scope**：`admin / member / read` 三档，admin 满足任意要求；laptop 拿 member/read，管理 key 只放服务器本地或 tailnet 管理机。旧 key 无设备/有效期记录按 member 兜底放行（向后兼容）。
 
 凭据存放：钥匙串（Windows Credential Manager / macOS Keychain），**不写进 profile.yaml、不进仓库**——`config.py:461` 已有「api_key 不落盘」的先例，沿用它。
 
 丢失处置：`harness revoke --device <id>`，服务端立即失效，vault 里再删掉该 device 的分片（可选保留以便取证）。
 
-限流：`/v1/auth/*` 与管理端点只允许 tailnet 来源；登录失败按 IP+key 前缀计数，5 次锁 15 分钟。
+限流：`/v1/assets/*` 鉴权失败按 IP+key 前缀计数，5 次锁 15 分钟，锁定期间返回 429；成功一次即清空计数与锁定。限流器为进程内滑动窗口（`binding/limiter.py`），多副本部署时需换共享存储。遗留：`/v1/auth/apikey` 签发/轮换端点尚未加 admin 守卫，部署时该端点只在 tailnet 内可达。
 
 ### 12.5 Git 通道（当前的功能缺口，也是安全重点）
 
@@ -493,11 +496,11 @@ M1 已落地的行为边界（实现层面的取舍，与第 2–3 节设计一�
 | 1 | `server/app.py` CORS | `allow_origins` 收敛为 `["http://127.0.0.1:8080"]` 或同源；`allow_credentials` 与 `*` 不能并存 |
 | 2 | `server/app.py` 路由注册 | 个人部署不注册 `.well-known/agent-card.json`（A2A 发现对单用户无意义，只增加暴露面） |
 | 3 | `nginx.conf` webhook | `/v1/webhook/git` 不经公网入口暴露；只允许容器网段 + 严格 HMAC（`WEBHOOK_SECRET` 必改） |
-| 4 | `nginx.conf` 体积 | `client_max_body_size` 从 50m 提到 200m，并让采集器按 8MB 分卷（否则大批量上传会 413） |
+| 4 | `nginx.conf` 体积 | `client_max_body_size` 已提到 200m；当前为本地采集 + Git 同步，尚无 REST 会话上传通道，8MB 分卷是未来上传器的约束 |
 
 另加两条工程约束：
 
-- **日志脱敏**：会话正文、token、完整路径不写日志；只记 `device_id / session_id / 字节数 / 结果`。现有 logger 基本只记事件，加采集器时别破这条。
+- **日志脱敏**：会话正文、token、完整路径不写日志；只记 `device_id / session_id / 字节数 / 结果`。已全量排查服务端日志路径，未发现 token / 会话正文 / 绝对路径落日志，未新增未使用的脱敏工具；未来加采集器时别破这条。
 - **依赖固定**：镜像与 pip 依赖锁版本，`docker compose pull` 与 `uv lock` 定期跑，别用 `latest`。
 
 ### 12.7 静态数据与备份
@@ -516,6 +519,6 @@ M1 已落地的行为边界（实现层面的取舍，与第 2–3 节设计一�
 
 ### 12.9 一个非技术风险
 
-家里的服务器一旦承载工作内容，等于把公司代码、客户信息、内部决策放到了**公司管控范围之外**。多数公司的保密协议对此有明确限制。上传前先确认：哪些项目的对话可以出公司网络，哪些必须留在本地。技术上可以做到「按项目开关上传」（`projects/<p>/sync.yaml: upload: false`），这比事后补救便宜得多。
+家里的服务器一旦承载工作内容，等于把公司代码、客户信息、内部决策放到了**公司管控范围之外**。多数公司的保密协议对此有明确限制。上传前先确认：哪些项目的对话可以出公司网络，哪些必须留在本地。技术上已落地「按项目开关上传」（`projects/<p>/sync.yaml: upload: false`，只挡出站、入站照常），这比事后补救便宜得多。
 
 

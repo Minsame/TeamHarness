@@ -158,7 +158,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
    - team / comm / well-known 路由默认不注册，也不注入对应服务；回退开关 `TEAMHARNESS_ENABLE_LEGACY_ROUTES=1`；
    - CORS 默认只放行 `http://127.0.0.1:8080` / `http://localhost:8080`，可用 `TEAMHARNESS_CORS_ORIGINS` 逗号分隔追加，`*` 被忽略，禁止与 credentials 并存。
 4. **密钥与凭据**：`secret/` 强制排除；compose 的 `POSTGRES_PASSWORD / GITEA_SECRET_KEY / WEBHOOK_SECRET / GITEA_ADMIN_PASS` 用 `${VAR:?…}` 必填；`gitea-init` 的 token 只取 `write:repository` 最小 scope 且不写共享卷；账号 profile / device_id 只在本机机关目录。
-5. **凭据管理基线**：`AgentApiKey` 为 sha256 存储 + rotate/revoke；API key 设备绑定、有效期、最小 scope 仍是后续项（见第 10 节）。
+5. **凭据管理基线**：`AgentApiKey` 为 sha256 存储 + rotate/revoke；本轮已落地设备绑定（`device_id`）、有效期（默认 90 天）、最小 scope（`admin / member / read`）与失败限流（5 次失败锁 15 分钟，按 IP+key 前缀分桶）；旧 key 无设备/有效期记录按 member 兜底放行。待办：签发/轮换端点的 admin 守卫（见第 10 节）。
 6. **运营**：deploy/.env 不入库（`.gitignore` 仅放行 `!.env.example`）；主机防火墙默认 deny inbound；备份加密并定期做恢复演练。
 
 ## 8. 部署
@@ -188,8 +188,8 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 ## 10. 已知限制与后续
 
 - **DSH 每轮注入的插件配置格式**尚未在本机确认；当前出口是 `harness inject --write`（写 `.harness-cache/injection.md`）与 MCP `get_context`，未直接改 DSH profile。
-- **API Key 加设备绑定 / 有效期 / 最小 scope、日志脱敏、按项目上传开关**（`projects/<p>/sync.yaml: upload: false`）尚未落地。
-- **对话采集器按 8MB 分卷**：`client_max_body_size` 已放宽到 200m，采集器分卷仍是后续项。
+- **API Key 加固**（设备绑定 / 有效期 / scope / 失败限流）与**按项目上传开关**（`projects/<p>/sync.yaml: upload: false`，只挡出站、入站拉取照常）已落地。遗留：`/v1/auth/apikey` 签发/轮换端点尚未加 admin 守卫，部署时该端点应只在 tailnet 内可达。
+- **对话采集器按 8MB 分卷**：当前为「本机采集 + Git 间歇同步」，尚无 REST 会话上传通道，分卷约束是未来上传器的要求；现有日志经全量排查未发现 token / 会话正文 / 绝对路径落日志，未新增未使用的脱敏工具。
 - 服务端备份的 3-2-1 与恢复演练属于部署运营项，代码不代劳。
 
 ## 11. 代码索引
@@ -199,7 +199,8 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 | CLI 入口与子命令 | `server/vault/cli.py` |
 | 本机目录 / 账号 profile | `server/vault/paths.py`、`profile.py` |
 | 仓库骨架与默认文件 | `server/vault/layout.py` |
-| Git 原语与同步 | `server/vault/git_ops.py`、`sync.py`、`manifest.py` |
+| Git 原语与同步 | `server/vault/git_ops.py`、`sync.py`、`manifest.py`、`sync_config.py` |
+| Key 鉴权 / 限流 | `server/binding/auth_service.py`、`limiter.py`、`server/assets/api.py` |
 | 物化与 bootstrap | `server/vault/materialize.py`、`bootstrap.py` |
 | 夜间批 / 合入 | `server/vault/nightly.py`、`cli.py`（`analyze` / `adopt`） |
 | 续接 / 上下文 / 注入 | `server/vault/resume.py`、`context.py` |

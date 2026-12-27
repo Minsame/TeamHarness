@@ -11,6 +11,7 @@
 - key_hash 存储 sha256(key)，数据库泄露不暴露原始 key
 - key_prefix 存储 key 前 8 字符明文（人类识别用，如 "th_a1b2c3"）
 - 反查时 status != active → 拒绝
+- 可选绑定 device_id、scope、expires_at；旧 key 这些字段为空，按放行兜底
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import logging
 import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
 
@@ -33,6 +34,39 @@ logger = logging.getLogger(__name__)
 KEY_RANDOM_HEX_LEN = 32
 KEY_PREFIX_LEN = 8  # key_prefix 字段保留前 8 字符
 
+# 最小 scope 集合：admin 管理钥匙；member 成员读写；read 只读
+SCOPE_ADMIN = "admin"
+SCOPE_MEMBER = "member"
+SCOPE_READ = "read"
+VALID_SCOPES = (SCOPE_ADMIN, SCOPE_MEMBER, SCOPE_READ)
+
+# 默认有效期：90 天；为空则不过期（仅兼容旧 key / 显式签发长期钥匙）
+DEFAULT_TTL_DAYS = 90
+
+# scope 层级：数值越大权限越宽，宽 scope 满足窄 scope 的要求
+_SCOPE_RANK = {SCOPE_READ: 1, SCOPE_MEMBER: 2, SCOPE_ADMIN: 3}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: datetime) -> datetime:
+    """SQLite 读出的 DateTime 是 naive，统一补 UTC 再比较。"""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+@dataclass
+class KeyPrincipal:
+    """鉴权通过后的钥匙主体（注入到业务依赖里）。"""
+
+    agent_id: str
+    member_id: str
+    scope: str
+    device_id: str = ""
+
 
 @dataclass
 class IssuedKey:
@@ -42,6 +76,8 @@ class IssuedKey:
     agent_id: str
     key_id: str
     key_prefix: str
+    scope: str = SCOPE_MEMBER
+    device_id: str = ""
 
 
 class AgentApiKeyService:
@@ -67,16 +103,25 @@ class AgentApiKeyService:
         *,
         member_id: str,
         agent_id: str,
+        scope: str = SCOPE_MEMBER,
+        device_id: str = "",
+        ttl_days: int | None = DEFAULT_TTL_DAYS,
     ) -> IssuedKey:
         """颁发新 API Key。
 
         - 同一 (member_id, agent_id) 已有 active key → 仍颁发新 key（允许多 key 并存）
           （调用方需先用 revoke 显式注销旧 key，或用 rotate 轮换）
+        - scope 非法时按 member 兜底；device_id 为空表示不绑定设备
+        - ttl_days 为 None 时不过期（仅管理机签发长期钥匙用）
         - 返回 IssuedKey（含原始 key，仅本次返回）
         """
+        if scope not in VALID_SCOPES:
+            scope = SCOPE_MEMBER
         api_key = self._generate_key()
         key_hash = self._hash_key(api_key)
         key_id = f"key-{uuid.uuid4().hex[:12]}"
+        now = _now()
+        expires_at = now + timedelta(days=ttl_days) if ttl_days else None
         with self._db.session() as sess:
             sess.add(
                 AgentApiKey(
@@ -86,8 +131,11 @@ class AgentApiKeyService:
                     key_hash=key_hash,
                     key_prefix=api_key[:KEY_PREFIX_LEN],
                     status="active",
+                    scope=scope,
+                    device_id=device_id or None,
+                    expires_at=expires_at,
                     rotated_from=None,
-                    issued_at=datetime.now(timezone.utc),
+                    issued_at=now,
                 )
             )
         return IssuedKey(
@@ -95,18 +143,26 @@ class AgentApiKeyService:
             agent_id=agent_id,
             key_id=key_id,
             key_prefix=api_key[:KEY_PREFIX_LEN],
+            scope=scope,
+            device_id=device_id,
         )
 
     # ------------------------------------------------------------------
     # 轮换
     # ------------------------------------------------------------------
 
-    def rotate(self, old_key_id: str) -> IssuedKey:
+    def rotate(
+        self,
+        old_key_id: str,
+        *,
+        ttl_days: int | None = DEFAULT_TTL_DAYS,
+    ) -> IssuedKey:
         """轮换：旧 key 标记 rotated，颁发新 key（rotated_from 指向旧 id）。
 
         旧 key 立即失效（status=rotated），不能再用于反查。
+        新 key 继承旧 key 的 scope 与 device_id，有效期重新计算。
         """
-        now = datetime.now(timezone.utc)
+        now = _now()
         with self._db.session() as sess:
             old = sess.get(AgentApiKey, old_key_id)
             if old is None:
@@ -119,6 +175,7 @@ class AgentApiKeyService:
             # 颁发新 key
             new_key = self._generate_key()
             new_key_id = f"key-{uuid.uuid4().hex[:12]}"
+            expires_at = now + timedelta(days=ttl_days) if ttl_days else None
             sess.add(
                 AgentApiKey(
                     id=new_key_id,
@@ -127,6 +184,9 @@ class AgentApiKeyService:
                     key_hash=self._hash_key(new_key),
                     key_prefix=new_key[:KEY_PREFIX_LEN],
                     status="active",
+                    scope=old.scope or SCOPE_MEMBER,
+                    device_id=old.device_id,
+                    expires_at=expires_at,
                     rotated_from=old_key_id,
                     issued_at=now,
                 )
@@ -136,6 +196,8 @@ class AgentApiKeyService:
             agent_id=old.agent_id,
             key_id=new_key_id,
             key_prefix=new_key[:KEY_PREFIX_LEN],
+            scope=old.scope or SCOPE_MEMBER,
+            device_id=old.device_id or "",
         )
 
     # ------------------------------------------------------------------
@@ -160,13 +222,17 @@ class AgentApiKeyService:
     # 反查（鉴权用）
     # ------------------------------------------------------------------
 
-    def lookup_agent_id(self, api_key: str) -> str | None:
-        """通过 API Key 反查 agent_id（鉴权入口）。
+    @staticmethod
+    def _scope_satisfies(scope: str, required: str) -> bool:
+        """宽 scope 满足窄 scope 的要求；admin 满足任意要求。"""
+        if not required:
+            return True
+        if scope == SCOPE_ADMIN:
+            return True
+        return _SCOPE_RANK.get(scope, 0) >= _SCOPE_RANK.get(required, 99)
 
-        - key 不存在 → None
-        - key 已 rotated/revoked → None
-        - key active → 返回 agent_id 并更新 last_used_at
-        """
+    def _active_row(self, api_key: str, *, device_id: str = "") -> AgentApiKey | None:
+        """按原始 key 找有效行；状态 / 过期 / 设备不符任一不满足返回 None。"""
         if not api_key:
             return None
         key_hash = self._hash_key(api_key)
@@ -174,34 +240,44 @@ class AgentApiKeyService:
             row = sess.scalars(
                 select(AgentApiKey).where(AgentApiKey.key_hash == key_hash)
             ).first()
-            if row is None:
+            if row is None or row.status != "active":
                 return None
-            if row.status != "active":
+            if row.expires_at is not None and _aware(row.expires_at) <= _now():
                 return None
-            # 更新 last_used_at（不阻塞鉴权）
-            row.last_used_at = datetime.now(timezone.utc)
-            return row.agent_id
+            if row.device_id and device_id and row.device_id != device_id:
+                return None
+            row.last_used_at = _now()
+            return row
+
+    def lookup_principal(
+        self,
+        api_key: str,
+        *,
+        device_id: str = "",
+        required_scope: str = "",
+    ) -> KeyPrincipal | None:
+        """鉴权主入口：返回主体；过期 / 失效 / 设备不符 / scope 不足返回 None。"""
+        row = self._active_row(api_key, device_id=device_id)
+        if row is None:
+            return None
+        if not self._scope_satisfies(row.scope or SCOPE_MEMBER, required_scope):
+            return None
+        return KeyPrincipal(
+            agent_id=row.agent_id,
+            member_id=row.member_id,
+            scope=row.scope or SCOPE_MEMBER,
+            device_id=row.device_id or "",
+        )
+
+    def lookup_agent_id(self, api_key: str) -> str | None:
+        """通过 API Key 反查 agent_id（鉴权入口，兼容旧调用）。"""
+        principal = self.lookup_principal(api_key)
+        return principal.agent_id if principal else None
 
     def lookup_member_id(self, api_key: str) -> str | None:
-        """通过 API Key 反查 member_id（资产鉴权用）。
-
-        与 lookup_agent_id 同语义，仅返回字段不同：
-        - key 不存在 / 非 active → None
-        - key active → 返回 member_id 并更新 last_used_at
-        """
-        if not api_key:
-            return None
-        key_hash = self._hash_key(api_key)
-        with self._db.session() as sess:
-            row = sess.scalars(
-                select(AgentApiKey).where(AgentApiKey.key_hash == key_hash)
-            ).first()
-            if row is None:
-                return None
-            if row.status != "active":
-                return None
-            row.last_used_at = datetime.now(timezone.utc)
-            return row.member_id
+        """通过 API Key 反查 member_id（资产鉴权用，兼容旧调用）。"""
+        principal = self.lookup_principal(api_key)
+        return principal.member_id if principal else None
 
     def lookup_by_id(self, key_id: str) -> AgentApiKey | None:
         """按 key_id 查询（管理用）。"""

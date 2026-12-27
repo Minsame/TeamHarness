@@ -338,3 +338,72 @@ def test_migrate_command_requires_account(
     assert code == 1
     err = capsys.readouterr().err
     assert "账号" in err and "--account" in err
+
+
+@requires_git
+def test_sync_command_pushes_local_change(
+    remote_repo: Path, vault_root: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI sync：本机新增改动提交并推送到远端。"""
+    from server.vault.git_ops import push
+    from server.vault.tests.conftest import make_clone, seed_commit
+
+    machine = make_clone(remote_repo, vault_root, name="dev-a")
+    seed_commit(machine, {"harness/rules/R001.md": "# R001\n"}, message="init")
+    assert push(machine, set_upstream=True)
+
+    main(["login", "alice", "--local-root", str(machine)])
+    capsys.readouterr()
+    (machine / "harness" / "rules" / "R002.md").write_text("# R002\n", encoding="utf-8")
+
+    code = main(["sync", "--account", "alice", "--local-root", str(machine), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert payload["ok"]
+    assert payload["pushed"]
+
+
+@requires_git
+def test_sync_command_disabled_project_not_pushed(
+    remote_repo: Path, vault_root: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI sync：upload: false 的项目不随出站提交。"""
+    from server.vault.git_ops import push
+    from server.vault.tests.conftest import make_clone, seed_commit
+
+    machine = make_clone(remote_repo, vault_root, name="dev-a")
+    seed_commit(machine, {"harness/rules/R001.md": "# R001\n"}, message="init")
+    assert push(machine, set_upstream=True)
+    main(["login", "alice", "--local-root", str(machine)])
+    capsys.readouterr()
+
+    priv = machine / "projects" / "private"
+    priv.mkdir(parents=True, exist_ok=True)
+    (priv / "sync.yaml").write_text("upload: false\n", encoding="utf-8")
+    (priv / "notes.md").write_text("# 私有笔记\n", encoding="utf-8")
+    (machine / "harness" / "rules").mkdir(parents=True, exist_ok=True)
+    (machine / "harness" / "rules" / "R002.md").write_text("# R002\n", encoding="utf-8")
+
+    code = main(["sync", "--account", "alice", "--local-root", str(machine), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert payload["ok"]
+    assert any("projects/private/notes.md" in p for p in payload["skipped_upload"])
+
+
+@requires_git
+def test_adopt_command_merges_manifest(
+    vault_root: Path, app_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI adopt：把 analyze 产出的清单合入本地。"""
+    _bootstrap_with_demo(vault_root, capsys)
+    main(["analyze", "--account", "alice", "--no-llm", "--force"])
+    capsys.readouterr()
+
+    code = main(["adopt", "--account", "alice", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert payload["ok"]

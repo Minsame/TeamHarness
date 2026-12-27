@@ -106,6 +106,8 @@ harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/�
 - **应用层收口**：`server/app.py` 默认不注册 team / comm / well-known 路由（需要回退时设 `TEAMHARNESS_ENABLE_LEGACY_ROUTES=1`）；CORS 只放行本机同源白名单（`TEAMHARNESS_CORS_ORIGINS` 可追加，禁止 `*` 与 credentials 并存）。
 - **密钥不入库**：`secret/` 在默认 `.gitignore` 中强制排除；compose 的密钥变量用 `${VAR:?…}` 强制显式设置；`gitea-init` 不再把 token 写进共享卷。
 - **凭据不落仓库**：账号 profile、device_id 在本机机关目录（`%APPDATA%/harness`，可用 `HARNESS_HOME` 覆盖），与 vault 仓库物理分离。
+- **API Key 加固**：key 绑定 `device_id`、默认 90 天有效期、分 `admin / member / read` 三档 scope；鉴权失败按 IP+key 前缀计数，5 次锁 15 分钟（429）；旧 key 无设备/有效期记录按 member 兜底放行。
+- **按项目上传开关**：`projects/<p>/sync.yaml` 设 `upload: false` 时，该项目改动不随出站提交；入站拉取照常。配置缺失 / 损坏 / 字段非布尔一律按可上传兜底。
 
 ## 仓库布局（vault）
 
@@ -118,6 +120,7 @@ harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/�
 ├── projects/<项目>/
 │   ├── rules/  gotchas/  scenarios/
 │   ├── docs/                    # 档案落地：overview.md / decisions.md / todo.md
+│   ├── sync.yaml                # 可选：upload: false 关闭该项目出站同步
 │   └── INDEX.md
 ├── secret/                      # 显式密钥目录，永不进仓库
 ├── distilled/                   # 服务端分析产物与备份（不入库）

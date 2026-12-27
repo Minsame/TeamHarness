@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from server.binding.auth_service import AgentApiKeyService, IssuedKey
+from server.binding.auth_service import (
+    SCOPE_ADMIN,
+    SCOPE_MEMBER,
+    SCOPE_READ,
+    AgentApiKeyService,
+    IssuedKey,
+)
 
 
 class TestIssueApiKey:
@@ -179,3 +185,64 @@ class TestListKeys:
         revoked = auth_service.list_keys(status="revoked")
         assert len(active) == 1
         assert len(revoked) == 1
+
+
+class TestKeyPrincipal:
+    """设备绑定 / 有效期 / scope 校验（§12.4）。"""
+
+    def test_issue_with_device_and_scope(self, auth_service):
+        """带设备与 scope 颁发，同设备反查成功。"""
+        issued = auth_service.issue(
+            member_id="alice", agent_id="agent-1", scope=SCOPE_READ, device_id="dev-7"
+        )
+        principal = auth_service.lookup_principal(issued.api_key, device_id="dev-7")
+        assert principal is not None
+        assert principal.device_id == "dev-7"
+        assert principal.scope == SCOPE_READ
+
+    def test_device_mismatch_rejected(self, auth_service):
+        """绑定设备后，其它设备携带同一 key 被拒；不传设备兼容旧调用。"""
+        issued = auth_service.issue(
+            member_id="alice", agent_id="agent-1", device_id="dev-7"
+        )
+        assert auth_service.lookup_principal(issued.api_key, device_id="dev-9") is None
+        assert auth_service.lookup_principal(issued.api_key) is not None
+
+    def test_expired_key_rejected(self, auth_service):
+        """过期 key 反查返回 None。"""
+        issued = auth_service.issue(member_id="alice", agent_id="agent-1", ttl_days=-1)
+        assert auth_service.lookup_principal(issued.api_key) is None
+
+    def test_scope_gate(self, auth_service):
+        """scope 层级：read 不能满足 member；member 满足 member；admin 满足任意。"""
+        reader = auth_service.issue(member_id="alice", agent_id="a", scope=SCOPE_READ)
+        member = auth_service.issue(member_id="bob", agent_id="b", scope=SCOPE_MEMBER)
+        admin = auth_service.issue(member_id="carol", agent_id="c", scope=SCOPE_ADMIN)
+
+        assert auth_service.lookup_principal(reader.api_key, required_scope=SCOPE_READ) is not None
+        assert auth_service.lookup_principal(reader.api_key, required_scope=SCOPE_MEMBER) is None
+        assert auth_service.lookup_principal(member.api_key, required_scope=SCOPE_MEMBER) is not None
+        assert auth_service.lookup_principal(admin.api_key, required_scope=SCOPE_ADMIN) is not None
+
+    def test_rotate_inherits_device_and_scope(self, auth_service):
+        """轮换继承旧 key 的设备与 scope。"""
+        issued = auth_service.issue(
+            member_id="alice", agent_id="a", scope=SCOPE_READ, device_id="dev-7"
+        )
+        new = auth_service.rotate(issued.key_id)
+        principal = auth_service.lookup_principal(new.api_key, device_id="dev-7")
+        assert principal is not None and principal.scope == SCOPE_READ
+        assert auth_service.lookup_principal(new.api_key, device_id="dev-9") is None
+
+    def test_legacy_row_without_device_expiry_still_works(self, auth_service):
+        """旧数据（无 device / 无有效期）仍按 member 放行。"""
+        from server.binding.models import AgentApiKey
+
+        issued = auth_service.issue(member_id="alice", agent_id="a")
+        with auth_service._db.session() as sess:
+            row = sess.get(AgentApiKey, issued.key_id)
+            row.device_id = None
+            row.expires_at = None
+        principal = auth_service.lookup_principal(issued.api_key, device_id="dev-x")
+        assert principal is not None
+        assert principal.scope == SCOPE_MEMBER

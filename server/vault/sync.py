@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from server.vault import git_ops
+from server.vault import git_ops, sync_config
 
 # 冲突留档目录（相对 vault 根）。它属于本地审计材料，不该随仓库传播，
 # 所以 layout 会把它写进 .gitignore。
@@ -102,6 +102,10 @@ class SyncResult:
     kept_local: list[str] = field(default_factory=list)
     # 落进 sync-conflicts/<时间戳>/ 的远端版本文档
     archived: list[str] = field(default_factory=list)
+    # 被项目开关排除、未随本次出站提交的本机改动
+    skipped_upload: list[str] = field(default_factory=list)
+    # 本次关闭出站上传的项目
+    disabled_projects: list[str] = field(default_factory=list)
     # 冲突留档目录（绝对路径），CLI 直接展示给人
     conflict_dir: str = ""
     message: str = ""
@@ -116,6 +120,8 @@ class SyncResult:
             "taken_from_remote": self.taken_from_remote,
             "kept_local": self.kept_local,
             "archived": self.archived,
+            "skipped_upload": self.skipped_upload,
+            "disabled_projects": self.disabled_projects,
             "conflict_dir": self.conflict_dir,
             "message": self.message,
             "steps": [{"name": s.name, "ok": s.ok, "detail": s.detail} for s in self.steps],
@@ -290,6 +296,23 @@ def _refresh_plan_diffs(base: Path, plan: SyncPlan) -> None:
     plan.overlapping = sorted(set(plan.local_changes) & set(plan.remote_changes))
 
 
+def _split_excluded(
+    changes: list[str], disabled: set[str]
+) -> tuple[list[str], list[str]]:
+    """把 porcelain 改动按项目开关分成（可上传，被排除）两组。"""
+    allowed: list[str] = []
+    excluded: list[str] = []
+    for line in changes:
+        rel = line[3:].split(" -> ", 1)[0].strip()
+        if not rel:
+            continue
+        if sync_config.is_upload_disabled(rel, disabled):
+            excluded.append(rel)
+        else:
+            allowed.append(rel)
+    return allowed, excluded
+
+
 def sync(
     root: Path | str,
     *,
@@ -319,6 +342,8 @@ def sync(
     """
     base = Path(root)
     result = SyncResult(dry_run=dry_run)
+    disabled = sync_config.disabled_projects(base)
+    result.disabled_projects = sorted(disabled)
 
     # --- 第 1 步：预演 ---
     plan = build_plan(base, remote=remote, branch=branch, timeout=timeout)
@@ -336,6 +361,8 @@ def sync(
         _ensure_local_exclude(base)
 
     dirty_now = git_ops.worktree_changes(base)
+    allowed_now, excluded_now = _split_excluded(dirty_now, disabled)
+    result.skipped_upload.extend(excluded_now)
     if dirty_now and not auto_commit:
         # 显式关掉自动提交时，脏工作区一律拒绝：后续要 checkout 远端文件，
         # 在脏工作区上做这个会直接覆盖用户正在写的东西。
@@ -347,13 +374,22 @@ def sync(
 
     if dirty_now:
         if dry_run:
-            result.steps.append(SyncStep("提交", True, f"[预演] 将提交 {len(dirty_now)} 项改动"))
+            result.steps.append(
+                SyncStep("提交", True, f"[预演] 将提交 {len(allowed_now)} 项改动，"
+                                       f"排除 {len(excluded_now)} 项私有项目改动")
+            )
         else:
             message = commit_message or f"harness sync {_timestamp()}"
-            committed = git_ops.commit_all(base, message)
+            committed = git_ops.commit_all(
+                base, message, exclude_projects=disabled
+            )
             result.committed = committed
             result.steps.append(
-                SyncStep("提交", True, f"已提交 {len(dirty_now)} 项改动" if committed else "无改动")
+                SyncStep(
+                    "提交",
+                    True,
+                    f"已提交 {len(allowed_now)} 项改动" if committed else "无改动",
+                )
             )
     else:
         result.steps.append(SyncStep("提交", True, "工作区干净，无需提交"))
@@ -430,7 +466,11 @@ def sync(
             SyncStep("合并历史", merged_history, "已记录远端为第二父提交" if merged_history else "合并失败")
         )
         _ensure_local_exclude(base)
-        commit_all_ok = git_ops.commit_all(base, f"harness sync: 分叉历史合并 {plan.remote_sha[:8]}")
+        commit_all_ok = git_ops.commit_all(
+            base,
+            f"harness sync: 分叉历史合并 {plan.remote_sha[:8]}",
+            exclude_projects=disabled,
+        )
         result.committed = result.committed or commit_all_ok
         _write_sync_log(
             base,
@@ -552,7 +592,11 @@ def sync(
         return result
 
     # 合入产生的改动需要一个提交来收口
-    merge_commit = git_ops.commit_all(base, f"harness sync: 合入远端 {plan.remote_sha[:8]}")
+    merge_commit = git_ops.commit_all(
+        base,
+        f"harness sync: 合入远端 {plan.remote_sha[:8]}",
+        exclude_projects=disabled,
+    )
     result.committed = result.committed or merge_commit
     if result.taken_from_remote:
         result.steps.append(

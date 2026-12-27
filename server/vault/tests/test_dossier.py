@@ -362,3 +362,23 @@ def test_apply_without_draft_reports_error(vault_root: Path) -> None:
 def test_apply_missing_project_raises(vault_root: Path) -> None:
     with pytest.raises(DossierError):
         apply_dossier(vault_root, "ghost")
+
+
+def test_apply_corrupted_state_treated_as_empty(vault_root: Path) -> None:
+    """托管状态文件损坏 → 按未托管处理，手改文档进 pending，不静默覆盖。"""
+    _seed_project(vault_root)
+    run_dossier(vault_root, "demo")
+    apply_dossier(vault_root, "demo")
+
+    state = vault_root / "distilled" / "dossier-state" / "demo.json"
+    state.write_text("{not json", encoding="utf-8")
+
+    docs_todo = vault_root / "projects" / "demo" / "docs" / "todo.md"
+    edited = docs_todo.read_text(encoding="utf-8") + "- [ ] 手加的待办\n"
+    docs_todo.write_text(edited, encoding="utf-8")
+
+    result = apply_dossier(vault_root, "demo")
+
+    assert "todo.md" in result.pending
+    assert "todo.md" not in result.written
+    assert "手加的待办" in docs_todo.read_text(encoding="utf-8")
