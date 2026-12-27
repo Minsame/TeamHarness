@@ -40,6 +40,7 @@ from server.vault.manifest import (
     scan_local,
     write_manifest,
 )
+from server.vault.asset_meta import merge_frontmatter
 from server.vault.memory import ensure_memory_frontmatter
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ CANDIDATE_SIMILARITY = 0.6
 # 以上，历史上误判率已经很低；低于它则明显是「在两条之间摇摆」。
 CONFIDENCE_FLOOR = 0.75
 
-PROMPT_VERSION = "nightly-v2"
+PROMPT_VERSION = "nightly-v3"
 
 # 单批送模型的上限，防止一次夜间批把预算烧穿。超出部分留在下一批。
 MAX_MODEL_CALLS = 200
@@ -340,11 +341,13 @@ def prescreen(assets: list[AssetRecord]) -> list[CandidatePair]:
 
 _SYSTEM_PROMPT = """你是个人知识库的夜间整理助手。输入是两条同类资产（规则 / 踩坑 / 场景 / 个人档案），
 判断它们是否在讲同一件事，并给出处理建议。
-个人档案指使用者的偏好、个人信息与近期关注（harness/memory），只合并重复或相互补充的条目，
-不要擅自改写使用者的立场或偏好。
+个人档案（harness/memory）与规则同级，包含使用者的偏好（preference）、个人信息（profile）、
+近期关注（context）、常用语（term，比如术语、缩写、口头禅、行话的说法与含义）以及
+描述对象（entity，比如人物、项目、概念、组织）。只合并重复或相互补充的条目，
+不要擅自改写使用者的立场、偏好或常用语的含义；涉及歧义或立场冲突时如实降低 confidence。
 
 decision 只能取以下之一：
-- merge：同一条经验的不同表述，应合并为一条（右并入左）
+- merge：同一条经验 / 同一条个人信息的表述，应合并为一条（右并入左）
 - supersede：右是左的更新版本（同一经验，右更准或更全），左作废
 - keep_both：两条各自成立，都保留
 - reject：右是错的、无效的，不该入库
@@ -360,7 +363,8 @@ retest 表示把右的场景用例拿去回测左的规则，能否被覆盖：p
 confidence 是 0 到 1 的把握程度。拿不准就如实给低值，不要为了显得确定而抬高。
 
 当 decision 为 merge 或 supersede 时，merged_content 给出合并后的完整正文（Markdown），
-保留两条里更准确、更具体的表述；其余情况留空。
+保留两条里更准确、更具体的表述；不要写 frontmatter——标题、分类、标签、别名与关联
+由系统保留并对左右两条取并集。其余情况留空。
 
 只输出 JSON，不要任何解释性文字。"""
 
@@ -540,11 +544,20 @@ def _build_entry(
     # 每次合入都会被判成「本地与清单版本不同」而卡在待确认。
     final_content = content if content.endswith("\n") else content + "\n"
     if pair.left.kind == "memory":
-        # 模型只给正文；合并后仍要留住标题/分类/标签，否则「偏好 / 个人信息」的分类会丢
+        # 模型只给正文；合并后仍要留住标题/分类/标签，左右两侧的别名与关联取并集
         final_content = ensure_memory_frontmatter(
             final_content,
             source_raw=pair.left.raw,
+            extra_raw=pair.right.raw,
             fallback_title=pair.left.title,
+        )
+    else:
+        # 规则 / 踩坑 / 场景同样保留原有 frontmatter 并对标签、别名、关联取并集；
+        # 左右都没写 frontmatter 时原样返回正文，不凭空造一个空元数据块
+        final_content = merge_frontmatter(
+            final_content,
+            source_raw=pair.left.raw,
+            extra_raw=pair.right.raw,
         )
     return (
         ManifestEntry(

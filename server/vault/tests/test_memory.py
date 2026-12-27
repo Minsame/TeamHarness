@@ -167,7 +167,13 @@ def test_ensure_memory_frontmatter_keeps_category() -> None:
     assert "回复默认中文" in parsed.body
 
     already = "---\ntitle: 自带\n---\n正文\n"
-    assert memory.ensure_memory_frontmatter(already, source_raw=raw) == already
+    normalized = memory.ensure_memory_frontmatter(already, source_raw=raw)
+    parsed_already = memory.parse_memory(normalized)
+    # 已有 frontmatter 以正文自带为准，缺的字段从来源补齐并归并成统一元数据
+    assert parsed_already.title == "自带"
+    assert parsed_already.category == "profile"
+    assert parsed_already.tags == ["背景"]
+    assert parsed_already.body.strip() == "正文"
 
 
 def test_ensure_memory_frontmatter_uses_fallback_title() -> None:
@@ -246,10 +252,14 @@ def test_resume_splits_memories_from_rules(tmp_path: Path) -> None:
     assert len(payload["memories"]) == 2
 
     markdown = render_resume(brief)
-    assert "个人档案" in markdown
-    assert "- M001" in markdown
-    assert markdown.index("个人档案") < markdown.index("相关规则")
+    assert "资产（规则与个人档案同级，按分类）" in markdown
+    assert "### 偏好" in markdown
+    assert "[个人档案] M001 回复默认用中文" in markdown
     assert "harness/memory/M001.md" in markdown
+    # 个人分类组在默认规则组之前，且资产只出现一份（不再在续接简报里重复列）
+    assert markdown.index("### 偏好") < markdown.index("### 规则")
+    assert markdown.count("[个人档案] M001") == 1
+    assert markdown.count("harness/memory/M001.md") == 1
 
 
 def test_context_memory_index_and_markdown(tmp_path: Path) -> None:
@@ -261,27 +271,32 @@ def test_context_memory_index_and_markdown(tmp_path: Path) -> None:
     assert [m["asset_id"] for m in payload["memory_index"]] == ["M001", "M002"]
     assert all(ref["kind"] != "memory" for ref in payload["rule_index"])
     assert payload["counts"]["memories"] == 2
+    assert [g["category"] for g in payload["index"]] == ["偏好", "个人信息", "规则"]
     markdown = payload["markdown"]
-    assert "## 个人档案（偏好 / 个人信息）" in markdown
+    assert "## 资产索引（规则与个人档案同级，按分类" in markdown
     assert "个人档案 2" in markdown
-    assert markdown.index("## 个人档案") < markdown.index("## 规则索引")
-    # 个人档案只在个人档案区块出现，不再混进续接简报或规则索引
+    assert "### 偏好" in markdown and "### 个人信息" in markdown and "### 规则" in markdown
+    assert "- [个人档案] M001 回复默认用中文" in markdown
+    assert markdown.index("### 偏好") < markdown.index("### 规则")
     assert "harness/memory/M001.md" in markdown
-    assert "M001" not in markdown.split("## 规则索引")[1]
-    assert "M001" not in markdown.split("## 续接简报")[1].split("## 规则索引")[0]
+    # 资产统一放在资产索引里，续接简报段不重复列资产
+    resume_part = markdown.split("## 续接简报")[1].split("## 资产索引")[0]
+    assert "M001" not in resume_part
+    assert "R001" not in resume_part
 
 
-def test_injection_puts_memory_before_rules(tmp_path: Path) -> None:
+def test_injection_unified_index_puts_memory_before_rules(tmp_path: Path) -> None:
     root = tmp_path / "vault"
     _seed_mixed_vault(root)
 
     text = build_injection(root, project="demo")
 
-    assert "## 个人档案" in text
-    assert "- M001 回复默认用中文" in text
-    assert "- M002 常用 Windows 机器和 Python 技术栈" in text
-    assert text.index("## 个人档案") < text.index("## 规则索引")
-    assert "harness/memory/" not in text
+    assert "## 资产索引（规则与个人档案同级，按分类；需要正文时按路径读取）" in text
+    assert "- [偏好·个人档案] M001 回复默认用中文" in text
+    assert "- [个人信息·个人档案] M002 常用 Windows 机器和 Python 技术栈" in text
+    assert "- [规则] R001" in text
+    assert text.index("偏好·个人档案") < text.index("- [规则] R001")
+    assert "harness/memory/M001.md" in text
     assert "harness/rules/R001.md" in text
 
 
@@ -299,17 +314,19 @@ def test_memories_do_not_compete_with_rules_for_top_k(tmp_path: Path) -> None:
 
     assert [m.asset_id for m in brief.memories] == ["M001"]
     assert len(brief.rules) == 3
-    assert "## 个人档案" in build_injection(root, project="demo", top_k=3)
+    assert "[偏好·个人档案] M001 回复默认用中文" in build_injection(root, project="demo", top_k=3)
 
 
-def test_injection_without_memory_has_no_section(tmp_path: Path) -> None:
+def test_injection_without_memory_still_lists_rules(tmp_path: Path) -> None:
     root = tmp_path / "vault"
     _write(root / "harness" / "rules" / "R001.md", "---\ntitle: 规则\n---\n发布前跑测试\n")
 
     text = build_injection(root)
 
-    assert "## 个人档案" not in text
-    assert "## 规则索引" in text
+    assert "[个人档案]" not in text
+    assert "·个人档案" not in text
+    assert "## 资产索引" in text
+    assert "- [规则] R001 规则：发布前跑测试" in text
 
 
 # ---------------------------------------------------------------------------
@@ -511,8 +528,8 @@ def test_e2e_memory_add_sync_across_devices(remote_repo: Path, tmp_path: Path) -
     assert pulled.ok
     assert [item.asset_id for item in memory.list_memories(machine_b)] == ["M001", "M002"]
     injection = build_injection(machine_b)
-    assert "## 个人档案" in injection
-    assert "- M001 回复默认用中文" in injection
+    assert "## 资产索引" in injection
+    assert "- [偏好·个人档案] M001 回复默认用中文" in injection
 
     # B 上重复记录同一条偏好：不新建文件，不产生多余编号
     dup, _path, created = memory.add_memory(machine_b, "  回复默认用中文 ")

@@ -1,13 +1,16 @@
 """续接简报（resume）：本机离线生成「上次停在哪」。
 
-换机 / 换账号场景真正的验收点：打开就能看到最近决策、未完成 TODO、相关规则，
-不用让人复述。所有输入都来自本机 vault，不访问网络、不调模型，
-断网可用，结果由本机磁盘当前状态唯一决定。
+换机 / 换账号场景真正的验收点：打开就能看到最近决策、未完成 TODO，
+以及按分类成组的资产索引（个人档案与规则同级：同一个分类下并列展示，
+每条标注类型、标签、别名与关联）。所有输入都来自本机 vault，不访问网络、
+不调模型，断网可用，结果由本机磁盘当前状态唯一决定。
 
 输入约定（项目文档，随仓库同步）：
 - `projects/<项目>/docs/decisions.md`：决策记录。标题行或列表项里带 `YYYY-MM-DD` 即可被识别。
 - `projects/<项目>/docs/todo.md`：待办。用 Markdown 复选框 `- [ ]` / `- [x]`。
-- `projects/<项目>/{rules,gotchas,scenarios}/*.md` 与顶层 `harness/rules/*.md`：规则资产。
+- `projects/<项目>/{rules,gotchas,scenarios}/*.md`、顶层 `harness/rules/*.md`
+  与个人档案 `harness/memory/*.md`：同级资产；frontmatter 都能带
+  `category / tags / aliases / related`，同一个 `category` 即归入同一组。
 
 `since` 只过滤**带日期**的条目：没有日期的条目无法判断新旧，一律保留；
 这也是「宁可多给，不要静默吞掉一条决策」的取向。
@@ -22,11 +25,12 @@ from pathlib import Path
 from typing import Any
 
 from server.recall.bm25 import BM25Index
+from server.vault import memory
+from server.vault.asset_meta import meta_fields, split_frontmatter
 from server.vault.layout import IDENTITY_FILENAME
 from server.vault.manifest import scan_local
-from server.vault.nightly import parse_frontmatter
 
-# 相关规则默认取多少条
+# 规则类资产默认取多少条
 DEFAULT_TOP_K = 8
 
 # 个人档案单独计数，不占规则 top-k 名额（规则再多也不能把偏好挤没）
@@ -147,9 +151,18 @@ class TodoItem:
     source: str = ""
 
 
+# 类型标签（统一索引里每条资产标注类型；个人档案与规则同级并列）
+KIND_LABELS = {"memory": "个人档案", "rule": "规则", "gotcha": "踩坑", "scenario": "场景"}
+
+# 统一索引的分组顺序：个人分类在前，自定义分类（规则同名的 category）居中，
+# 没写分类的默认类型分组在后
+_CATEGORY_GROUP_ORDER = ("偏好", "个人信息", "近期关注", "常用语", "描述对象")
+_DEFAULT_GROUP_ORDER = ("规则", "踩坑", "场景", "个人档案")
+
+
 @dataclass
 class RuleRef:
-    """简报里的一条规则引用（带标题与单行摘要，不含全文）。"""
+    """统一索引里的一条资产引用（规则 / 踩坑 / 场景 / 个人档案，带摘要不含全文）。"""
 
     asset_id: str
     qualified_id: str
@@ -159,23 +172,33 @@ class RuleRef:
     statement: str
     rel_path: str
     score: float = 0.0
+    category: str = ""
+    tags: list[str] = field(default_factory=list)
+    aliases: list[str] = field(default_factory=list)
+    related: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "asset_id": self.asset_id,
             "qualified_id": self.qualified_id,
             "kind": self.kind,
+            "kind_label": KIND_LABELS.get(self.kind, self.kind),
             "project": self.project,
             "title": self.title,
             "statement": self.statement,
             "rel_path": self.rel_path,
             "score": round(self.score, 4),
+            "category": self.category,
+            "category_label": ref_group(self),
+            "tags": list(self.tags),
+            "aliases": list(self.aliases),
+            "related": list(self.related),
         }
 
 
 @dataclass
 class ResumeBrief:
-    """续接简报：最近决策 + 未完成 TODO + 相关规则 top-k。"""
+    """续接简报：最近决策 + 未完成 TODO + 同级资产（个人档案 / 规则 / 踩坑 / 场景）。"""
 
     project: str = ""
     since: str = ""
@@ -186,7 +209,7 @@ class ResumeBrief:
     open_todos: list[TodoItem] = field(default_factory=list)
     done_todos: int = 0
     rules: list[RuleRef] = field(default_factory=list)
-    # 个人档案（kind=memory）单独成列，不和规则混在一起展示
+    # kind=memory 的引用单独成列（用于计数与各自 top-k），展示时与规则按分类合并成一张索引
     memories: list[RuleRef] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -214,6 +237,82 @@ class ResumeBrief:
                 "memories": len(self.memories),
             },
         }
+
+
+# ---------------------------------------------------------------------------
+# 统一索引（规则与个人档案同级、按分类分组）
+# ---------------------------------------------------------------------------
+
+
+def category_label_of(category: str) -> str:
+    """分类原文 → 分组名：个人档案分类转中文标签，规则自定义的分类原样返回。"""
+    raw = (category or "").strip()
+    if not raw:
+        return ""
+    return memory.CATEGORY_LABELS.get(raw.lower(), raw)
+
+
+def ref_group(ref: RuleRef) -> str:
+    """一条资产所属的分组名：有分类用分类，没写分类退回类型名。"""
+    return category_label_of(ref.category) or KIND_LABELS.get(ref.kind, ref.kind)
+
+
+def _group_sort_key(name: str) -> tuple[int, int, str]:
+    if name in _CATEGORY_GROUP_ORDER:
+        return (0, _CATEGORY_GROUP_ORDER.index(name), "")
+    if name in _DEFAULT_GROUP_ORDER:
+        return (2, _DEFAULT_GROUP_ORDER.index(name), "")
+    return (1, 0, name)
+
+
+def group_refs(refs: list[RuleRef]) -> list[tuple[str, list[RuleRef]]]:
+    """把个人档案与规则一起按分类分组。
+
+    同一分类下个人档案排在规则前面，其余按类型与 ID 稳定排序；
+    这样 AI 按分类既能找到规则，也能在规则旁边看到对应的个人信息。
+    """
+    buckets: dict[str, list[RuleRef]] = {}
+    for ref in refs:
+        buckets.setdefault(ref_group(ref), []).append(ref)
+    groups: list[tuple[str, list[RuleRef]]] = []
+    for name in sorted(buckets, key=_group_sort_key):
+        items = sorted(
+            buckets[name],
+            key=lambda item: (_KIND_ORDER.get(item.kind, 9), item.asset_id),
+        )
+        groups.append((name, items))
+    return groups
+
+
+def ordered_refs(refs: list[RuleRef]) -> list[RuleRef]:
+    """按统一索引的分组顺序铺平（每轮注入时一行一条）。"""
+    return [ref for _name, items in group_refs(refs) for ref in items]
+
+
+def render_index_line(item: dict[str, Any], *, show_group: bool = True) -> str:
+    """统一索引的一行：类型（·分类）、ID、标题、摘要、标签 / 别名 / 关联、路径。"""
+    kind = str(item.get("kind") or "")
+    kind_label = KIND_LABELS.get(kind, kind)
+    group = str(item.get("category_label") or "") or kind_label
+    tag = f"{group}·{kind_label}" if show_group and group != kind_label else kind_label
+    asset_id = str(item.get("asset_id") or "")
+    title = str(item.get("title") or asset_id)
+    statement = str(item.get("statement") or "")
+    line = f"- [{tag}] {asset_id} {title}"
+    if statement and statement != title:
+        line += f"：{statement}"
+    extras: list[str] = []
+    if item.get("tags"):
+        extras.append("标签：" + "、".join(str(tag_item) for tag_item in item["tags"]))
+    if item.get("aliases"):
+        extras.append("别名：" + "、".join(str(alias) for alias in item["aliases"]))
+    if item.get("related"):
+        extras.append("关联：" + "、".join(str(rel) for rel in item["related"]))
+    if extras:
+        line += f"（{'；'.join(extras)}）"
+    if item.get("rel_path"):
+        line += f" → {item['rel_path']}"
+    return line
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +449,21 @@ def _first_line(body: str, limit: int = _STATEMENT_MAX_CHARS) -> str:
     return ""
 
 
+@dataclass
+class _Candidate:
+    """排序中的一条候选（带统一元数据，供打分与索引输出复用）。"""
+
+    key: str
+    asset: Any
+    title: str
+    statement: str
+    body: str
+    category: str
+    tags: list[str]
+    aliases: list[str]
+    related: list[str]
+
+
 def _rank_rules(
     root: Path,
     *,
@@ -360,54 +474,77 @@ def _rank_rules(
 ) -> list[RuleRef]:
     """把相关资产排序成 top-k。
 
-    有查询词时用 BM25 打分；打分相同或没给查询词时按
-    「本项目优先 → 规则先于踩坑、踩坑先于场景 → ID」稳定排序。
-    kinds 非空时只在该资产类型内排序（个人档案与规则各自独立取 top-k）。
+    有查询词时用 BM25 打分（标题、别名、标签与正文一起参与匹配）；
+    打分相同或没给查询词时按「本项目优先 → 个人档案先于规则、规则先于踩坑、
+    踩坑先于场景 → ID」稳定排序。kinds 非空时只在该资产类型内排序
+    （个人档案与规则各自独立取 top-k，互不挤占名额）。
     """
     assets = scan_local(root)
-    candidates: list[tuple[str, Any, str, str, str]] = []
+    candidates: list[_Candidate] = []
     for key, asset in assets.items():
         if kinds is not None and asset.kind not in kinds:
             continue
         if project and asset.project not in (project, ""):
             continue
         text = _read_text(asset.path)
-        meta, body = parse_frontmatter(text)
-        title = str(meta.get("title") or "").strip()
-        if not title:
-            heading = re.search(r"^#\s+(.+)$", body, re.M)
-            title = heading.group(1).strip() if heading else asset.asset_id
-        candidates.append((key, asset, title, _first_line(body), body))
+        fields = meta_fields(text)
+        _meta, body = split_frontmatter(text)
+        title = fields["title"] or asset.asset_id
+        candidates.append(
+            _Candidate(
+                key=key,
+                asset=asset,
+                title=title,
+                statement=_first_line(body),
+                body=body,
+                category=fields["category"],
+                tags=fields["tags"],
+                aliases=fields["aliases"],
+                related=fields["related"],
+            )
+        )
 
     scored: dict[str, float] = {}
     if query and candidates:
         index = BM25Index()
-        for key, _asset, title, _statement, body in candidates:
-            index.add(key, f"{title}\n{body[:800]}")
+        for candidate in candidates:
+            search_text = "\n".join(
+                [
+                    candidate.title,
+                    " ".join(candidate.aliases),
+                    " ".join(candidate.tags),
+                    candidate.body[:800],
+                ]
+            )
+            index.add(candidate.key, search_text)
         scored = dict(index.score(query))
 
-    def sort_key(entry: tuple[str, Any, str, str, str]) -> tuple:
-        key, asset, _title, _statement, _body = entry
+    def sort_key(candidate: _Candidate) -> tuple:
         return (
-            -scored.get(key, 0.0),
-            0 if (project and asset.project == project) else 1,
-            _KIND_ORDER.get(asset.kind, 9),
-            asset.asset_id,
+            -scored.get(candidate.key, 0.0),
+            0 if (project and candidate.asset.project == project) else 1,
+            _KIND_ORDER.get(candidate.asset.kind, 9),
+            candidate.asset.asset_id,
         )
 
     candidates.sort(key=sort_key)
     refs: list[RuleRef] = []
-    for key, asset, title, statement, _body in candidates[: max(top_k, 0)]:
+    for candidate in candidates[: max(top_k, 0)]:
+        asset = candidate.asset
         refs.append(
             RuleRef(
                 asset_id=asset.asset_id,
-                qualified_id=key,
+                qualified_id=candidate.key,
                 kind=asset.kind,
                 project=asset.project,
-                title=title,
-                statement=statement,
+                title=candidate.title,
+                statement=candidate.statement,
                 rel_path=asset.rel_path,
-                score=scored.get(key, 0.0),
+                score=scored.get(candidate.key, 0.0),
+                category=candidate.category,
+                tags=candidate.tags,
+                aliases=candidate.aliases,
+                related=candidate.related,
             )
         )
     return refs
@@ -434,7 +571,7 @@ def build_resume(
 
     Args:
         root: vault 仓库根目录。
-        project: 项目名；为空表示不限定项目（决策/待办留空，只给全局规则索引）。
+        project: 项目名；为空表示不限定项目（决策/待办留空，只给全局资产索引）。
         since: 时间过滤，`7d` / `2w` / `YYYY-MM-DD`，空串不过滤。
         query: 相关规则的查询词；为空时不做相关性打分，按
                「本项目优先 → 规则、踩坑、场景 → ID」稳定排序。
@@ -470,7 +607,7 @@ def build_resume(
             brief.notes.append(f"还没有决策记录：{source_rel}")
     else:
         if projects:
-            brief.notes.append("未指定项目：只给出全局规则索引；用 --project 可看项目续接简报")
+            brief.notes.append("未指定项目：只给出全局资产索引（规则与个人档案同级）；用 --project 可看项目续接简报")
 
     # 个人档案与规则分开排序、各自限额：规则一多不能把偏好/个人信息挤掉
     brief.memories = _rank_rules(
@@ -495,10 +632,20 @@ def build_resume(
 # ---------------------------------------------------------------------------
 
 
-def render_resume(brief: ResumeBrief, *, heading_level: int = 2) -> str:
-    """把续接简报渲染成 Markdown（供 CLI / 快照 / 注入复用）。"""
+def render_resume(
+    brief: ResumeBrief,
+    *,
+    heading_level: int = 2,
+    show_assets: bool = True,
+) -> str:
+    """把续接简报渲染成 Markdown（供 CLI / 快照 / 注入复用）。
+
+    默认输出「资产」段：个人档案与规则同级，按分类分组合并成一张索引；
+    context 已单独输出统一索引时会传 show_assets=False，避免资产重复两遍。
+    """
     hashes = "#" * max(1, min(heading_level, 6))
     sub = "#" * max(1, min(heading_level + 1, 6))
+    sub2 = "#" * max(1, min(heading_level + 2, 6))
     lines: list[str] = []
     if brief.project:
         lines.append(f"{hashes} 续接简报：{brief.project}")
@@ -526,23 +673,18 @@ def render_resume(brief: ResumeBrief, *, heading_level: int = 2) -> str:
         lines.append("- （暂无）")
     lines.append("")
 
-    if brief.memories:
-        lines.append(f"{sub} 个人档案")
-        for ref in brief.memories:
-            statement = f"：{ref.statement}" if ref.statement and ref.statement != ref.title else ""
-            lines.append(f"- {ref.asset_id} {ref.title}{statement}（{ref.rel_path}）")
+    if show_assets:
+        lines.append(f"{sub} 资产（规则与个人档案同级，按分类）")
+        refs = list(brief.memories) + list(brief.rules)
+        groups = group_refs(refs)
+        if groups:
+            for name, items in groups:
+                lines.append(f"{sub2} {name}")
+                for ref in items:
+                    lines.append(render_index_line(ref.to_dict(), show_group=False))
+        else:
+            lines.append("- （暂无）")
         lines.append("")
-
-    lines.append(f"{sub} 相关规则")
-    if brief.rules:
-        for ref in brief.rules:
-            statement = f"：{ref.statement}" if ref.statement else ""
-            lines.append(
-                f"- [{ref.kind}] {ref.asset_id} {ref.title}{statement}（{ref.rel_path}）"
-            )
-    else:
-        lines.append("- （暂无）")
-    lines.append("")
 
     if brief.notes:
         for note in brief.notes:
@@ -556,15 +698,21 @@ __all__ = [
     "DEFAULT_MEMORY_TOP_K",
     "DEFAULT_TOP_K",
     "IDENTITY_EXCERPT_CHARS",
+    "KIND_LABELS",
     "TODO_RELPATH",
     "DecisionItem",
     "ResumeBrief",
     "RuleRef",
     "TodoItem",
     "build_resume",
+    "category_label_of",
+    "group_refs",
     "identity_excerpt",
+    "ordered_refs",
     "parse_decisions",
     "parse_since",
     "parse_todos",
+    "ref_group",
+    "render_index_line",
     "render_resume",
 ]

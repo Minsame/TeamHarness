@@ -6,7 +6,7 @@
 
 把散落在各个编码软件与各台电脑里的开发经验（规则、踩坑、项目档案）收进一个由 Git 托管的**个人金库（vault）**，解决三件事：
 
-1. **换账号 / 换电脑不用重建上下文**：vault 拉下来即带本体背景、项目续接简报与规则索引。
+1. **换账号 / 换电脑不用重建上下文**：vault 拉下来即带本体背景、项目续接简报与统一资产索引。
 2. **经验可沉淀、可去重、可回测**：服务端夜间读取快照做确定性预筛与模型判定，第二天客户端合入。
 3. **离线优先**：注入、编辑、开发全程只读本机文件，不依赖服务端在线。
 
@@ -66,7 +66,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 <vault>/
 ├── MEMORY.md                      # 本体背景（身份、偏好、长期上下文）
 ├── INDEX.md
-├── harness/{rules,memory,skills,tools,prompts}/   # 全局分区，物化到软件记忆目录；memory/ 为个人档案 M0xx
+├── harness/{rules,memory,skills,tools,prompts}/   # 全局分区，物化到软件记忆目录；memory/ 为个人档案 M0xx（与规则同级）
 ├── projects/<项目>/
 │   ├── rules/      R 编号：项目内规则（可加严抽象规则，不可放宽）
 │   ├── gotchas/    G 编号：踩坑实例（带复现步骤）
@@ -81,7 +81,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
     └── sync.log                    # 本机同步日志（本地排除，不进提交）
 ```
 
-- 资产一个文件一条：`rules/R0xx.md`、`gotchas/G0xx.md`、`scenarios/S0xx.md`，正文带 frontmatter（`id / type / owner / tags / version`）；个人档案 `harness/memory/M0xx.md` 的 frontmatter 为 `title / category / tags / updated_at / source`（`category`：`preference` 偏好 / `profile` 个人信息 / `context` 近期关注），正文一句可执行陈述，`id` 只在文件名。
+- 资产一个文件一条：`rules/R0xx.md`、`gotchas/G0xx.md`、`scenarios/S0xx.md`，正文带 frontmatter（`id / type / owner / tags / version`，还可带统一元数据 `category / aliases / related`）；个人档案 `harness/memory/M0xx.md` 的 frontmatter 为 `title / category / tags / aliases / related / updated_at / source`（`category`：`preference` 偏好 / `profile` 个人信息 / `context` 近期关注 / `term` 常用语 / `entity` 描述对象），正文一句可执行陈述，`id` 只在文件名。
 - 每轮注入只带**索引与摘要**，不带规则正文；模型需要时按索引里的路径读本机文件。
 - `.gitignore` 由 `layout.DEFAULT_GITIGNORE` 生成：`secret/`、`sync-conflicts/`、`distilled/`、`.harness-cache/`、`*.local.yaml`。
 - 全仓库 LF（`.gitattributes` 的 `* text=auto eol=lf`），JSON 按二进制减少无意义 diff。
@@ -91,7 +91,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 ### 5.1 身份与骨架（M1）
 
 - `harness login <账号> [--vault-url] [--local-root]`：登记或切换激活账号，不拉仓库。
-- `harness bootstrap`：六步 — `profile`（创建/复用账号 profile）→ `workspace`（克隆或本地初始化 vault）→ `layout`（补缺骨架，不覆盖已有文件）→ `detect`（探测本机编码软件）→ `materialize`（物化 `harness/`）→ `context`（写上下文快照，含本体背景、项目续接简报、规则索引）。
+- `harness bootstrap`：六步 — `profile`（创建/复用账号 profile）→ `workspace`（克隆或本地初始化 vault）→ `layout`（补缺骨架，不覆盖已有文件）→ `detect`（探测本机编码软件）→ `materialize`（物化 `harness/`）→ `context`（写上下文快照，含本体背景、项目续接简报、统一资产索引）。
 - `harness materialize`：按 `coding_adapters` 探测到的记忆目录写入；默认不覆盖本机被手改过的同名文件（报 conflict），`--force` 覆盖前写 `.bak`；不会改写 `CLAUDE.md` / `.cursorrules`。
 - `harness status`：输出账号、device_id、vault、探测到的软件。
 
@@ -118,21 +118,24 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 - `harness service run --mode sync|nightly [... --json]`：与计划任务同一个入口（`python -m server.vault.service run ...` 等价）；`status` 列出两个任务是否注册与上次结果，`uninstall` 删除。
 - 每次运行追加日志 `%APPDATA%\harness\logs\service.log`、写最近结果 `%APPDATA%\harness\service\last-run.json`；本地未配置远端不算错误（夜间批照常分析并跳过回推），fetch 失败/清单损坏/账号未登录都以明确原因失败退出。
 
-### 5.3.2 个人档案层（M8）
+### 5.3.2 个人档案与个人本体层（M8 / M9）
 
-不只是规则和踩坑，使用者的偏好、个人信息、近期关注也作为结构化资产落库（`harness/memory/M0xx.md`），与规则同级、走同一条链路：
+不只是规则和踩坑，使用者的偏好、个人信息、近期关注、常用语与描述对象也作为结构化资产落库（`harness/memory/M0xx.md`），与规则同级、走同一条链路，并共用同一套元数据与统一资产索引：
 
-- **写入**：对话中模型实时写文件，或 `harness memory add <陈述> [--title] [--category preference|profile|context] [--tags] [--source] [--json]`；`harness memory list [--category] [--json]` 查看。内容完全相同的已有条目直接返回已有条目（`created=false`），不重复建文件、不占编号；ID 取现有最大 `M` 号 +1。
+- **分类**：`preference` 偏好 / `profile` 个人信息 / `context` 近期关注 / `term` 常用语（术语、缩写、口头禅、行话；标题是说法本身，正文是含义与用法）/ `entity` 描述对象（人物、项目、概念、组织）。
+- **统一元数据（`asset_meta.py`）**：规则、踩坑、场景、个人档案的 frontmatter 共用 `title / category / tags / aliases / related`；`aliases` 是别名 / 常用说法，`related` 是关联资产 ID（如 `R010`、`M002`）；个人档案另有 `updated_at / source`。`merge_frontmatter` 统一做并集合并：正文自带 frontmatter 优先，title 依次取 正文 title → 正文一级标题 → 左 → 右 → 兜底，category 依次取 正文 → 左 → 右 → 默认，tags / aliases / related 三方并集去重保序，来源其他字段（id / owner / version 等）保留；三方都没有元数据时不凭空造空 frontmatter。frontmatter 损坏按无元数据处理，不抛异常。
+- **写入**：对话中模型实时写文件，或 `harness memory add <陈述> [--title] [--category preference|profile|context|term|entity] [--tags] [--aliases] [--related] [--source] [--json]`；`harness memory list [--category] [--json]` 查看（展示标签 / 别名 / 关联）。内容完全相同的已有条目直接返回已有条目（`created=false`），不重复建文件、不占编号；ID 取现有最大 `M` 号 +1。
 - **扫描与清单**：`scan_local` 收录顶层 `harness/memory/*.md`（`kind="memory"`、`project=""`），`ManifestEntry.resolved_path()` 对 memory 返回 `harness/memory/<ID>.md`；物化时随 `harness/memory/` 分区原样复制。
-- **注入**：`resume` 把条目拆为 `memories`（kind=memory）与 `rules`（其余），`to_dict` 增加 `memories` 与 `counts.memories`，Markdown 在「相关规则」前渲染「个人档案」段；`context` payload 增加 `memory_index` 与 `counts.memories`，Markdown 在「本体背景」后单独成段（续接简报段内不再重复渲染个人档案）；`inject` 顺序为 本体背景 → 个人档案 → 当前项目 → 规则索引，个人档案条目为 `- <ID> <标题>[: <陈述>]`。
-- **夜间批升维**：只在 `memory` 之间判重（不与规则/踩坑/场景互相比较，正文再像也不配对），同样按 exact 指纹直接合、相似度 ≥0.6 交模型判 merge/supersede/keep_both/reject；红线不变（置信度 <0.75、retest=partial、cross 且要动手、跨项目合并、缺合并正文 → `pending/`）。新 ID 前缀 `M`、3 位宽；模型只给合并正文时，`_build_entry` 用 `ensure_memory_frontmatter` 从原条目补回 `title / category / tags`，避免合并一次就丢分类。提示词版本升为 `nightly-v2`。
+- **统一资产索引**：`resume` 仍把引用拆为 `memories`（kind=memory）与 `rules`（其余）以便分别限额（个人档案默认 20 条，规则默认 8 条，互不挤占），但渲染时合并成按分类分组的「资产（规则与个人档案同级，按分类）」段；分组顺序为个人分类（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象）→ 自定义分类（字母序）→ 默认类型分组（规则 / 踩坑 / 场景 / 个人档案），组内个人档案在前、其余按类型与 ID。`RuleRef.to_dict()` 增加 `kind_label / category / category_label / tags / aliases / related`；BM25 检索文本纳入标题、别名、标签与正文，可按常用语别名搜到条目。
+- **context / inject**：`context` payload 为 `vault-context-v2`，保留 `rule_index / memory_index` 兼容字段并新增 `index: [{category, items}]`，Markdown 顺序为 本体背景 → 续接简报（仅决策 / TODO）→ 统一资产索引（不再单独成「个人档案」段）；`inject` 顺序为 本体背景 → 当前项目（决策 / TODO）→ 统一资产索引，每行格式 `- [分组·类型] ID 标题：摘要（标签：..；别名：..；关联：..） → 路径`（分类名等于类型名时只显示 `[规则]`），超预算从尾部裁剪并注明省略条数，个人分类组优先保留。
+- **夜间批升维**：只在同一类资产内部判重（个人档案不与规则/踩坑/场景互相比较，正文再像也不配对），同样按 exact 指纹直接合、相似度 ≥0.6 交模型判 merge/supersede/keep_both/reject；红线不变（置信度 <0.75、retest=partial、cross 且要动手、跨项目合并、缺合并正文 → `pending/`）。新 ID 前缀 `M`、3 位宽；模型只给合并正文时，`_build_entry` 对个人档案走 `ensure_memory_frontmatter`（默认分类 preference）、对规则 / 踩坑 / 场景走 `merge_frontmatter`，把左右两条的 `tags / aliases / related` 取并集并保留分类与来源字段。提示词版本升为 `nightly-v3`，说明常用语 / 描述对象口径与「不写 frontmatter、元数据由系统保留并取并集」。
 - **存量口径**：`MEMORY.md` 仍是人工维护的简短常驻摘要（每轮注入的本体背景），`harness/memory/M0xx.md` 放可增删、可合并、可单独引用的结构化条目；跨项目 / 提到顶层仍走人工确认，不自动升维。
 
-### 5.4 续接、注入与上下文（M4）
+### 5.4 续接、注入与上下文（M4 / M9）
 
-- `harness resume`：项目续接简报——本体背景摘录、个人档案、最近决策（`docs/decisions.md`）、未完成 TODO（`docs/todo.md`）、规则索引；`--since` 支持 `7d / 2w / YYYY-MM-DD`；只有显式 `--query` 才用 BM25 排序，否则按「本项目优先 → 个人档案 → 规则/踩坑/场景 → ID」稳定排序。
-- `harness context`：结构化 payload `vault-context-v1`（project、projects、identity_excerpt、resume、rule_index、memory_index、counts、markdown）；多项目未指定时不自动选、单项目自动选中。
-- `harness inject`：默认 4000 字符预算，顺序为 本体背景 → 个人档案 → 当前项目（决策 / TODO）→ 规则索引；只在索引尾部裁剪并强制写省略说明；`--write` 原子写入 `<vault>/.harness-cache/injection.md`。
+- `harness resume`：项目续接简报——本体背景摘录、最近决策（`docs/decisions.md`）、未完成 TODO（`docs/todo.md`）、按分类分组的统一资产索引（个人档案与规则同级）；`--since` 支持 `7d / 2w / YYYY-MM-DD`；只有显式 `--query` 才用 BM25 排序（标题 / 别名 / 标签 / 正文），否则按「本项目优先 → 个人档案 → 规则/踩坑/场景 → ID」稳定排序。
+- `harness context`：结构化 payload `vault-context-v2`（project、projects、identity_excerpt、resume、rule_index、memory_index、index、counts、markdown）；多项目未指定时不自动选、单项目自动选中。
+- `harness inject`：默认 4000 字符预算，顺序为 本体背景 → 当前项目（决策 / TODO）→ 统一资产索引（个人档案与规则同级，按分类分组）；只在索引尾部裁剪并强制写省略说明；`--write` 原子写入 `<vault>/.harness-cache/injection.md`。
 - 三者与 MCP `get_context` 全部纯离线读取本机 vault，不访问网络、不调模型。
 - vault 路径解析优先级：显式参数 → 环境变量 `HARNESS_VAULT_ROOT` → 激活账号 profile。
 

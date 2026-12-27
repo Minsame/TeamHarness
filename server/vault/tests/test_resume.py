@@ -277,7 +277,7 @@ def test_render_resume_contains_sections(vault_root: Path) -> None:
     assert "最近决策" in text
     assert "决定用 SQLite 存索引" in text
     assert "- [ ] 补迁移脚本" in text
-    assert "相关规则" in text
+    assert "资产（规则与个人档案同级，按分类）" in text
     assert "demo/rules/R001.md" in text
 
 

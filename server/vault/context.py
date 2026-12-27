@@ -1,7 +1,8 @@
 """上下文装配：给 MCP `get_context`、CLI `context` / `inject` 共用的离线读取层。
 
 设计取向（与第 5 节前提一致）：**注入只读本机磁盘**。
-这里不访问网络、不调模型、不写仓库，只把 MEMORY.md、个人档案、续接简报与规则索引
+这里不访问网络、不调模型、不写仓库，只把 MEMORY.md、续接简报与统一资产索引
+（个人档案与规则同级：共用分类 / 标签 / 别名 / 关联，按分类分组合并展示）
 拼成一份可读文本；结果由本机当前文件唯一决定，断网可注入。
 
 产出的两种形态：
@@ -12,7 +13,6 @@
 from __future__ import annotations
 
 import os
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +21,15 @@ from server.vault.resume import (
     DEFAULT_TOP_K,
     ResumeBrief,
     build_resume,
+    group_refs,
     identity_excerpt,
+    ordered_refs,
+    render_index_line,
     render_resume,
 )
 
 # 载荷版本号：字段结构变了就加一，方便调用方判断兼容性
-CONTEXT_VERSION = "vault-context-v1"
+CONTEXT_VERSION = "vault-context-v2"
 
 # 注入文本的默认字符预算：常驻上下文必须短，超长会挤占模型可用窗口
 DEFAULT_INJECTION_BUDGET = 4000
@@ -34,7 +37,7 @@ DEFAULT_INJECTION_BUDGET = 4000
 # 每轮注入里本体背景的上限（完整内容在 context 里）
 _INJECTION_IDENTITY_CHARS = 800
 
-# 每轮注入默认带多少条规则索引
+# 每轮注入默认带多少条规则类资产（个人档案单独计数）
 DEFAULT_INJECTION_TOP_K = 40
 
 # 注入产物在本机缓存目录下的相对位置（.harness-cache/ 已在 .gitignore）
@@ -131,6 +134,11 @@ def vault_context(
 
     rule_index = [ref.to_dict() for ref in resume_brief.rules]
     memory_index = [ref.to_dict() for ref in resume_brief.memories]
+    # 统一索引：个人档案与规则同级，按分类分组合并（同组内个人档案在前）
+    unified_index = [
+        {"category": name, "items": [ref.to_dict() for ref in items]}
+        for name, items in group_refs([*resume_brief.memories, *resume_brief.rules])
+    ]
     payload: dict[str, Any] = {
         "version": CONTEXT_VERSION,
         "vault_root": str(base),
@@ -141,6 +149,7 @@ def vault_context(
         "resume": resume_brief.to_dict(),
         "rule_index": rule_index,
         "memory_index": memory_index,
+        "index": unified_index,
         "counts": {
             "projects": len(projects),
             "rules": summary.get("rules_total", 0),
@@ -155,7 +164,12 @@ def vault_context(
 
 
 def render_context(payload: dict[str, Any], *, resume_brief: ResumeBrief | None = None) -> str:
-    """把载荷渲染成 Markdown 全文（CLI context 与 MCP 的文本结果）。"""
+    """把载荷渲染成 Markdown 全文（CLI context 与 MCP 的文本结果）。
+
+    顺序：本体背景 → 续接简报（仅决策 / 待办，不重复资产）→ 统一资产索引。
+    统一索引里个人档案与规则同级，按分类分组：AI 既能按分类找到规则，
+    也能在同组规则旁看到对应的个人信息。
+    """
     lines: list[str] = ["# 上下文（TeamHarness 个人金库）", ""]
     lines.append(f"- 仓库：{payload.get('vault_root', '')}")
     projects = payload.get("projects") or []
@@ -175,37 +189,21 @@ def render_context(payload: dict[str, Any], *, resume_brief: ResumeBrief | None 
     lines.append(identity if identity else "（MEMORY.md 尚未填写）")
     lines.append("")
 
-    memory_index = payload.get("memory_index") or []
-    if memory_index:
-        lines.extend(["## 个人档案（偏好 / 个人信息）", ""])
-        for ref in memory_index:
-            title = ref.get("title") or ref.get("asset_id", "")
-            statement = (
-                f"：{ref['statement']}"
-                if ref.get("statement") and ref.get("statement") != title
-                else ""
-            )
-            lines.append(
-                f"- {ref.get('asset_id', '')} {title}{statement} → {ref.get('rel_path', '')}"
-            )
-        lines.append("")
-
     if resume_brief is not None:
-        # 个人档案已在上方单独成段，这里不再重复
-        brief_body = replace(resume_brief, memories=[])
-        lines.append(render_resume(brief_body, heading_level=2).rstrip())
+        # 资产统一放到下面的「资产索引」，续接简报里不再重复列一份
+        lines.append(
+            render_resume(resume_brief, heading_level=2, show_assets=False).rstrip()
+        )
         lines.append("")
 
-    index = payload.get("rule_index") or []
-    lines.extend(["## 规则索引（需要正文时按路径读取）", ""])
-    if index:
-        for ref in index:
-            title = ref.get("title") or ref.get("asset_id", "")
-            statement = f"：{ref['statement']}" if ref.get("statement") else ""
-            lines.append(
-                f"- [{ref.get('kind', 'rule')}] {ref.get('asset_id')} {title}{statement}"
-                f" → {ref.get('rel_path', '')}"
-            )
+    groups = payload.get("index") or []
+    lines.extend(["## 资产索引（规则与个人档案同级，按分类；需要正文时按路径读取）", ""])
+    if groups:
+        for group in groups:
+            lines.append(f"### {group.get('category', '')}")
+            for item in group.get("items") or []:
+                lines.append(render_index_line(item, show_group=False))
+            lines.append("")
     else:
         lines.append("- （暂无资产）")
     return "\n".join(lines).rstrip() + "\n"
@@ -222,8 +220,10 @@ def build_injection(
 ) -> str:
     """生成每轮注入文本（离线、确定性、受字数预算约束）。
 
-    顺序就是优先级：本体背景 → 个人档案 → 续接简报（决策 / TODO）→ 规则索引；
-    超预算时从规则索引尾部裁剪并注明省略条数，保证前面两块永远完整。
+    顺序就是优先级：本体背景 → 当前项目续接（决策 / TODO）→ 统一资产索引
+    （个人档案与规则同级，个人分类组排在自定义分类与默认规则组之前，
+    每条带类型、标签、别名与关联）。超预算时从索引尾部裁剪并注明省略条数，
+    保证前面几块永远完整，个人档案优先保留。
     """
     base = resolve_vault_root(root)
     budget = max(int(budget_chars), 200)
@@ -257,15 +257,6 @@ def build_injection(
         add("## 本体背景")
         for line in identity.splitlines():
             add(line.strip())
-    if brief.memories:
-        add("## 个人档案")
-        for ref in brief.memories:
-            statement = (
-                f"：{ref.statement}"
-                if ref.statement and ref.statement != ref.title
-                else ""
-            )
-            add(f"- {ref.asset_id} {ref.title}{statement}")
     if selected:
         add(f"## 当前项目：{selected}")
         add("最近决策：")
@@ -282,10 +273,11 @@ def build_injection(
             add("- （暂无）")
 
     index_lines = [
-        f"- [{ref.kind}] {ref.asset_id} {ref.title} → {ref.rel_path}" for ref in brief.rules
+        render_index_line(ref.to_dict(), show_group=True)
+        for ref in ordered_refs([*brief.memories, *brief.rules])
     ]
     if index_lines:
-        if add("## 规则索引（需要正文时按路径读取）"):
+        if add("## 资产索引（规则与个人档案同级，按分类；需要正文时按路径读取）"):
             shown = 0
             for line in index_lines:
                 if not add(line):
@@ -298,7 +290,7 @@ def build_injection(
         else:
             kept.append(f"- （其余 {len(index_lines)} 条索引因预算省略，可用 harness context 查看全量）")
     else:
-        add("## 规则索引")
+        add("## 资产索引（规则与个人档案同级，按分类）")
         add("- （暂无资产）")
     return "\n".join(kept).rstrip() + "\n"
 

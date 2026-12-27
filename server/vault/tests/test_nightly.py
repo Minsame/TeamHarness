@@ -383,7 +383,10 @@ def test_run_batch_uses_model_merged_content(vault_root: Path) -> None:
     assert result.stats["model_calls"] == 1
     assert result.stats["auto_merged"] == 1
     entry = result.manifest.entries[0]
-    assert entry.content.strip().startswith("# 连接池归还时机")
+    assert entry.content.startswith("---\n")
+    assert "title: 连接池归还时机" in entry.content
+    assert "# 连接池归还时机" in entry.content
+    assert "事务结束后立即归还连接" in entry.content
     assert llm.calls == 1
 
 

@@ -214,7 +214,7 @@ def test_context_command_markdown(
     assert code == 0
     assert "# 上下文（TeamHarness 个人金库）" in output
     assert "续接简报：demo" in output
-    assert "规则索引" in output
+    assert "## 资产索引" in output
 
 
 @requires_git

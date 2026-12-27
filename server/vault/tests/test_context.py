@@ -100,7 +100,8 @@ def test_vault_context_auto_selects_single_project(vault_root: Path) -> None:
     assert payload["rule_index"]
     assert "本体背景" in payload["markdown"]
     assert "续接简报：demo" in payload["markdown"]
-    assert "规则索引" in payload["markdown"]
+    assert "## 资产索引（规则与个人档案同级，按分类" in payload["markdown"]
+    assert payload["index"]
     assert payload["counts"]["rules"] >= 1
 
 
@@ -164,10 +165,11 @@ def test_build_injection_is_deterministic_and_compact(vault_root: Path) -> None:
     assert "当前项目：demo" in first
     assert "决定用 SQLite 存索引" in first
     assert "- [ ] 补迁移脚本" in first
-    assert "规则索引" in first
+    assert "## 资产索引" in first
     assert "projects/demo/rules/R001.md" in first
-    # 注入只带索引与摘要，不带规则正文全文
-    assert "发布前必须跑一遍全量回归" not in first
+    assert "- [规则] R001 发布前跑全量：发布前必须跑一遍全量回归 → projects/demo/rules/R001.md" in first
+    # 注入只带索引与单行摘要，不带 frontmatter 原文块
+    assert "---" not in first
 
 
 def test_build_injection_respects_budget_and_notes_truncation(vault_root: Path) -> None:

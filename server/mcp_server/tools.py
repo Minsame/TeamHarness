@@ -22,10 +22,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_context",
         "description": (
             "读取本机个人金库（TeamHarness vault）的上下文，完全离线、不访问网络。"
-            "返回：本体背景（MEMORY.md）、个人档案（偏好 / 个人信息 / 近期关注）、"
-            "当前项目的续接简报（最近决策、未完成 TODO、相关规则 top-k）"
-            "以及规则 / 踩坑 / 场景的索引（ID、标题、摘要、文件路径）。"
-            "开场不知道项目背景或需要找规则时调用；需要正文时按返回的路径读取本机文件。"
+            "返回：本体背景（MEMORY.md）、当前项目的续接简报（最近决策、未完成 TODO）、"
+            "以及统一资产索引——个人档案（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象）"
+            "与规则 / 踩坑 / 场景同级，共用分类与标签，按分类分组合并展示，"
+            "每条带类型、ID、标题、摘要、标签、别名、关联与文件路径。"
+            "个人档案与规则可按分类互查；开场不知道背景或需要找规则、个人信息时调用；"
+            "需要正文时按返回的路径读取本机文件。"
         ),
         "inputSchema": {
             "type": "object",
@@ -35,10 +37,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "只看该时间之后的决策 / 待办：7d / 2w / YYYY-MM-DD（可选）",
                 },
-                "query": {"type": "string", "description": "相关规则的查询词（可选）"},
+                "query": {"type": "string", "description": "资产（规则 / 个人档案 / 踩坑 / 场景）的查询词（可选）"},
                 "top_k": {
                     "type": "integer",
-                    "description": "相关规则条数上限",
+                    "description": "规则类资产条数上限（个人档案单独计数）",
                     "default": 8,
                 },
                 "budget_chars": {

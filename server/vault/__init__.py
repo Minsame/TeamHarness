@@ -26,4 +26,5 @@ __all__ = [
     "sync_config",
     "service",
     "memory",
+    "asset_meta",
 ]

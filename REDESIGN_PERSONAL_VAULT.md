@@ -67,7 +67,7 @@ vault/
 ├── harness/                     # rules / memory / skills / tools / prompts
 ├── harness/rules/               # 跨项目抽象规则（R0xx），顶层，不再升维
 │   └── R041.md
-├── harness/memory/              # 个人档案（M0xx）：偏好 / 个人信息 / 近期关注（M8 新增）
+├── harness/memory/              # 个人档案（M0xx，与规则同级）：偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象（M8 新增，M9 扩展本体层）
 ├── projects/<project>/
 │   ├── INDEX.md                 # 沿用现有分层登记规范
 │   ├── rules/                   # 规则在本项目内的断言版，自动加载
@@ -98,6 +98,8 @@ vault/
 `E0xx`（归档经验）沿用原设计，只读追溯。这样切分的好处：注入清单里一眼能分清「这是硬规则」还是「这是这个项目的坑」，模型用法不同——R 直接遵守，G 先判断复现条件是否命中。
 
 > M8 起了第四类资产：**个人档案 `M0xx`**（`harness/memory/`），放使用者的偏好（`preference`）、个人信息（`profile`）与近期关注（`context`）。它和 R/G/S 同级、走同一条扫描 / 注入 / 夜间批 / adopt / 同步链路，区别只在语义——规则是「该怎么做」，个人档案是「我是谁、我偏好什么」；`MEMORY.md` 仍是常驻的本体背景摘要。
+>
+> M9 把个人档案扩成**个人本体层**：新增 `term` 常用语（术语、缩写、口头禅、行话）与 `entity` 描述对象（人物、项目、概念、组织），并给个人档案与规则共用一套 frontmatter（`title / category / tags / aliases / related`）。两者在统一资产索引里按分类成组、相邻展示（组内个人档案在前），AI 按分类既能找规则也能看到旁边的个人信息，也能用别名 / 常用语检索到条目。
 
 原设计里 `.trae/rules/gotchas.md` 那批 R036、R041–R050 全部是踩坑实例却挂了 R 编号，抽象规则和项目实例混在一层。这次借前缀拆分把语义对齐，不改文件内容，只改编号与归档位置。
 
@@ -241,8 +243,8 @@ vault/
 ### 5.6 分析与续接
 
 1. **项目档案 job**：输入某项目的规则 + 踩坑 + 决策 → 产出 `docs/{overview,decisions,todo}.md` 草稿。**服务端不直接 commit**，也不进数据库（理由同第 7 节）：草稿落 `distilled/projects/<项目>/dossier/`（含 `dossier.json` 带全文与指纹），客户端 `harness dossier <项目> --apply` 落地到 `projects/<项目>/docs/`。`apply` 复用物化的托管思路——只有「上次 dossier 写的、之后没被改过」的文档会被覆盖，覆盖前备份到 `distilled/backup/<时间戳>/`，用户手改或手写的文档进 `pending` 等人定（`--force` 才覆盖）。
-2. **续接简报（resume）**：`harness resume [--project P] [--since 7d|2w|YYYY-MM-DD] [--query Q] [--top-k N]` → 最近决策、未完成 TODO、相关规则 top-k。**纯本机离线**读取（第 5 节前提：注入只读本机磁盘，不校验服务端），输入是 `projects/<项目>/docs/{decisions,todo}.md` 与项目资产；有 `--query` 时用 `recall.bm25` 打分排序，没有查询词时按「本项目优先 → 规则、踩坑、场景 → ID」稳定排序。`since` 只过滤带日期的条目，无日期条目一律保留（宁可多给，不静默吞掉一条决策）。
-3. **上下文装配（context / inject）**：`harness context` 输出完整上下文（本体背景 + 续接简报 + 规则索引），`harness inject` 输出受字数预算约束的**每轮注入文本**（超预算时从规则索引尾部裁剪并注明省略条数，前面两块永远完整）。`harness inject --write` 落到 `<vault>/.harness-cache/injection.md`（已在 `.gitignore`），供只支持文件注入的客户端每轮读取。
+2. **续接简报（resume）**：`harness resume [--project P] [--since 7d|2w|YYYY-MM-DD] [--query Q] [--top-k N]` → 最近决策、未完成 TODO、按分类分组的统一资产索引（个人档案与规则同级，见 3.1 注记与 M9）。**纯本机离线**读取（第 5 节前提：注入只读本机磁盘，不校验服务端），输入是 `projects/<项目>/docs/{decisions,todo}.md` 与项目资产；有 `--query` 时用 `recall.bm25` 打分排序（标题 / 别名 / 标签 / 正文），没有查询词时按「本项目优先 → 个人档案 → 规则/踩坑/场景 → ID」稳定排序。`since` 只过滤带日期的条目，无日期条目一律保留（宁可多给，不静默吞掉一条决策）。
+3. **上下文装配（context / inject）**：`harness context` 输出完整上下文（本体背景 + 续接简报 + 统一资产索引），`harness inject` 输出受字数预算约束的**每轮注入文本**（超预算时从统一资产索引尾部裁剪并注明省略条数；个人分类分组排在自定义分类与默认规则组之前，优先保留个人档案）。`harness inject --write` 落到 `<vault>/.harness-cache/injection.md`（已在 `.gitignore`），供只支持文件注入的客户端每轮读取。
 4. **MCP `get_context`**：第 6 个 MCP 工具，只读本机金库（`HARNESS_VAULT_ROOT` 或激活账号 profile），不经过 `TransportBridge`、不访问网络，断网可注入。`bootstrap` 第 6 步的 `context.md` 快照同样带上各项目续接简报，与 MCP 读的是同一份本地数据。
 
 ---
@@ -342,6 +344,7 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M6 加固与测试补强 | 完成 | Key 设备绑定 / 有效期 / scope / 进程内限流；按项目上传开关（`sync_config.py`）；补 sync 裁决全分支、assets 鉴权 401/429、迁移链静态校验与 dossier/context/CLI 异常用例 |
 | M7 后台同步服务 | 完成 | 新增 `service.py`（约 640 行实现 + 900 行测试）；命令 `harness service run / install / uninstall / status`；Windows 计划任务（登录时 sync + 每日定时 nightly），pythonw 无控制台，日志与 last-run 落机关目录 |
 | M8 个人档案层 | 完成 | 新增 `memory.py`（个人档案 `harness/memory/M0xx.md`，偏好 / 个人信息 / 近期关注）与 `test_memory.py` 23 条；命令 `harness memory add / list`；接入 `scan_local` / nightly（`nightly-v2`）/ resume / context / inject / adopt / 同步回推 |
+| M9 个人本体层与统一索引 | 完成 | 新增 `asset_meta.py`（规则与个人档案统一 frontmatter 解析 / 并集合并）；`memory.py` 新增 `term` 常用语 / `entity` 描述对象与 `aliases / related`；resume / context / inject 改为统一资产索引（按分类分组、个人档案与同分类规则相邻、别名参与 BM25），`context` 升 `vault-context-v2`；夜间批保留并取并集元数据（`nightly-v3`）；新增 `test_ontology.py` 26 条 |
 
 全量回归（M3 交付时）：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
 
@@ -369,6 +372,17 @@ M8 个人档案层（`server/vault/memory.py` + `harness memory`）：`server/va
 - **注入**：`resume` 与 `context` 把个人档案拆成独立列（`memories` / `memory_index`，`counts.memories`），与规则各自独立取 top-k（个人档案默认 20 条，不占规则 8 条名额）；`context` Markdown 在「本体背景」后单独成段且续接简报段内不再重复渲染；`inject` 顺序为 本体背景 → 个人档案 → 当前项目 → 规则索引。无个人档案时输出与 M7 一致（个人档案段仅在非空时渲染）。
 - **夜间批升维**：只在 `memory` 之间配对（按 kind 分组，正文再像也不与规则互相比较）；exact 指纹直接合、相似度 ≥0.6 交模型判断，红线不变（置信度 <0.75 / retest=partial / cross 要动手 / 跨项目 / 缺合并正文 → `pending/`）；新 ID 为下一个 `M` 号；模型只给正文时用 `ensure_memory_frontmatter` 从原条目补回 `title / category / tags` 再算指纹，避免合并一次丢分类；提示词版本升 `nightly-v2`。
 - **实测链路**：单测覆盖条目读写 / 去重 / 校验、扫描收录与清单路径、物化清单、resume 拆分与 Markdown、context payload 与 Markdown、inject 顺序与无档案兼容、夜间批完全重复合并 → `adopt` 写盘删旧文件且分类保留、模型合并无 frontmatter 仍保留分类、个人档案不与规则配对；CLI `memory add/list`（文本 / `--json` / 退出码 / 未登录报错）；端到端跨设备（A 写入 → `sync` 推送 → B 拉取可读可注入 → B 重复记录不新建 → B 新增推回 → A 拉取可见）。
+
+M9 全量回归：**3086 passed / 1 failed / 16 skipped**，唯一红仍是 M0 基线就有的 `test_dashboard_data_field_order_stable`，无新增失败。
+
+M9 个人本体层与统一索引（`asset_meta.py` / `memory.py` / `resume.py` / `context.py` / `nightly.py`）：`server/vault` 313 条 + `server/mcp_server` 54 条 = **367 条全绿**，其中新增 `test_ontology.py` 26 条、`test_memory.py` 23 条。
+
+- **统一元数据**：`asset_meta.py` 提供 `split_frontmatter / meta_fields / string_list / merge_frontmatter`，规则 / 踩坑 / 场景 / 个人档案共用 `title / category / tags / aliases / related`；损坏 frontmatter 按无元数据容错；`merge_frontmatter` 三方列表并集去重保序、保留来源其他字段、title 顺序为 正文 frontmatter → 正文一级标题 → 左 → 右 → 兜底、category 为 正文 → 左 → 右 → 默认；三方都无元数据时不造空 frontmatter。
+- **个人本体分类**：`memory.py` 新增 `term` 常用语 / `entity` 描述对象；`MemoryItem` / `render_memory` / `add_memory` / `list_memories` 支持 `aliases / related`，`memory add` 增 `--aliases / --related`，`memory list` 展示标签 / 别名 / 关联。
+- **统一资产索引**：`resume.py` 新增 `category_label_of / ref_group / group_refs / ordered_refs / render_index_line`；`RuleRef` 扩展 `category / tags / aliases / related` 与 `to_dict` 的 `kind_label / category_label`；BM25 检索纳入标题、别名、标签与正文；`render_resume` 输出按分类分组的资产段（组顺序：偏好 → 个人信息 → 近期关注 → 常用语 → 描述对象 → 自定义分类（字母序）→ 规则 → 踩坑 → 场景 → 个人档案；组内个人档案在前），支持 `show_assets=False` 供 context 去重。
+- **context / inject**：`vault_context` 新增 `index: [{category, items}]`、`CONTEXT_VERSION = "vault-context-v2"`，保留 `rule_index / memory_index` 兼容字段；`render_context` 顺序为 本体背景 → 续接简报（仅决策 / TODO）→ 统一资产索引；`build_injection` 输出行内分组标签 `[偏好·个人档案]` / `[偏好·规则]`（分类等于类型时只写 `[规则]`），超预算从尾部裁剪并注明省略条数，个人分类组优先保留。
+- **夜间批**：`_build_entry` 对个人档案走 `ensure_memory_frontmatter(extra_raw=右)`、对规则 / 踩坑 / 场景走 `merge_frontmatter`，左右 `tags / aliases / related` 取并集并保留 `category` 与来源字段；`PROMPT_VERSION = "nightly-v3"`，提示词补充常用语 / 描述对象口径与「不写 frontmatter、元数据由系统保留并取并集」。
+- **实测链路（各至少两遍）**：`test_ontology.py` 覆盖元数据解析 / 并集 / 容错、term / entity 往返与校验、统一分组顺序与同分类相邻（个人档案在前）、别名 BM25 命中、context payload / Markdown 去重、inject 分组标签与预算截断、规则与个人档案夜间批合并元数据并集（含无元数据不造 frontmatter）、损坏 frontmatter 与未知分类 / 空库边界、CLI 参数与重复 / 非法分类报错、跨设备两轮推拉（A → B → A 与幂等复同步）后统一索引一致；MCP `get_context` 既有测试同步全绿。
 
 M5 的行为边界（与第 5.3 节、第 12.6 节一致）：
 
@@ -400,8 +414,8 @@ M4 的行为边界（与第 5.6 / 6 节一致）：
 - **`apply` 不静默覆盖用户文档**：`distilled/dossier-state/<项目>.json` 记录上次 dossier 写入的哈希；只有「是 dossier 写的且之后没被改过」才会备份后覆盖，手写或手改过的文档进 `pending`（`--force` 才覆盖，覆盖前仍备份到 `distilled/backup/<时间戳>/`）。
 - **模型起草可降级**：有模型时起草 `overview / decisions / todo` 三份全文（schema 校验缺字段或调用异常一律降级为确定性草稿并写明原因）；无模型时确定性版本仍然可用：overview 是资产索引，decisions 原样保留现有记录，todo 保留未完成项并列出「没有可回测场景的踩坑」（场景正文里引用了该踩坑编号才算有回测）。
 - **续接简报纯离线**：`resume` / `context` / `inject` / MCP `get_context` 只读本机文件，不访问网络、不调模型；`since` 只过滤带日期的条目，无日期条目保留（宁可多给，不静默吞掉一条决策）。
-- **规则排序可解释**：显式 `--query` 才用 BM25 打分；没给查询词时按「本项目优先 → 规则、踩坑、场景 → ID」稳定排序，不靠自动推断的查询词制造假相关性（BM25 的中文单字 token 会把「建表」和「构建」算成相关）。
-- **注入受预算约束**：`inject` 默认 4000 字符，顺序即优先级（本体背景 → 决策 / TODO → 规则索引），只在规则索引尾部裁剪**并强制写一行省略说明**（省略说明不计入预算，否则被截断了没人知道）。
+- **规则排序可解释**：显式 `--query` 才用 BM25 打分（标题 / 别名 / 标签 / 正文）；没给查询词时按「本项目优先 → 个人档案 → 规则、踩坑、场景 → ID」稳定排序，不靠自动推断的查询词制造假相关性（BM25 的中文单字 token 会把「建表」和「构建」算成相关）。
+- **注入受预算约束**：`inject` 默认 4000 字符，顺序即优先级（本体背景 → 决策 / TODO → 统一资产索引；索引内个人分类分组在自定义分类与默认规则组之前），只在统一资产索引尾部裁剪**并强制写一行省略说明**（省略说明不计入预算，否则被截断了没人知道）。
 - **每轮注入只带索引与摘要**，不带规则正文全文；模型需要正文时按索引里的路径读本机文件。`inject --write` 落 `.harness-cache/injection.md`（已在 `.gitignore`），供只支持文件注入的客户端读取。
 - **MCP `get_context` 不走 bridge**：它只读本机 vault，与团队通信链路（`ask_peer` 等，默认关闭）解耦；vault 路径按「显式参数 → `HARNESS_VAULT_ROOT` → 激活账号 profile」解析，找不到目录返回明确 error 而不是空上下文。
 - **待办保持文档顺序、决策按日期倒序**：决策的新旧顺序有意义；待办清单的先后本身就是人排的优先级，不按日期重排。

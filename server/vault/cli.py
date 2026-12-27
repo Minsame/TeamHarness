@@ -450,7 +450,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
 
 
 def _cmd_context(args: argparse.Namespace) -> int:
-    """打印完整上下文（本体背景 + 续接简报 + 规则索引），纯本地。"""
+    """打印完整上下文（本体背景 + 续接简报 + 统一资产索引），纯本地。"""
     root = _resolve_vault_root(args)
     if root is None:
         return 1
@@ -685,8 +685,18 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 个人档案（harness/memory）：偏好 / 个人信息 / 近期关注
+# 个人档案（harness/memory）：偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象
 # ---------------------------------------------------------------------------
+
+
+def _split_csv(raw: str) -> list[str]:
+    """逗号分隔参数转列表，去空、去重、保持顺序。"""
+    result: list[str] = []
+    for item in (raw or "").split(","):
+        text = item.strip()
+        if text and text not in result:
+            result.append(text)
+    return result
 
 
 def _cmd_memory_add(args: argparse.Namespace) -> int:
@@ -694,14 +704,15 @@ def _cmd_memory_add(args: argparse.Namespace) -> int:
     root = _resolve_vault_root(args)
     if root is None:
         return 1
-    tags = [tag.strip() for tag in (args.tags or "").split(",") if tag.strip()]
     try:
         item, path, created = memory.add_memory(
             root,
             args.statement,
             title=args.title,
             category=args.category,
-            tags=tags,
+            tags=_split_csv(args.tags),
+            aliases=_split_csv(args.aliases),
+            related=_split_csv(args.related),
             source=args.source,
         )
     except memory.MemoryError as exc:
@@ -757,8 +768,16 @@ def _cmd_memory_list(args: argparse.Namespace) -> int:
             if item.statement and item.statement != item.title
             else ""
         )
+        extras: list[str] = []
+        if item.tags:
+            extras.append("标签：" + "、".join(item.tags))
+        if item.aliases:
+            extras.append("别名：" + "、".join(item.aliases))
+        if item.related:
+            extras.append("关联：" + "、".join(item.related))
+        meta = f"（{'；'.join(extras)}）" if extras else ""
         label = memory.category_label(item.category) if item.category else "未分类"
-        print(f"- [{label}] {item.asset_id} {item.title}{statement}")
+        print(f"- [{label}] {item.asset_id} {item.title}{statement}{meta}")
     return 0
 
 
@@ -934,23 +953,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_analyze.set_defaults(func=_cmd_analyze)
 
-    p_resume = sub.add_parser("resume", help="查看某项目的续接简报（最近决策 / 未完成 TODO / 相关规则）")
+    p_resume = sub.add_parser(
+        "resume",
+        help="查看某项目的续接简报（最近决策 / 未完成 TODO / 资产索引：个人档案与规则同级按分类）",
+    )
     p_resume.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
     p_resume.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_resume.add_argument("--project", default="", help="项目名；只装了一个项目时可省略")
     p_resume.add_argument("--since", default="", help="只看该时间之后的条目：7d / 2w / YYYY-MM-DD")
-    p_resume.add_argument("--query", default="", help="相关规则的查询词，缺省用项目名与文档正文")
-    p_resume.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="相关规则条数")
+    p_resume.add_argument("--query", default="", help="资产的查询词（标题 / 别名 / 标签 / 正文），缺省用项目名与文档正文")
+    p_resume.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="规则类资产条数（个人档案单独计数）")
     p_resume.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_resume.set_defaults(func=_cmd_resume)
 
-    p_ctx = sub.add_parser("context", help="输出完整上下文（本体背景 + 续接简报 + 规则索引，离线）")
+    p_ctx = sub.add_parser(
+        "context", help="输出完整上下文（本体背景 + 续接简报 + 统一资产索引，离线）"
+    )
     p_ctx.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
     p_ctx.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_ctx.add_argument("--project", default="", help="项目名；只有一个项目时自动选中")
     p_ctx.add_argument("--since", default="", help="只看该时间之后的条目：7d / 2w / YYYY-MM-DD")
-    p_ctx.add_argument("--query", default="", help="相关规则的查询词")
-    p_ctx.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="相关规则条数")
+    p_ctx.add_argument("--query", default="", help="资产的查询词")
+    p_ctx.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="规则类资产条数（个人档案单独计数）")
     p_ctx.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_ctx.set_defaults(func=_cmd_context)
 
@@ -959,8 +983,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_inject.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_inject.add_argument("--project", default="", help="项目名；只有一个项目时自动选中")
     p_inject.add_argument("--since", default="", help="只看该时间之后的条目：7d / 2w / YYYY-MM-DD")
-    p_inject.add_argument("--query", default="", help="规则索引的查询词")
-    p_inject.add_argument("--top-k", type=int, default=40, help="规则索引最多条数")
+    p_inject.add_argument("--query", default="", help="资产索引的查询词")
+    p_inject.add_argument("--top-k", type=int, default=40, help="资产索引最多条数（个人档案与规则各自限额）")
     p_inject.add_argument("--budget", type=int, default=4000, help="注入文本字数预算")
     p_inject.add_argument("--write", action="store_true", help="写到 <vault>/.harness-cache/injection.md 而不是打印")
     p_inject.add_argument("--json", action="store_true", help="以 JSON 输出")
@@ -980,20 +1004,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_dossier.set_defaults(func=_cmd_dossier)
 
     p_mem = sub.add_parser(
-        "memory", help="个人档案：偏好 / 个人信息 / 近期关注（harness/memory/M0xx.md）"
+        "memory",
+        help="个人档案 / 个人本体（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象，harness/memory/M0xx.md）",
     )
     mem = p_mem.add_subparsers(dest="memory_command", required=True)
 
     p_mem_add = mem.add_parser("add", help="写入一条个人档案")
-    p_mem_add.add_argument("statement", help="条目正文（一句可执行的陈述）")
-    p_mem_add.add_argument("--title", default="", help="标题，缺省取正文前 40 字")
+    p_mem_add.add_argument("statement", help="条目正文（一句可执行的陈述 / 释义 / 描述）")
+    p_mem_add.add_argument("--title", default="", help="标题（常用语填说法本身），缺省取正文前 40 字")
     p_mem_add.add_argument(
         "--category",
         choices=list(memory.CATEGORIES),
         default=memory.CATEGORY_PREFERENCE,
-        help="分类：preference 偏好 / profile 个人信息 / context 近期关注",
+        help="分类：preference 偏好 / profile 个人信息 / context 近期关注 / term 常用语 / entity 描述对象",
     )
     p_mem_add.add_argument("--tags", default="", help="标签，逗号分隔")
+    p_mem_add.add_argument("--aliases", default="", help="别名 / 常用说法，逗号分隔")
+    p_mem_add.add_argument("--related", default="", help="关联的其他资产 ID（如 R010,M002），逗号分隔")
     p_mem_add.add_argument("--source", default="manual", help="来源标记，缺省 manual")
     p_mem_add.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
     p_mem_add.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")

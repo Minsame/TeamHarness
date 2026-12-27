@@ -1,19 +1,28 @@
-"""个人档案（`harness/memory/`）：使用者的偏好、个人信息与近期关注。
+"""个人档案（`harness/memory/`）：使用者的偏好、个人信息、个人本体与近期关注。
 
 和规则 / 踩坑 / 场景一样是 vault 里的 Markdown 资产，一条一个文件、
 文件名即 ID（`M001.md`），同样被扫描、索引、注入，并参与夜间批的合并去重。
-区别只在语义：规则是「该怎么做」，个人档案是「我是谁、我偏好什么」。
+在 AI 看到的索引里，个人档案与规则同级成组：共用分类与标签，按分类排在一起，
+每条标注类型（个人档案 / 规则 / 踩坑 / 场景），AI 可以按分类双向查找。
+
+分类（`category`）：
+- preference 偏好 / profile 个人信息 / context 近期关注
+- term 常用语：术语、缩写、口头禅、行话（title 是说法本身，正文是含义 / 用法）
+- entity 描述对象：人物、项目、概念、组织的描述
 
 frontmatter 约定（都可省略，缺省从正文推断）：
 
 ```
 ---
-title: 回复优先用中文
-category: preference   # preference 偏好 / profile 个人信息 / context 近期关注
-tags: [沟通]
+title: 发版
+category: term          # preference / profile / context / term / entity
+tags: [发布]
+aliases: [发布, 上线]    # 别名 / 常用说法，检索与注入时一起参与匹配
+related: [R010, M002]   # 关联的其他资产 ID
 updated_at: 2026-12-27
 source: manual
 ---
+发版指把通过回归的版本打成 tag 并推送，走 R010 的发布流程。
 ```
 
 `MEMORY.md` 仍然是人工维护的常驻摘要（每轮注入的本体背景），这里放的是
@@ -30,6 +39,8 @@ from typing import Any, Sequence
 
 import yaml
 
+from server.vault.asset_meta import merge_frontmatter, split_frontmatter, string_list
+
 MEMORY_DIR_RELPATH = "harness/memory"
 MEMORY_KIND = "memory"
 MEMORY_PREFIX = "M"
@@ -38,11 +49,21 @@ MEMORY_ID_WIDTH = 3
 CATEGORY_PREFERENCE = "preference"
 CATEGORY_PROFILE = "profile"
 CATEGORY_CONTEXT = "context"
-CATEGORIES: tuple[str, ...] = (CATEGORY_PREFERENCE, CATEGORY_PROFILE, CATEGORY_CONTEXT)
+CATEGORY_TERM = "term"
+CATEGORY_ENTITY = "entity"
+CATEGORIES: tuple[str, ...] = (
+    CATEGORY_PREFERENCE,
+    CATEGORY_PROFILE,
+    CATEGORY_CONTEXT,
+    CATEGORY_TERM,
+    CATEGORY_ENTITY,
+)
 CATEGORY_LABELS = {
     CATEGORY_PREFERENCE: "偏好",
     CATEGORY_PROFILE: "个人信息",
     CATEGORY_CONTEXT: "近期关注",
+    CATEGORY_TERM: "常用语",
+    CATEGORY_ENTITY: "描述对象",
 }
 
 # 正文摘要单行长度上限（与 resume 的规则摘要一致）
@@ -51,7 +72,6 @@ STATEMENT_MAX_CHARS = 120
 # 陈述为空时用正文第一行做标题，超过这个长度截断
 _TITLE_MAX_CHARS = 40
 
-_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*\r?\n?", re.S)
 _HEADING_RE = re.compile(r"^#\s+(.+)$", re.M)
 _ID_RE = re.compile(rf"^{MEMORY_PREFIX}(\d+)$")
 
@@ -70,6 +90,8 @@ class MemoryItem:
     statement: str
     body: str
     tags: list[str] = field(default_factory=list)
+    aliases: list[str] = field(default_factory=list)
+    related: list[str] = field(default_factory=list)
     rel_path: str = ""
     updated_at: str = ""
     source: str = ""
@@ -82,6 +104,8 @@ class MemoryItem:
             "category_label": CATEGORY_LABELS.get(self.category, self.category),
             "statement": self.statement,
             "tags": list(self.tags),
+            "aliases": list(self.aliases),
+            "related": list(self.related),
             "rel_path": self.rel_path,
             "updated_at": self.updated_at,
             "source": self.source,
@@ -102,19 +126,6 @@ def normalize_category(category: str | None) -> str:
     return value
 
 
-def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
-    match = _FRONTMATTER_RE.match(text or "")
-    if not match:
-        return {}, text or ""
-    try:
-        meta = yaml.safe_load(match.group(1)) or {}
-    except yaml.YAMLError:
-        meta = {}
-    if not isinstance(meta, dict):
-        meta = {}
-    return meta, text[match.end():]
-
-
 def _statement_of(body: str) -> str:
     """正文第一行非空、非标题的文字，作为单行摘要。"""
     for line in (body or "").splitlines():
@@ -131,22 +142,9 @@ def _default_title(statement: str) -> str:
     return line[: _TITLE_MAX_CHARS - 1] + "…"
 
 
-def _tags_of(meta: dict[str, Any]) -> list[str]:
-    raw = meta.get("tags")
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        items = raw.split(",")
-    elif isinstance(raw, (list, tuple)):
-        items = [str(item) for item in raw]
-    else:
-        return []
-    return [item.strip() for item in items if str(item).strip()]
-
-
 def parse_memory(text: str, *, asset_id: str = "", rel_path: str = "") -> MemoryItem:
     """把一份 `harness/memory/*.md` 解析成条目（缺省字段从正文推断）。"""
-    meta, body = _split_frontmatter(text)
+    meta, body = split_frontmatter(text)
     title = str(meta.get("title") or "").strip()
     if not title:
         heading = _HEADING_RE.search(body)
@@ -157,7 +155,9 @@ def parse_memory(text: str, *, asset_id: str = "", rel_path: str = "") -> Memory
         category=str(meta.get("category") or "").strip().lower(),
         statement=_statement_of(body),
         body=body.strip(),
-        tags=_tags_of(meta),
+        tags=string_list(meta.get("tags")),
+        aliases=string_list(meta.get("aliases")),
+        related=string_list(meta.get("related")),
         rel_path=rel_path,
         updated_at=str(meta.get("updated_at") or ""),
         source=str(meta.get("source") or ""),
@@ -170,6 +170,8 @@ def render_memory(
     statement: str,
     category: str = CATEGORY_PREFERENCE,
     tags: Sequence[str] = (),
+    aliases: Sequence[str] = (),
+    related: Sequence[str] = (),
     updated_at: str = "",
     source: str = "manual",
 ) -> str:
@@ -177,7 +179,9 @@ def render_memory(
     meta: dict[str, Any] = {
         "title": title,
         "category": normalize_category(category),
-        "tags": [str(tag).strip() for tag in tags if str(tag).strip()],
+        "tags": string_list(list(tags)),
+        "aliases": string_list(list(aliases)),
+        "related": string_list(list(related)),
         "updated_at": updated_at or datetime.now().strftime("%Y-%m-%d"),
         "source": source or "manual",
     }
@@ -230,6 +234,8 @@ def add_memory(
     title: str = "",
     category: str = CATEGORY_PREFERENCE,
     tags: Sequence[str] = (),
+    aliases: Sequence[str] = (),
+    related: Sequence[str] = (),
     source: str = "manual",
     asset_id: str = "",
 ) -> tuple[MemoryItem, Path, bool]:
@@ -264,6 +270,8 @@ def add_memory(
         statement=normalized,
         category=category,
         tags=tags,
+        aliases=aliases,
+        related=related,
         source=source,
     )
     folder.mkdir(parents=True, exist_ok=True)
@@ -277,26 +285,25 @@ def add_memory(
 
 
 def ensure_memory_frontmatter(
-    content: str, *, source_raw: str = "", fallback_title: str = ""
+    content: str,
+    *,
+    source_raw: str = "",
+    fallback_title: str = "",
+    extra_raw: str = "",
 ) -> str:
-    """夜间批产出的合并正文若没带 frontmatter，补上原条目的标题 / 分类 / 标签。
+    """夜间批产出的合并正文若没带 frontmatter，补上原标题 / 分类 / 标签 / 别名 / 关联。
 
     模型只被要求给合并后的正文，不保证会写 frontmatter；不补的话合并一次
-    就能把「偏好 / 个人信息」的分类弄丢。
+    就能把「偏好 / 个人信息 / 常用语」的分类和别名、关联弄丢。左右两条的
+    tags / aliases / related 取并集，不丢任一侧的补充。
     """
-    text = (content or "").strip()
-    if _FRONTMATTER_RE.match(text):
-        return text + "\n"
-    meta, _body = _split_frontmatter(source_raw or "")
-    title = str(meta.get("title") or "").strip() or fallback_title
-    category = str(meta.get("category") or "").strip().lower() or CATEGORY_PREFERENCE
-    head_meta: dict[str, Any] = {
-        "title": title,
-        "category": category,
-        "tags": _tags_of(meta),
-    }
-    head = yaml.safe_dump(head_meta, sort_keys=False, allow_unicode=True).rstrip("\n")
-    return f"---\n{head}\n---\n{text}\n"
+    return merge_frontmatter(
+        content,
+        source_raw=source_raw,
+        extra_raw=extra_raw,
+        fallback_title=fallback_title,
+        default_category=CATEGORY_PREFERENCE,
+    )
 
 
 def category_label(category: str) -> str:
@@ -306,9 +313,11 @@ def category_label(category: str) -> str:
 __all__ = [
     "CATEGORIES",
     "CATEGORY_CONTEXT",
+    "CATEGORY_ENTITY",
     "CATEGORY_LABELS",
     "CATEGORY_PREFERENCE",
     "CATEGORY_PROFILE",
+    "CATEGORY_TERM",
     "MEMORY_DIR_RELPATH",
     "MEMORY_ID_WIDTH",
     "MEMORY_KIND",

@@ -9,8 +9,8 @@ TeamHarness 现在是一个**个人金库（vault）**：你在不同编码软�
 - **本机磁盘是写时权威**：注入、编辑、开发只读本机 vault，断网也能用。
 - **Git 只是搬运**：`harness sync` 在收尾 / 换机时做间歇同步，冲突本机赢、远端整份留档。
 - **服务端只读快照、不回写仓库**：夜间批把建议写到 `distilled/`，客户端 `harness adopt` 合入。
-- **四类资产**：抽象规则 `R`、踩坑实例 `G`、可回测场景 `S`、个人档案 `M`（偏好 `preference` / 个人信息 `profile` / 近期关注 `context`）；踩坑必须配场景，才能作为回归用例。
-- **个人档案与规则同级**：`harness/memory/M0xx.md` 和规则走同一条链路——扫描、注入、夜间批去重合并、`adopt` 合入、回推同步；`MEMORY.md` 保留为简短的本体背景摘要。
+- **四类资产**：抽象规则 `R`、踩坑实例 `G`、可回测场景 `S`、个人档案 `M`（偏好 `preference` / 个人信息 `profile` / 近期关注 `context` / 常用语 `term` / 描述对象 `entity`）；踩坑必须配场景，才能作为回归用例。
+- **个人档案与规则同级**：`harness/memory/M0xx.md` 和规则走同一条链路——扫描、注入、夜间批去重合并、`adopt` 合入、回推同步；两者共用一套 frontmatter 元数据（`title / category / tags / aliases / related`），在统一资产索引里按分类成组、相邻展示，AI 可按分类双向查找；`MEMORY.md` 保留为简短的本体背景摘要。
 - **不存对话原文**：只保留从对话里提炼出的规则、决策、待办与档案。
 
 ## 快速开始（客户端）
@@ -30,7 +30,7 @@ harness bootstrap --account alice
 harness status
 ```
 
-换一台电脑就是重新执行一次 `login` + `bootstrap`：vault 从远端拉全量，`harness/` 自动物化进本机编码软件的记忆目录，`context.md` 里带本体背景、个人档案、项目续接简报与规则索引。
+换一台电脑就是重新执行一次 `login` + `bootstrap`：vault 从远端拉全量，`harness/` 自动物化进本机编码软件的记忆目录，`context.md` 里带本体背景、项目续接简报与统一资产索引。
 
 ### 命令一览
 
@@ -44,27 +44,31 @@ harness status
 | `harness sync` | 与远端同步（预演 → 脏检查 → fetch → 合入 → 提交推送） |
 | `harness analyze` | 跑一次夜间批（确定性预筛 + 模型判定；无模型则降级为全转人工） |
 | `harness adopt` | 把服务端产出的 `manifest.json` 合入本机 |
-| `harness resume` | 某项目的续接简报（最近决策 / 未完成 TODO / 相关规则，离线） |
-| `harness context` | 完整上下文（本体背景 + 续接简报 + 规则索引，离线） |
+| `harness resume` | 某项目的续接简报（最近决策 / 未完成 TODO / 按分类分组的统一资产索引，离线） |
+| `harness context` | 完整上下文（本体背景 + 续接简报 + 统一资产索引，离线） |
 | `harness inject` | 输出每轮注入文本（受字数预算约束）；`--write` 写到 `.harness-cache/injection.md` |
 | `harness dossier <项目>` | 生成项目档案草稿到 `distilled/`，`--apply` 才落地到 `projects/<项目>/docs/` |
-| `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context / --tags / --json`；内容完全重复时不新建 |
-| `harness memory list` | 列出个人档案，`--category` 过滤，`--json` 输出结构化结果 |
+| `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --json`；内容完全重复时不新建 |
+| `harness memory list` | 列出个人档案（含标签 / 别名 / 关联），`--category` 过滤，`--json` 输出结构化结果 |
 | `harness service` | 独立后台同步服务（Windows 计划任务）：`install / uninstall / status / run`，不依赖任何编码软件 |
 
-### 个人档案（偏好 / 个人信息）
+### 个人档案与个人本体（偏好 / 常用语 / 描述对象）
 
 对话中模型可实时写入 `harness/memory/M0xx.md`，也可以直接用命令行：
 
 ```bash
 harness memory add "回复默认用中文，先给结论" --title "回复语言" --category preference --tags 沟通
 harness memory add "常用 Windows + Python 技术栈" --category profile
-harness memory list --category profile --json
+harness memory add "发版指把通过回归的版本打成 tag 并推送" --title "发版" --category term --aliases 上线,release --related R010
+harness memory add "九峰是当前主推的多 Agent 工作台项目" --title "九峰" --category entity --aliases JF,九峰工作台 --related R001
+harness memory list --category term --json
 ```
 
-- 一条一个文件、文件名即 ID（`M001.md` 起）；frontmatter 记 `title / category / tags / updated_at / source`，正文是一句可执行陈述。
-- 注入顺序：本体背景（`MEMORY.md`）→ 个人档案 → 当前项目 → 规则索引；`harness resume` / `harness context` 单独成段，不混进规则索引。
-- 夜间批只在个人档案之间判重（不与规则互相比较）；模型合并只产出正文，落盘前自动补回原标题 / 分类 / 标签。
+- 一条一个文件、文件名即 ID（`M001.md` 起）；frontmatter 记 `title / category / tags / aliases / related / updated_at / source`，正文是一句可执行陈述（常用语条目的正文是含义与用法，描述对象条目的正文是对人物 / 项目 / 概念 / 组织的描述）。
+- **统一元数据**：规则、踩坑、场景、个人档案共用 `title / category / tags / aliases / related`。规则写了同一个 `category`（如 `preference` 或自定义分类名）就会和个人档案归入同一组；`aliases`（别名 / 常用说法）与 `tags` 一起参与 BM25 检索，`related` 记录关联资产 ID（如 `R010`、`M002`）。
+- **统一资产索引**：`resume` / `context` / `inject`（含 bootstrap 快照与 MCP `get_context`）不再把个人档案当独立附属段，而是合并成按分类分组的资产索引：分组顺序为 个人分类（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象）→ 自定义分类（字母序）→ 默认类型分组（规则 / 踩坑 / 场景 / 个人档案）；组内个人档案在前、规则在后，每行标注类型、标题、摘要、标签 / 别名 / 关联与路径。
+- 注入顺序：本体背景（`MEMORY.md`）→ 当前项目续接（决策 / TODO）→ 统一资产索引；预算截断从尾部裁剪并注明省略条数，优先保留个人档案。
+- 夜间批只在同一类资产内部判重（个人档案不与规则互相配对）；模型合并只产出正文，落盘前自动把左右两条的 `category / tags / aliases / related` 保留并取并集（提示词 `nightly-v3`）。
 - 跨项目 / 提到顶层的个人档案升维仍走人工确认（`pending/`），自动合并只做同级同类去重精简。
 
 ### 后台同步服务（Windows）
@@ -99,8 +103,8 @@ harness migrate D:/old-teamharness --account alice
 ### 与编码软件配合
 
 1. **物化**：`harness bootstrap` / `harness materialize` 把 vault 的 `harness/` 写到 `coding_adapters` 探测到的记忆目录（规则为源，软件目录里的是副本，不反向修改）。
-2. **每轮注入（离线）**：`harness inject` 输出「本体背景 → 最近决策与未完成 TODO → 规则索引」，默认 4000 字符预算；`harness inject --write` 原子写入 `<vault>/.harness-cache/injection.md`，供只支持文件注入的客户端读取。
-3. **MCP 工具 `get_context`**：`server/mcp_server` 暴露 6 个工具，其中 `get_context` 只读本机 vault（不访问网络），返回本体背景、续接简报与规则索引；其余 5 个（`ask_peer` / `list_peers` / `share_asset` / `search_team_assets` / `resume_conversation`）属于已停用的团队链路，保留代码但服务端默认不再注册对应路由。DSH 接入配置见 `deploy/dsh-teamharness.cordis.yml`。
+2. **每轮注入（离线）**：`harness inject` 输出「本体背景 → 最近决策与未完成 TODO → 统一资产索引（个人档案与规则同级、按分类分组）」，默认 4000 字符预算；`harness inject --write` 原子写入 `<vault>/.harness-cache/injection.md`，供只支持文件注入的客户端读取。
+3. **MCP 工具 `get_context`**：`server/mcp_server` 暴露 6 个工具，其中 `get_context` 只读本机 vault（不访问网络），返回本体背景、续接简报与统一资产索引（含 `index` 分组字段，保留 `rule_index` / `memory_index` 兼容字段）；其余 5 个（`ask_peer` / `list_peers` / `share_asset` / `search_team_assets` / `resume_conversation`）属于已停用的团队链路，保留代码但服务端默认不再注册对应路由。DSH 接入配置见 `deploy/dsh-teamharness.cordis.yml`。
 
 ## 部署服务端（家里常开的机器）
 
@@ -154,7 +158,7 @@ harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/�
 ├── MEMORY.md                    # 身份与偏好（本体背景）
 ├── INDEX.md
 ├── harness/                     # 全局资产分区（物化到编码软件记忆目录）
-│   ├── rules/  memory/  skills/  tools/  prompts/   # memory/ 即个人档案 M0xx（偏好 / 个人信息 / 近期关注）
+│   ├── rules/  memory/  skills/  tools/  prompts/   # memory/ 即个人档案 M0xx（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象，与规则同级）
 ├── projects/<项目>/
 │   ├── rules/  gotchas/  scenarios/
 │   ├── docs/                    # 档案落地：overview.md / decisions.md / todo.md
