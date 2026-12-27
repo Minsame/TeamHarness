@@ -66,7 +66,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 <vault>/
 ├── MEMORY.md                      # 本体背景（身份、偏好、长期上下文）
 ├── INDEX.md
-├── harness/{rules,memory,skills,tools,prompts}/   # 全局分区，物化到软件记忆目录
+├── harness/{rules,memory,skills,tools,prompts}/   # 全局分区，物化到软件记忆目录；memory/ 为个人档案 M0xx
 ├── projects/<项目>/
 │   ├── rules/      R 编号：项目内规则（可加严抽象规则，不可放宽）
 │   ├── gotchas/    G 编号：踩坑实例（带复现步骤）
@@ -81,7 +81,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
     └── sync.log                    # 本机同步日志（本地排除，不进提交）
 ```
 
-- 资产一个文件一条：`rules/R0xx.md`、`gotchas/G0xx.md`、`scenarios/S0xx.md`，正文带 frontmatter（`id / type / owner / tags / version`）。
+- 资产一个文件一条：`rules/R0xx.md`、`gotchas/G0xx.md`、`scenarios/S0xx.md`，正文带 frontmatter（`id / type / owner / tags / version`）；个人档案 `harness/memory/M0xx.md` 的 frontmatter 为 `title / category / tags / updated_at / source`（`category`：`preference` 偏好 / `profile` 个人信息 / `context` 近期关注），正文一句可执行陈述，`id` 只在文件名。
 - 每轮注入只带**索引与摘要**，不带规则正文；模型需要时按索引里的路径读本机文件。
 - `.gitignore` 由 `layout.DEFAULT_GITIGNORE` 生成：`secret/`、`sync-conflicts/`、`distilled/`、`.harness-cache/`、`*.local.yaml`。
 - 全仓库 LF（`.gitattributes` 的 `* text=auto eol=lf`），JSON 按二进制减少无意义 diff。
@@ -118,11 +118,21 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 - `harness service run --mode sync|nightly [... --json]`：与计划任务同一个入口（`python -m server.vault.service run ...` 等价）；`status` 列出两个任务是否注册与上次结果，`uninstall` 删除。
 - 每次运行追加日志 `%APPDATA%\harness\logs\service.log`、写最近结果 `%APPDATA%\harness\service\last-run.json`；本地未配置远端不算错误（夜间批照常分析并跳过回推），fetch 失败/清单损坏/账号未登录都以明确原因失败退出。
 
+### 5.3.2 个人档案层（M8）
+
+不只是规则和踩坑，使用者的偏好、个人信息、近期关注也作为结构化资产落库（`harness/memory/M0xx.md`），与规则同级、走同一条链路：
+
+- **写入**：对话中模型实时写文件，或 `harness memory add <陈述> [--title] [--category preference|profile|context] [--tags] [--source] [--json]`；`harness memory list [--category] [--json]` 查看。内容完全相同的已有条目直接返回已有条目（`created=false`），不重复建文件、不占编号；ID 取现有最大 `M` 号 +1。
+- **扫描与清单**：`scan_local` 收录顶层 `harness/memory/*.md`（`kind="memory"`、`project=""`），`ManifestEntry.resolved_path()` 对 memory 返回 `harness/memory/<ID>.md`；物化时随 `harness/memory/` 分区原样复制。
+- **注入**：`resume` 把条目拆为 `memories`（kind=memory）与 `rules`（其余），`to_dict` 增加 `memories` 与 `counts.memories`，Markdown 在「相关规则」前渲染「个人档案」段；`context` payload 增加 `memory_index` 与 `counts.memories`，Markdown 在「本体背景」后单独成段（续接简报段内不再重复渲染个人档案）；`inject` 顺序为 本体背景 → 个人档案 → 当前项目 → 规则索引，个人档案条目为 `- <ID> <标题>[: <陈述>]`。
+- **夜间批升维**：只在 `memory` 之间判重（不与规则/踩坑/场景互相比较，正文再像也不配对），同样按 exact 指纹直接合、相似度 ≥0.6 交模型判 merge/supersede/keep_both/reject；红线不变（置信度 <0.75、retest=partial、cross 且要动手、跨项目合并、缺合并正文 → `pending/`）。新 ID 前缀 `M`、3 位宽；模型只给合并正文时，`_build_entry` 用 `ensure_memory_frontmatter` 从原条目补回 `title / category / tags`，避免合并一次就丢分类。提示词版本升为 `nightly-v2`。
+- **存量口径**：`MEMORY.md` 仍是人工维护的简短常驻摘要（每轮注入的本体背景），`harness/memory/M0xx.md` 放可增删、可合并、可单独引用的结构化条目；跨项目 / 提到顶层仍走人工确认，不自动升维。
+
 ### 5.4 续接、注入与上下文（M4）
 
-- `harness resume`：项目续接简报——本体背景摘录、最近决策（`docs/decisions.md`）、未完成 TODO（`docs/todo.md`）、规则索引；`--since` 支持 `7d / 2w / YYYY-MM-DD`；只有显式 `--query` 才用 BM25 排序，否则按「本项目优先 → 规则/踩坑/场景 → ID」稳定排序。
-- `harness context`：结构化 payload `vault-context-v1`（project、projects、identity_excerpt、resume、rule_index、counts、markdown）；多项目未指定时不自动选、单项目自动选中。
-- `harness inject`：默认 4000 字符预算，顺序为 本体背景 → 最近决策与未完成 TODO → 规则索引；只在索引尾部裁剪并强制写省略说明；`--write` 原子写入 `<vault>/.harness-cache/injection.md`。
+- `harness resume`：项目续接简报——本体背景摘录、个人档案、最近决策（`docs/decisions.md`）、未完成 TODO（`docs/todo.md`）、规则索引；`--since` 支持 `7d / 2w / YYYY-MM-DD`；只有显式 `--query` 才用 BM25 排序，否则按「本项目优先 → 个人档案 → 规则/踩坑/场景 → ID」稳定排序。
+- `harness context`：结构化 payload `vault-context-v1`（project、projects、identity_excerpt、resume、rule_index、memory_index、counts、markdown）；多项目未指定时不自动选、单项目自动选中。
+- `harness inject`：默认 4000 字符预算，顺序为 本体背景 → 个人档案 → 当前项目（决策 / TODO）→ 规则索引；只在索引尾部裁剪并强制写省略说明；`--write` 原子写入 `<vault>/.harness-cache/injection.md`。
 - 三者与 MCP `get_context` 全部纯离线读取本机 vault，不访问网络、不调模型。
 - vault 路径解析优先级：显式参数 → 环境变量 `HARNESS_VAULT_ROOT` → 激活账号 profile。
 

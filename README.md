@@ -1,6 +1,6 @@
 # TeamHarness 个人金库
 
-> 把「规则 / 踩坑 / 场景」和项目档案放进一个由 Git 托管的私有金库：换账号、换电脑时一条命令恢复上下文，不用从头搭。
+> 把「规则 / 踩坑 / 场景 / 个人档案」和项目资料放进一个由 Git 托管的私有金库：换账号、换电脑时一条命令恢复上下文，不用从头搭。
 
 ## 是什么
 
@@ -9,7 +9,8 @@ TeamHarness 现在是一个**个人金库（vault）**：你在不同编码软�
 - **本机磁盘是写时权威**：注入、编辑、开发只读本机 vault，断网也能用。
 - **Git 只是搬运**：`harness sync` 在收尾 / 换机时做间歇同步，冲突本机赢、远端整份留档。
 - **服务端只读快照、不回写仓库**：夜间批把建议写到 `distilled/`，客户端 `harness adopt` 合入。
-- **三类资产**：抽象规则 `R`、踩坑实例 `G`、可回测场景 `S`；踩坑必须配场景，才能作为回归用例。
+- **四类资产**：抽象规则 `R`、踩坑实例 `G`、可回测场景 `S`、个人档案 `M`（偏好 `preference` / 个人信息 `profile` / 近期关注 `context`）；踩坑必须配场景，才能作为回归用例。
+- **个人档案与规则同级**：`harness/memory/M0xx.md` 和规则走同一条链路——扫描、注入、夜间批去重合并、`adopt` 合入、回推同步；`MEMORY.md` 保留为简短的本体背景摘要。
 - **不存对话原文**：只保留从对话里提炼出的规则、决策、待办与档案。
 
 ## 快速开始（客户端）
@@ -29,7 +30,7 @@ harness bootstrap --account alice
 harness status
 ```
 
-换一台电脑就是重新执行一次 `login` + `bootstrap`：vault 从远端拉全量，`harness/` 自动物化进本机编码软件的记忆目录，`context.md` 里带本体背景、项目续接简报与规则索引。
+换一台电脑就是重新执行一次 `login` + `bootstrap`：vault 从远端拉全量，`harness/` 自动物化进本机编码软件的记忆目录，`context.md` 里带本体背景、个人档案、项目续接简报与规则索引。
 
 ### 命令一览
 
@@ -47,7 +48,24 @@ harness status
 | `harness context` | 完整上下文（本体背景 + 续接简报 + 规则索引，离线） |
 | `harness inject` | 输出每轮注入文本（受字数预算约束）；`--write` 写到 `.harness-cache/injection.md` |
 | `harness dossier <项目>` | 生成项目档案草稿到 `distilled/`，`--apply` 才落地到 `projects/<项目>/docs/` |
+| `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context / --tags / --json`；内容完全重复时不新建 |
+| `harness memory list` | 列出个人档案，`--category` 过滤，`--json` 输出结构化结果 |
 | `harness service` | 独立后台同步服务（Windows 计划任务）：`install / uninstall / status / run`，不依赖任何编码软件 |
+
+### 个人档案（偏好 / 个人信息）
+
+对话中模型可实时写入 `harness/memory/M0xx.md`，也可以直接用命令行：
+
+```bash
+harness memory add "回复默认用中文，先给结论" --title "回复语言" --category preference --tags 沟通
+harness memory add "常用 Windows + Python 技术栈" --category profile
+harness memory list --category profile --json
+```
+
+- 一条一个文件、文件名即 ID（`M001.md` 起）；frontmatter 记 `title / category / tags / updated_at / source`，正文是一句可执行陈述。
+- 注入顺序：本体背景（`MEMORY.md`）→ 个人档案 → 当前项目 → 规则索引；`harness resume` / `harness context` 单独成段，不混进规则索引。
+- 夜间批只在个人档案之间判重（不与规则互相比较）；模型合并只产出正文，落盘前自动补回原标题 / 分类 / 标签。
+- 跨项目 / 提到顶层的个人档案升维仍走人工确认（`pending/`），自动合并只做同级同类去重精简。
 
 ### 后台同步服务（Windows）
 
@@ -136,7 +154,7 @@ harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/�
 ├── MEMORY.md                    # 身份与偏好（本体背景）
 ├── INDEX.md
 ├── harness/                     # 全局资产分区（物化到编码软件记忆目录）
-│   ├── rules/  memory/  skills/  tools/  prompts/
+│   ├── rules/  memory/  skills/  tools/  prompts/   # memory/ 即个人档案 M0xx（偏好 / 个人信息 / 近期关注）
 ├── projects/<项目>/
 │   ├── rules/  gotchas/  scenarios/
 │   ├── docs/                    # 档案落地：overview.md / decisions.md / todo.md
@@ -167,6 +185,7 @@ TeamHarness/
 │   │   ├── cli.py  paths.py  profile.py  layout.py  git_ops.py
 │   │   ├── materialize.py  bootstrap.py  sync.py  manifest.py
 │   │   ├── nightly.py  resume.py  context.py  dossier.py  migrate.py
+│   │   ├── service.py  memory.py
 │   ├── mcp_server/              # MCP Server（6 工具，get_context 只读本机）
 │   ├── binding/  assets/  governance/  recall/  distill_personal/
 │   ├── comm/  team/  async_comm/  transport/   # 旧团队链路（默认不注册路由）

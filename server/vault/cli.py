@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from server.vault import service
+from server.vault import memory, service
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -685,6 +685,84 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 个人档案（harness/memory）：偏好 / 个人信息 / 近期关注
+# ---------------------------------------------------------------------------
+
+
+def _cmd_memory_add(args: argparse.Namespace) -> int:
+    """写入一条个人档案（内容完全重复时不重复建文件）。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    tags = [tag.strip() for tag in (args.tags or "").split(",") if tag.strip()]
+    try:
+        item, path, created = memory.add_memory(
+            root,
+            args.statement,
+            title=args.title,
+            category=args.category,
+            tags=tags,
+            source=args.source,
+        )
+    except memory.MemoryError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(
+            json.dumps(
+                {"created": created, **item.to_dict()},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    if created:
+        print(f"已写入个人档案：{item.asset_id} {item.title}（{memory.category_label(item.category)}）")
+        print(f"  路径：{path}")
+    else:
+        print(f"已存在相同的个人档案：{item.asset_id} {item.title}")
+    return 0
+
+
+def _cmd_memory_list(args: argparse.Namespace) -> int:
+    """列出个人档案，可按分类过滤。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    category = ""
+    if args.category:
+        try:
+            category = memory.normalize_category(args.category)
+        except memory.MemoryError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+    items = memory.list_memories(root, category=category)
+
+    if args.json:
+        print(
+            json.dumps(
+                {"items": [item.to_dict() for item in items], "total": len(items)},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    if not items:
+        print("暂无个人档案")
+        return 0
+    for item in items:
+        statement = (
+            f"：{item.statement}"
+            if item.statement and item.statement != item.title
+            else ""
+        )
+        label = memory.category_label(item.category) if item.category else "未分类"
+        print(f"- [{label}] {item.asset_id} {item.title}{statement}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # 独立后台同步服务（Windows 计划任务）
 # ---------------------------------------------------------------------------
 
@@ -900,6 +978,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_dossier.add_argument("--no-backup", action="store_true", help="--apply 覆盖前不留备份（不建议）")
     p_dossier.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_dossier.set_defaults(func=_cmd_dossier)
+
+    p_mem = sub.add_parser(
+        "memory", help="个人档案：偏好 / 个人信息 / 近期关注（harness/memory/M0xx.md）"
+    )
+    mem = p_mem.add_subparsers(dest="memory_command", required=True)
+
+    p_mem_add = mem.add_parser("add", help="写入一条个人档案")
+    p_mem_add.add_argument("statement", help="条目正文（一句可执行的陈述）")
+    p_mem_add.add_argument("--title", default="", help="标题，缺省取正文前 40 字")
+    p_mem_add.add_argument(
+        "--category",
+        choices=list(memory.CATEGORIES),
+        default=memory.CATEGORY_PREFERENCE,
+        help="分类：preference 偏好 / profile 个人信息 / context 近期关注",
+    )
+    p_mem_add.add_argument("--tags", default="", help="标签，逗号分隔")
+    p_mem_add.add_argument("--source", default="manual", help="来源标记，缺省 manual")
+    p_mem_add.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_add.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_add.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_add.set_defaults(func=_cmd_memory_add)
+
+    p_mem_list = mem.add_parser("list", help="列出个人档案")
+    p_mem_list.add_argument("--category", default="", help="只列某个分类")
+    p_mem_list.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_list.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_list.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_list.set_defaults(func=_cmd_memory_list)
 
     p_migrate = sub.add_parser(
         "migrate",

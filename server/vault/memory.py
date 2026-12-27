@@ -1,0 +1,328 @@
+"""个人档案（`harness/memory/`）：使用者的偏好、个人信息与近期关注。
+
+和规则 / 踩坑 / 场景一样是 vault 里的 Markdown 资产，一条一个文件、
+文件名即 ID（`M001.md`），同样被扫描、索引、注入，并参与夜间批的合并去重。
+区别只在语义：规则是「该怎么做」，个人档案是「我是谁、我偏好什么」。
+
+frontmatter 约定（都可省略，缺省从正文推断）：
+
+```
+---
+title: 回复优先用中文
+category: preference   # preference 偏好 / profile 个人信息 / context 近期关注
+tags: [沟通]
+updated_at: 2026-12-27
+source: manual
+---
+```
+
+`MEMORY.md` 仍然是人工维护的常驻摘要（每轮注入的本体背景），这里放的是
+可增删、可合并、可单独引用的结构化条目。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Sequence
+
+import yaml
+
+MEMORY_DIR_RELPATH = "harness/memory"
+MEMORY_KIND = "memory"
+MEMORY_PREFIX = "M"
+MEMORY_ID_WIDTH = 3
+
+CATEGORY_PREFERENCE = "preference"
+CATEGORY_PROFILE = "profile"
+CATEGORY_CONTEXT = "context"
+CATEGORIES: tuple[str, ...] = (CATEGORY_PREFERENCE, CATEGORY_PROFILE, CATEGORY_CONTEXT)
+CATEGORY_LABELS = {
+    CATEGORY_PREFERENCE: "偏好",
+    CATEGORY_PROFILE: "个人信息",
+    CATEGORY_CONTEXT: "近期关注",
+}
+
+# 正文摘要单行长度上限（与 resume 的规则摘要一致）
+STATEMENT_MAX_CHARS = 120
+
+# 陈述为空时用正文第一行做标题，超过这个长度截断
+_TITLE_MAX_CHARS = 40
+
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*\r?\n?", re.S)
+_HEADING_RE = re.compile(r"^#\s+(.+)$", re.M)
+_ID_RE = re.compile(rf"^{MEMORY_PREFIX}(\d+)$")
+
+
+class MemoryError(ValueError):
+    """个人档案输入不合法（内容为空、分类未知、ID 冲突等）。"""
+
+
+@dataclass
+class MemoryItem:
+    """一条个人档案。"""
+
+    asset_id: str
+    title: str
+    category: str
+    statement: str
+    body: str
+    tags: list[str] = field(default_factory=list)
+    rel_path: str = ""
+    updated_at: str = ""
+    source: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "asset_id": self.asset_id,
+            "title": self.title,
+            "category": self.category,
+            "category_label": CATEGORY_LABELS.get(self.category, self.category),
+            "statement": self.statement,
+            "tags": list(self.tags),
+            "rel_path": self.rel_path,
+            "updated_at": self.updated_at,
+            "source": self.source,
+        }
+
+
+def memory_dir(root: Path | str) -> Path:
+    return Path(root) / "harness" / "memory"
+
+
+def normalize_category(category: str | None) -> str:
+    """分类归一化；未知分类直接报错，避免把偏好悄悄写成别的类型。"""
+    value = (category or "").strip().lower() or CATEGORY_PREFERENCE
+    if value not in CATEGORIES:
+        raise MemoryError(
+            f"未知分类：{category!r}，可选：{' / '.join(CATEGORIES)}"
+        )
+    return value
+
+
+def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    match = _FRONTMATTER_RE.match(text or "")
+    if not match:
+        return {}, text or ""
+    try:
+        meta = yaml.safe_load(match.group(1)) or {}
+    except yaml.YAMLError:
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    return meta, text[match.end():]
+
+
+def _statement_of(body: str) -> str:
+    """正文第一行非空、非标题的文字，作为单行摘要。"""
+    for line in (body or "").splitlines():
+        stripped = " ".join(line.split())
+        if stripped and not stripped.startswith("#"):
+            return stripped[:STATEMENT_MAX_CHARS]
+    return ""
+
+
+def _default_title(statement: str) -> str:
+    line = " ".join((statement or "").split())
+    if len(line) <= _TITLE_MAX_CHARS:
+        return line
+    return line[: _TITLE_MAX_CHARS - 1] + "…"
+
+
+def _tags_of(meta: dict[str, Any]) -> list[str]:
+    raw = meta.get("tags")
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple)):
+        items = [str(item) for item in raw]
+    else:
+        return []
+    return [item.strip() for item in items if str(item).strip()]
+
+
+def parse_memory(text: str, *, asset_id: str = "", rel_path: str = "") -> MemoryItem:
+    """把一份 `harness/memory/*.md` 解析成条目（缺省字段从正文推断）。"""
+    meta, body = _split_frontmatter(text)
+    title = str(meta.get("title") or "").strip()
+    if not title:
+        heading = _HEADING_RE.search(body)
+        title = heading.group(1).strip() if heading else (asset_id or "")
+    return MemoryItem(
+        asset_id=asset_id,
+        title=title,
+        category=str(meta.get("category") or "").strip().lower(),
+        statement=_statement_of(body),
+        body=body.strip(),
+        tags=_tags_of(meta),
+        rel_path=rel_path,
+        updated_at=str(meta.get("updated_at") or ""),
+        source=str(meta.get("source") or ""),
+    )
+
+
+def render_memory(
+    *,
+    title: str,
+    statement: str,
+    category: str = CATEGORY_PREFERENCE,
+    tags: Sequence[str] = (),
+    updated_at: str = "",
+    source: str = "manual",
+) -> str:
+    """生成新条目的完整文件内容（frontmatter + 正文）。"""
+    meta: dict[str, Any] = {
+        "title": title,
+        "category": normalize_category(category),
+        "tags": [str(tag).strip() for tag in tags if str(tag).strip()],
+        "updated_at": updated_at or datetime.now().strftime("%Y-%m-%d"),
+        "source": source or "manual",
+    }
+    head = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).rstrip("\n")
+    return f"---\n{head}\n---\n{statement.strip()}\n"
+
+
+def next_memory_id(root: Path | str) -> str:
+    """按现有最大号 +1 分配下一个 ID（`M001`、`M002`…）。"""
+    base = memory_dir(root)
+    numbers: list[int] = []
+    if base.is_dir():
+        for path in base.glob("*.md"):
+            match = _ID_RE.match(path.stem)
+            if match:
+                numbers.append(int(match.group(1)))
+    next_number = (max(numbers) + 1) if numbers else 1
+    return f"{MEMORY_PREFIX}{next_number:0{MEMORY_ID_WIDTH}d}"
+
+
+def list_memories(root: Path | str, *, category: str = "") -> list[MemoryItem]:
+    """列出全部个人档案；`category` 非空时只返回该分类。"""
+    base = memory_dir(root)
+    items: list[MemoryItem] = []
+    if not base.is_dir():
+        return items
+    wanted = (category or "").strip().lower()
+    for path in sorted(base.glob("*.md")):
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        item = parse_memory(
+            text,
+            asset_id=path.stem,
+            rel_path=str(path.relative_to(Path(root))).replace("\\", "/"),
+        )
+        if wanted and item.category != wanted:
+            continue
+        items.append(item)
+    return items
+
+
+def add_memory(
+    root: Path | str,
+    statement: str,
+    *,
+    title: str = "",
+    category: str = CATEGORY_PREFERENCE,
+    tags: Sequence[str] = (),
+    source: str = "manual",
+    asset_id: str = "",
+) -> tuple[MemoryItem, Path, bool]:
+    """写入一条个人档案，返回 (条目, 路径, 是否新建)。
+
+    完全相同的陈述已存在时不重复建文件，直接返回已有条目（created=False）——
+    对话里模型反复记录同一条偏好是常态，去重不能只等服务端夜间批。
+    """
+    normalized = (statement or "").strip()
+    if not normalized:
+        raise MemoryError("个人档案内容不能为空")
+    category = normalize_category(category)
+    base = Path(root)
+    folder = memory_dir(base)
+
+    incoming = parse_memory(normalized, asset_id="")
+    incoming_text = " ".join(incoming.body.split())
+    for existing in list_memories(base):
+        if " ".join(existing.body.split()) == incoming_text:
+            return existing, base / existing.rel_path, False
+
+    new_id = (asset_id or "").strip() or next_memory_id(base)
+    if not _ID_RE.match(new_id):
+        raise MemoryError(f"个人档案 ID 应为 {MEMORY_PREFIX} + 数字：{new_id!r}")
+    target = folder / f"{new_id}.md"
+    if target.exists():
+        raise MemoryError(f"个人档案已存在：{new_id}")
+
+    resolved_title = (title or "").strip() or _default_title(normalized)
+    text = render_memory(
+        title=resolved_title,
+        statement=normalized,
+        category=category,
+        tags=tags,
+        source=source,
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8", newline="\n")
+    item = parse_memory(
+        text,
+        asset_id=new_id,
+        rel_path=str(target.relative_to(base)).replace("\\", "/"),
+    )
+    return item, target, True
+
+
+def ensure_memory_frontmatter(
+    content: str, *, source_raw: str = "", fallback_title: str = ""
+) -> str:
+    """夜间批产出的合并正文若没带 frontmatter，补上原条目的标题 / 分类 / 标签。
+
+    模型只被要求给合并后的正文，不保证会写 frontmatter；不补的话合并一次
+    就能把「偏好 / 个人信息」的分类弄丢。
+    """
+    text = (content or "").strip()
+    if _FRONTMATTER_RE.match(text):
+        return text + "\n"
+    meta, _body = _split_frontmatter(source_raw or "")
+    title = str(meta.get("title") or "").strip() or fallback_title
+    category = str(meta.get("category") or "").strip().lower() or CATEGORY_PREFERENCE
+    head_meta: dict[str, Any] = {
+        "title": title,
+        "category": category,
+        "tags": _tags_of(meta),
+    }
+    head = yaml.safe_dump(head_meta, sort_keys=False, allow_unicode=True).rstrip("\n")
+    return f"---\n{head}\n---\n{text}\n"
+
+
+def category_label(category: str) -> str:
+    return CATEGORY_LABELS.get(category, category)
+
+
+__all__ = [
+    "CATEGORIES",
+    "CATEGORY_CONTEXT",
+    "CATEGORY_LABELS",
+    "CATEGORY_PREFERENCE",
+    "CATEGORY_PROFILE",
+    "MEMORY_DIR_RELPATH",
+    "MEMORY_ID_WIDTH",
+    "MEMORY_KIND",
+    "MEMORY_PREFIX",
+    "STATEMENT_MAX_CHARS",
+    "MemoryError",
+    "MemoryItem",
+    "add_memory",
+    "category_label",
+    "ensure_memory_frontmatter",
+    "list_memories",
+    "memory_dir",
+    "next_memory_id",
+    "normalize_category",
+    "parse_memory",
+    "render_memory",
+]

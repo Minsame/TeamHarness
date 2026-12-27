@@ -35,7 +35,7 @@ class ManifestEntry:
     """
 
     asset_id: str
-    kind: str = "rule"  # rule / gotcha / scenario
+    kind: str = "rule"  # rule / gotcha / scenario / memory
     version: str = "1.0.0"
     content: str = ""
     content_hash: str = ""
@@ -62,17 +62,18 @@ class ManifestEntry:
         """解析资产在仓库里的相对路径。
 
         优先用清单给的值（服务端最清楚自己产出到哪），缺省时按 kind 推导：
-        规则在 harness/rules，项目级资产在 projects/<project>/<kind>s。
+        顶层资产在 harness/<分区>，项目级资产在 projects/<project>/<分区>。
         """
         if self.path:
             return self.path
-        if self.kind == "rule" and not self.project:
-            return f"harness/rules/{self.asset_id}.md"
-        folder = {"rule": "rules", "gotcha": "gotchas", "scenario": "scenarios"}.get(
-            self.kind, "rules"
-        )
+        folder = {
+            "rule": "rules",
+            "gotcha": "gotchas",
+            "scenario": "scenarios",
+            "memory": "memory",
+        }.get(self.kind, "rules")
         if not self.project:
-            return f"harness/rules/{self.asset_id}.md"
+            return f"harness/{folder}/{self.asset_id}.md"
         return f"projects/{self.project}/{folder}/{self.asset_id}.md"
 
     @property
@@ -266,15 +267,17 @@ def _asset_id_from_file(path: Path) -> str:
 def scan_local(root: Path | str) -> dict[str, LocalAsset]:
     """扫描本地全部资产，返回 {asset_id: LocalAsset}。
 
-    扫描范围与注入范围一致：顶层规则 + 各项目内的规则/踩坑/场景。
+    扫描范围与注入范围一致：顶层规则 + 个人档案（harness/memory）+
+    各项目内的规则/踩坑/场景。
     """
     base = Path(root)
     assets: dict[str, LocalAsset] = {}
 
     candidates: list[Path] = []
-    top_rules = base / "harness" / "rules"
-    if top_rules.is_dir():
-        candidates.extend(sorted(top_rules.glob("*.md")))
+    for section in ("rules", "memory"):
+        top_dir = base / "harness" / section
+        if top_dir.is_dir():
+            candidates.extend(sorted(top_dir.glob("*.md")))
 
     projects_dir = base / "projects"
     if projects_dir.is_dir():
@@ -294,7 +297,7 @@ def scan_local(root: Path | str) -> dict[str, LocalAsset]:
         asset_id = _asset_id_from_file(path)
         rel = path.relative_to(base)
         parts = rel.parts
-        # 两种合法路径形态：harness/rules/x.md、projects/<项目>/<分区>/x.md
+        # 两种合法路径形态：harness/<分区>/x.md、projects/<项目>/<分区>/x.md
         if parts[0] == "projects" and len(parts) >= 4:
             project = parts[1]
             kind = _kind_from_folder(parts[2])
@@ -316,9 +319,12 @@ def scan_local(root: Path | str) -> dict[str, LocalAsset]:
 
 def _kind_from_folder(folder: str) -> str:
     """分区目录名 → 资产类型。未知目录按规则处理，与 resolved_path 的兜底一致。"""
-    return {"rules": "rule", "gotchas": "gotcha", "scenarios": "scenario"}.get(
-        folder, "rule"
-    )
+    return {
+        "rules": "rule",
+        "gotchas": "gotcha",
+        "scenarios": "scenario",
+        "memory": "memory",
+    }.get(folder, "rule")
 
 
 def _resolve_alias(local: dict[str, LocalAsset], project: str, alias: str) -> str | None:

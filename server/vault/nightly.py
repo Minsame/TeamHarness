@@ -40,6 +40,7 @@ from server.vault.manifest import (
     scan_local,
     write_manifest,
 )
+from server.vault.memory import ensure_memory_frontmatter
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ CANDIDATE_SIMILARITY = 0.6
 # 以上，历史上误判率已经很低；低于它则明显是「在两条之间摇摆」。
 CONFIDENCE_FLOOR = 0.75
 
-PROMPT_VERSION = "nightly-v1"
+PROMPT_VERSION = "nightly-v2"
 
 # 单批送模型的上限，防止一次夜间批把预算烧穿。超出部分留在下一批。
 MAX_MODEL_CALLS = 200
@@ -69,9 +70,9 @@ DECISIONS = ("merge", "keep_both", "supersede", "reject")
 VERDICTS = ("same", "cross", "different")
 RETESTS = ("pass", "fail", "partial", "skipped")
 
-# 资产 ID 前缀与位宽：规则/踩坑三位，场景四位（场景条目天然更多）
-_ID_PREFIX = {"rule": "R", "gotcha": "G", "scenario": "S"}
-_ID_WIDTH = {"rule": 3, "gotcha": 3, "scenario": 4}
+# 资产 ID 前缀与位宽：规则/踩坑三位，场景四位（场景条目天然更多），个人档案 M
+_ID_PREFIX = {"rule": "R", "gotcha": "G", "scenario": "S", "memory": "M"}
+_ID_WIDTH = {"rule": 3, "gotcha": 3, "scenario": 4, "memory": 3}
 
 # frontmatter 只认最前面那一块，不做全文匹配
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*\r?\n?", re.S)
@@ -337,8 +338,10 @@ def prescreen(assets: list[AssetRecord]) -> list[CandidatePair]:
 # ---------------------------------------------------------------------------
 
 
-_SYSTEM_PROMPT = """你是个人知识库的夜间整理助手。输入是两条同类资产（规则 / 踩坑 / 场景），
+_SYSTEM_PROMPT = """你是个人知识库的夜间整理助手。输入是两条同类资产（规则 / 踩坑 / 场景 / 个人档案），
 判断它们是否在讲同一件事，并给出处理建议。
+个人档案指使用者的偏好、个人信息与近期关注（harness/memory），只合并重复或相互补充的条目，
+不要擅自改写使用者的立场或偏好。
 
 decision 只能取以下之一：
 - merge：同一条经验的不同表述，应合并为一条（右并入左）
@@ -536,6 +539,13 @@ def _build_entry(
     # 客户端 adopt 时会拿文件全文（含尾换行）重算，两者永远不等，
     # 每次合入都会被判成「本地与清单版本不同」而卡在待确认。
     final_content = content if content.endswith("\n") else content + "\n"
+    if pair.left.kind == "memory":
+        # 模型只给正文；合并后仍要留住标题/分类/标签，否则「偏好 / 个人信息」的分类会丢
+        final_content = ensure_memory_frontmatter(
+            final_content,
+            source_raw=pair.left.raw,
+            fallback_title=pair.left.title,
+        )
     return (
         ManifestEntry(
             asset_id=new_id,

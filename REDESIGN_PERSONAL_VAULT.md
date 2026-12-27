@@ -67,6 +67,7 @@ vault/
 ├── harness/                     # rules / memory / skills / tools / prompts
 ├── harness/rules/               # 跨项目抽象规则（R0xx），顶层，不再升维
 │   └── R041.md
+├── harness/memory/              # 个人档案（M0xx）：偏好 / 个人信息 / 近期关注（M8 新增）
 ├── projects/<project>/
 │   ├── INDEX.md                 # 沿用现有分层登记规范
 │   ├── rules/                   # 规则在本项目内的断言版，自动加载
@@ -95,6 +96,8 @@ vault/
 | 场景用例 | `S0xxx` | 挂 R/G 之下 | 回测证据，随父规则继承 |
 
 `E0xx`（归档经验）沿用原设计，只读追溯。这样切分的好处：注入清单里一眼能分清「这是硬规则」还是「这是这个项目的坑」，模型用法不同——R 直接遵守，G 先判断复现条件是否命中。
+
+> M8 起了第四类资产：**个人档案 `M0xx`**（`harness/memory/`），放使用者的偏好（`preference`）、个人信息（`profile`）与近期关注（`context`）。它和 R/G/S 同级、走同一条扫描 / 注入 / 夜间批 / adopt / 同步链路，区别只在语义——规则是「该怎么做」，个人档案是「我是谁、我偏好什么」；`MEMORY.md` 仍是常驻的本体背景摘要。
 
 原设计里 `.trae/rules/gotchas.md` 那批 R036、R041–R050 全部是踩坑实例却挂了 R 编号，抽象规则和项目实例混在一层。这次借前缀拆分把语义对齐，不改文件内容，只改编号与归档位置。
 
@@ -338,6 +341,7 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M5 瘦身 | 完成 | 新增 `migrate.py`（约 340 行实现 + 230 行测试）；命令 `harness migrate`；`app.py` 摘 team/comm/well-known 路由并收敛 CORS；nginx / docker-compose 安全收口；重写 README / TECH_PROPOSAL |
 | M6 加固与测试补强 | 完成 | Key 设备绑定 / 有效期 / scope / 进程内限流；按项目上传开关（`sync_config.py`）；补 sync 裁决全分支、assets 鉴权 401/429、迁移链静态校验与 dossier/context/CLI 异常用例 |
 | M7 后台同步服务 | 完成 | 新增 `service.py`（约 640 行实现 + 900 行测试）；命令 `harness service run / install / uninstall / status`；Windows 计划任务（登录时 sync + 每日定时 nightly），pythonw 无控制台，日志与 last-run 落机关目录 |
+| M8 个人档案层 | 完成 | 新增 `memory.py`（个人档案 `harness/memory/M0xx.md`，偏好 / 个人信息 / 近期关注）与 `test_memory.py` 23 条；命令 `harness memory add / list`；接入 `scan_local` / nightly（`nightly-v2`）/ resume / context / inject / adopt / 同步回推 |
 
 全量回归（M3 交付时）：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
 
@@ -354,6 +358,17 @@ M7 后台同步服务（`server/vault/service.py` + `harness service`）：`serv
 - **路径在注册时固化**：`--env-file` 与 `--local-root` 在 install 时校验存在并转成绝对路径（计划任务的工作目录是系统目录，相对路径会失效）；环境文件按 `KEY=VALUE` 读入且不覆盖已有环境变量。
 - **失败口径**：账号未登录 / vault 目录不存在 / fetch 失败 / 清单损坏 / 夜间批抛异常都返回 ok=False 并写明原因；本地没配远端不算错误（sync 如实记录「没有配置远端」，夜间批照常分析并跳过回推）；每次运行写 `logs/service.log` 与 `service/last-run.json`，日志写入失败不影响主流程。
 - **实测**：真实 schtasks 用临时任务名做「注册 → 查询 → 删除 → 再查询」往返通过；真实 `pythonw.exe -m server.vault.service run` 在隔离 `HARNESS_HOME` 下跑通 sync（提交并推送到裸仓库）与 nightly（产出清单并回推），`service status --json` 读到同一份 last-run。
+
+M8 全量回归：**3060 passed / 1 failed / 16 skipped**，唯一红仍是 M0 基线就有的 `test_dashboard_data_field_order_stable`，无新增失败。
+
+M8 个人档案层（`server/vault/memory.py` + `harness memory`）：`server/vault` 287 条 + `server/mcp_server` 54 条 = **341 条全绿**，其中 `test_memory.py` 23 条。
+
+- **资产形态**：使用者的偏好 / 个人信息 / 近期关注落为 `harness/memory/M0xx.md`（一条一个文件、文件名即 ID、前缀 `M` 3 位宽）；frontmatter 记 `title / category（preference|profile|context）/ tags / updated_at / source`，正文是一句可执行陈述；`MEMORY.md` 保留为人工维护的常驻本体背景摘要。
+- **写入**：对话中模型实时写文件，或 `harness memory add <陈述> [--title] [--category] [--tags] [--source] [--json]`；`harness memory list [--category] [--json]` 查看。正文完全相同的已有条目直接返回（`created=false`），不重复建文件、不占编号；空内容 / 未知分类 / 非法 ID / ID 已存在均以 `MemoryError` 明确报错，CLI 返回 1 并写 stderr。
+- **扫描与清单**：`scan_local` 收录顶层 `harness/memory/*.md`（`kind="memory"`、`project=""`），`ManifestEntry.resolved_path()` 支持 `memory`（顶层 `harness/memory/<ID>.md`、项目级 `projects/<p>/memory/<ID>.md`），物化随 `harness/memory/` 分区原样复制。
+- **注入**：`resume` 与 `context` 把个人档案拆成独立列（`memories` / `memory_index`，`counts.memories`），与规则各自独立取 top-k（个人档案默认 20 条，不占规则 8 条名额）；`context` Markdown 在「本体背景」后单独成段且续接简报段内不再重复渲染；`inject` 顺序为 本体背景 → 个人档案 → 当前项目 → 规则索引。无个人档案时输出与 M7 一致（个人档案段仅在非空时渲染）。
+- **夜间批升维**：只在 `memory` 之间配对（按 kind 分组，正文再像也不与规则互相比较）；exact 指纹直接合、相似度 ≥0.6 交模型判断，红线不变（置信度 <0.75 / retest=partial / cross 要动手 / 跨项目 / 缺合并正文 → `pending/`）；新 ID 为下一个 `M` 号；模型只给正文时用 `ensure_memory_frontmatter` 从原条目补回 `title / category / tags` 再算指纹，避免合并一次丢分类；提示词版本升 `nightly-v2`。
+- **实测链路**：单测覆盖条目读写 / 去重 / 校验、扫描收录与清单路径、物化清单、resume 拆分与 Markdown、context payload 与 Markdown、inject 顺序与无档案兼容、夜间批完全重复合并 → `adopt` 写盘删旧文件且分类保留、模型合并无 frontmatter 仍保留分类、个人档案不与规则配对；CLI `memory add/list`（文本 / `--json` / 退出码 / 未登录报错）；端到端跨设备（A 写入 → `sync` 推送 → B 拉取可读可注入 → B 重复记录不新建 → B 新增推回 → A 拉取可见）。
 
 M5 的行为边界（与第 5.3 节、第 12.6 节一致）：
 

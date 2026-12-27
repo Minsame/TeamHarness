@@ -1,7 +1,7 @@
 """上下文装配：给 MCP `get_context`、CLI `context` / `inject` 共用的离线读取层。
 
 设计取向（与第 5 节前提一致）：**注入只读本机磁盘**。
-这里不访问网络、不调模型、不写仓库，只把 MEMORY.md、续接简报与规则索引
+这里不访问网络、不调模型、不写仓库，只把 MEMORY.md、个人档案、续接简报与规则索引
 拼成一份可读文本；结果由本机当前文件唯一决定，断网可注入。
 
 产出的两种形态：
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -129,6 +130,7 @@ def vault_context(
         resume_brief = build_resume(base, since=since, query=query, top_k=top_k)
 
     rule_index = [ref.to_dict() for ref in resume_brief.rules]
+    memory_index = [ref.to_dict() for ref in resume_brief.memories]
     payload: dict[str, Any] = {
         "version": CONTEXT_VERSION,
         "vault_root": str(base),
@@ -138,11 +140,13 @@ def vault_context(
         "identity_excerpt": identity_excerpt(base),
         "resume": resume_brief.to_dict(),
         "rule_index": rule_index,
+        "memory_index": memory_index,
         "counts": {
             "projects": len(projects),
             "rules": summary.get("rules_total", 0),
             "gotchas": summary.get("gotchas_total", 0),
             "scenarios": summary.get("scenario_total", 0),
+            "memories": int((summary.get("harness") or {}).get("memory", 0)),
             "harness_total": summary.get("harness_total", 0),
         },
     }
@@ -159,7 +163,7 @@ def render_context(payload: dict[str, Any], *, resume_brief: ResumeBrief | None 
     counts = payload.get("counts") or {}
     lines.append(
         f"- 资产：规则 {counts.get('rules', 0)}，踩坑 {counts.get('gotchas', 0)}，"
-        f"场景 {counts.get('scenarios', 0)}"
+        f"场景 {counts.get('scenarios', 0)}，个人档案 {counts.get('memories', 0)}"
     )
     selected = payload.get("project") or ""
     if selected:
@@ -171,8 +175,25 @@ def render_context(payload: dict[str, Any], *, resume_brief: ResumeBrief | None 
     lines.append(identity if identity else "（MEMORY.md 尚未填写）")
     lines.append("")
 
+    memory_index = payload.get("memory_index") or []
+    if memory_index:
+        lines.extend(["## 个人档案（偏好 / 个人信息）", ""])
+        for ref in memory_index:
+            title = ref.get("title") or ref.get("asset_id", "")
+            statement = (
+                f"：{ref['statement']}"
+                if ref.get("statement") and ref.get("statement") != title
+                else ""
+            )
+            lines.append(
+                f"- {ref.get('asset_id', '')} {title}{statement} → {ref.get('rel_path', '')}"
+            )
+        lines.append("")
+
     if resume_brief is not None:
-        lines.append(render_resume(resume_brief, heading_level=2).rstrip())
+        # 个人档案已在上方单独成段，这里不再重复
+        brief_body = replace(resume_brief, memories=[])
+        lines.append(render_resume(brief_body, heading_level=2).rstrip())
         lines.append("")
 
     index = payload.get("rule_index") or []
@@ -201,7 +222,7 @@ def build_injection(
 ) -> str:
     """生成每轮注入文本（离线、确定性、受字数预算约束）。
 
-    顺序就是优先级：本体背景 → 续接简报（决策 / TODO）→ 规则索引；
+    顺序就是优先级：本体背景 → 个人档案 → 续接简报（决策 / TODO）→ 规则索引；
     超预算时从规则索引尾部裁剪并注明省略条数，保证前面两块永远完整。
     """
     base = resolve_vault_root(root)
@@ -236,6 +257,15 @@ def build_injection(
         add("## 本体背景")
         for line in identity.splitlines():
             add(line.strip())
+    if brief.memories:
+        add("## 个人档案")
+        for ref in brief.memories:
+            statement = (
+                f"：{ref.statement}"
+                if ref.statement and ref.statement != ref.title
+                else ""
+            )
+            add(f"- {ref.asset_id} {ref.title}{statement}")
     if selected:
         add(f"## 当前项目：{selected}")
         add("最近决策：")

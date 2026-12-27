@@ -22,8 +22,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_context",
         "description": (
             "读取本机个人金库（TeamHarness vault）的上下文，完全离线、不访问网络。"
-            "返回：本体背景（MEMORY.md）、当前项目的续接简报（最近决策、未完成 TODO、"
-            "相关规则 top-k）以及规则 / 踩坑 / 场景的索引（ID、标题、摘要、文件路径）。"
+            "返回：本体背景（MEMORY.md）、个人档案（偏好 / 个人信息 / 近期关注）、"
+            "当前项目的续接简报（最近决策、未完成 TODO、相关规则 top-k）"
+            "以及规则 / 踩坑 / 场景的索引（ID、标题、摘要、文件路径）。"
             "开场不知道项目背景或需要找规则时调用；需要正文时按返回的路径读取本机文件。"
         ),
         "inputSchema": {

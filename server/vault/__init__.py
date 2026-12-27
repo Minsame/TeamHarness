@@ -25,4 +25,5 @@ __all__ = [
     "migrate",
     "sync_config",
     "service",
+    "memory",
 ]

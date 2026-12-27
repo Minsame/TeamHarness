@@ -29,6 +29,9 @@ from server.vault.nightly import parse_frontmatter
 # 相关规则默认取多少条
 DEFAULT_TOP_K = 8
 
+# 个人档案单独计数，不占规则 top-k 名额（规则再多也不能把偏好挤没）
+DEFAULT_MEMORY_TOP_K = 20
+
 # 简报里本体背景的截断长度（常驻上下文要短）
 IDENTITY_EXCERPT_CHARS = 1200
 
@@ -68,7 +71,7 @@ _PLACEHOLDER_RE = re.compile(
     r"^(?:[（(]\s*)?(?:暂无|无|todo|tbd|待补充)(?:\s*[）)])?$", re.I
 )
 
-_KIND_ORDER = {"rule": 0, "gotcha": 1, "scenario": 2}
+_KIND_ORDER = {"memory": -1, "rule": 0, "gotcha": 1, "scenario": 2}
 
 
 def parse_since(value: str, *, now: datetime | None = None) -> date | None:
@@ -183,6 +186,8 @@ class ResumeBrief:
     open_todos: list[TodoItem] = field(default_factory=list)
     done_todos: int = 0
     rules: list[RuleRef] = field(default_factory=list)
+    # 个人档案（kind=memory）单独成列，不和规则混在一起展示
+    memories: list[RuleRef] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -200,11 +205,13 @@ class ResumeBrief:
             ],
             "done_todos": self.done_todos,
             "rules": [r.to_dict() for r in self.rules],
+            "memories": [m.to_dict() for m in self.memories],
             "notes": self.notes,
             "counts": {
                 "decisions": len(self.decisions),
                 "open_todos": len(self.open_todos),
                 "rules": len(self.rules),
+                "memories": len(self.memories),
             },
         }
 
@@ -349,15 +356,19 @@ def _rank_rules(
     project: str,
     query: str,
     top_k: int,
+    kinds: tuple[str, ...] | None = None,
 ) -> list[RuleRef]:
     """把相关资产排序成 top-k。
 
     有查询词时用 BM25 打分；打分相同或没给查询词时按
     「本项目优先 → 规则先于踩坑、踩坑先于场景 → ID」稳定排序。
+    kinds 非空时只在该资产类型内排序（个人档案与规则各自独立取 top-k）。
     """
     assets = scan_local(root)
     candidates: list[tuple[str, Any, str, str, str]] = []
     for key, asset in assets.items():
+        if kinds is not None and asset.kind not in kinds:
+            continue
         if project and asset.project not in (project, ""):
             continue
         text = _read_text(asset.path)
@@ -461,7 +472,21 @@ def build_resume(
         if projects:
             brief.notes.append("未指定项目：只给出全局规则索引；用 --project 可看项目续接简报")
 
-    brief.rules = _rank_rules(base, project=project, query=query, top_k=top_k)
+    # 个人档案与规则分开排序、各自限额：规则一多不能把偏好/个人信息挤掉
+    brief.memories = _rank_rules(
+        base,
+        project=project,
+        query=query,
+        top_k=DEFAULT_MEMORY_TOP_K,
+        kinds=("memory",),
+    )
+    brief.rules = _rank_rules(
+        base,
+        project=project,
+        query=query,
+        top_k=top_k,
+        kinds=("rule", "gotcha", "scenario"),
+    )
     return brief
 
 
@@ -501,6 +526,13 @@ def render_resume(brief: ResumeBrief, *, heading_level: int = 2) -> str:
         lines.append("- （暂无）")
     lines.append("")
 
+    if brief.memories:
+        lines.append(f"{sub} 个人档案")
+        for ref in brief.memories:
+            statement = f"：{ref.statement}" if ref.statement and ref.statement != ref.title else ""
+            lines.append(f"- {ref.asset_id} {ref.title}{statement}（{ref.rel_path}）")
+        lines.append("")
+
     lines.append(f"{sub} 相关规则")
     if brief.rules:
         for ref in brief.rules:
@@ -521,6 +553,7 @@ def render_resume(brief: ResumeBrief, *, heading_level: int = 2) -> str:
 
 __all__ = [
     "DECISIONS_RELPATH",
+    "DEFAULT_MEMORY_TOP_K",
     "DEFAULT_TOP_K",
     "IDENTITY_EXCERPT_CHARS",
     "TODO_RELPATH",
