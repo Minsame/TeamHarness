@@ -24,4 +24,5 @@ __all__ = [
     "bootstrap",
     "migrate",
     "sync_config",
+    "service",
 ]

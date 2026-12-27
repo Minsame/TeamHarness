@@ -110,6 +110,14 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 - 批次按 commit 冻结、可幂等重跑；无模型配置时降级为「只做确定性预筛，其余转人工」，不整批失败。
 - `harness adopt`：读 `distilled/manifest.json`（内联待合入正文，离线可做），先按 `aliases` 识别被吞并的本地旧条目，再新增/替换/删除（删除前备份到 `distilled/backup/<ts>/`）；`--dry-run` 只报告。
 
+### 5.3.1 独立后台同步服务（M7）
+
+- 独立进程、不依赖任何编码软件：只操作 vault 这个 Git 仓库，用 `Windows 任务计划程序（schtasks）` 注册，解释器优先同目录 `pythonw.exe`，不弹控制台窗口。
+- `harness service install --mode sync --account <账号> [--delay 60]`：`ONLOGON` 触发，每天开机登录后执行一次 `run_once(sync)`（先等 60 秒让网络就绪）。
+- `harness service install --mode nightly --account <账号> --at 03:00 [--env-file <文件>]`：`DAILY` 定时触发，拉取 → 夜间批（有模型走模型，无模型降级预筛）→ 合入清单 → 回推；`--env-file` 以 `KEY=VALUE` 注入模型配置，已有环境变量不覆盖。
+- `harness service run --mode sync|nightly [... --json]`：与计划任务同一个入口（`python -m server.vault.service run ...` 等价）；`status` 列出两个任务是否注册与上次结果，`uninstall` 删除。
+- 每次运行追加日志 `%APPDATA%\harness\logs\service.log`、写最近结果 `%APPDATA%\harness\service\last-run.json`；本地未配置远端不算错误（夜间批照常分析并跳过回推），fetch 失败/清单损坏/账号未登录都以明确原因失败退出。
+
 ### 5.4 续接、注入与上下文（M4）
 
 - `harness resume`：项目续接简报——本体背景摘录、最近决策（`docs/decisions.md`）、未完成 TODO（`docs/todo.md`）、规则索引；`--since` 支持 `7d / 2w / YYYY-MM-DD`；只有显式 `--query` 才用 BM25 排序，否则按「本项目优先 → 规则/踩坑/场景 → ID」稳定排序。
@@ -136,7 +144,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 
 ## 6. 服务端分析
 
-服务端没有独立的新服务进程：它是对同一份 vault 仓库目录运行 `harness analyze` / `harness dossier`（可在家里主机 cron 或手动执行）：
+服务端没有独立的新服务进程：它是对同一份 vault 仓库目录运行 `harness analyze` / `harness dossier`，或由 `harness service install --mode nightly` 注册的 Windows 计划任务每天自动执行「拉取 → 夜间批 → 合入清单 → 回推」（详见 5.x `service` 一节）：
 
 - 输入：Git 仓库当前 commit 快照（只读）。
 - 输出：全部写到 `distilled/`（不入库，不 commit）：

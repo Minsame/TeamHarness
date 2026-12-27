@@ -126,7 +126,7 @@ vault/
 |---|---|---|
 | 换机 / 换账号首次 `bootstrap` | 拉全量 | 整个 vault |
 | 一次开发收尾，或手动 `harness sync` | 双向 | 本地规则/踩坑 + 远端 manifest |
-| 每日一次定时（可选，默认关） | 双向 | 同上 |
+| 每日一次定时（Windows 计划任务：`harness service install --mode sync`，登录时 sync；`--mode nightly` 服务端定时跑夜间批） | 双向 | 本地规则/踩坑 + 远端 manifest |
 
 其余时间不碰远端。同步不是守护进程，不需要常驻。
 
@@ -337,12 +337,23 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M4 分析与续接 | 完成 | 新增 `resume.py` / `context.py` / `dossier.py`；命令 `harness resume / context / inject / dossier`；MCP 新增 `get_context`；`bootstrap` 快照带续接简报 |
 | M5 瘦身 | 完成 | 新增 `migrate.py`（约 340 行实现 + 230 行测试）；命令 `harness migrate`；`app.py` 摘 team/comm/well-known 路由并收敛 CORS；nginx / docker-compose 安全收口；重写 README / TECH_PROPOSAL |
 | M6 加固与测试补强 | 完成 | Key 设备绑定 / 有效期 / scope / 进程内限流；按项目上传开关（`sync_config.py`）；补 sync 裁决全分支、assets 鉴权 401/429、迁移链静态校验与 dossier/context/CLI 异常用例 |
+| M7 后台同步服务 | 完成 | 新增 `service.py`（约 640 行实现 + 900 行测试）；命令 `harness service run / install / uninstall / status`；Windows 计划任务（登录时 sync + 每日定时 nightly），pythonw 无控制台，日志与 last-run 落机关目录 |
 
 全量回归（M3 交付时）：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
 
 M5 之后 `server/vault` 200 条（原 172 + `test_migrate` 23 + CLI 5）+ `server/mcp_server` 54 条 = **254 条全绿**；`tests/deploy/test_nginx_routing.py`（26）、`test_app_security.py`（22）、`test_deploy_hardening.py`（24）共 **72 条全绿**。
 
 M6 全量回归：**2996 passed / 1 failed / 16 skipped**，唯一红仍是 M0 基线就有的 `test_dashboard_data_field_order_stable`（DashboardData 多出 `convergence` 字段致字段顺序错位，与本次改造无关），无新增失败。新增覆盖：sync 无共同历史 / 本地空取远端 / 远端删除跟随 / 推送关闭 / fetch 失败 / 私有项目排除；assets 鉴权缺 key、无效 key、设备不符、锁定 429、成功清零；Key principal 设备 / 过期 / scope / 轮换继承 / 旧行兜底；限流器阈值、分桶、窗口、成功清零；迁移链线性连通与 ORM 列对齐。
+
+M7 全量回归：**3037 passed / 1 failed / 16 skipped**，唯一红仍是 M0 基线就有的 `test_dashboard_data_field_order_stable`，无新增失败。
+
+M7 后台同步服务（`server/vault/service.py` + `harness service`）：`server/vault` 264 条 + `server/mcp_server` 54 条 = **318 条全绿**，其中 `test_service.py` 41 条。M7 的行为边界：
+
+- **独立进程，不做 DSH 插件、不做编码软件适配**：只操作 vault 这个 Git 仓库，同步/夜间批都复用既有 `sync` / `run_batch` / `adopt`，不引入新存储。
+- **触发方式**：`schtasks` 注册，`sync` 走 `ONLOGON`（登录后默认等 60 秒再跑），`nightly` 走 `DAILY HH:MM`；解释器优先同目录 `pythonw.exe`，避免弹控制台窗口；`pythonw` 下 stdout/stderr 为 None，`cli.main` 入口先兜底到 devnull 再配 UTF-8。
+- **路径在注册时固化**：`--env-file` 与 `--local-root` 在 install 时校验存在并转成绝对路径（计划任务的工作目录是系统目录，相对路径会失效）；环境文件按 `KEY=VALUE` 读入且不覆盖已有环境变量。
+- **失败口径**：账号未登录 / vault 目录不存在 / fetch 失败 / 清单损坏 / 夜间批抛异常都返回 ok=False 并写明原因；本地没配远端不算错误（sync 如实记录「没有配置远端」，夜间批照常分析并跳过回推）；每次运行写 `logs/service.log` 与 `service/last-run.json`，日志写入失败不影响主流程。
+- **实测**：真实 schtasks 用临时任务名做「注册 → 查询 → 删除 → 再查询」往返通过；真实 `pythonw.exe -m server.vault.service run` 在隔离 `HARNESS_HOME` 下跑通 sync（提交并推送到裸仓库）与 nightly（产出清单并回推），`service status --json` 读到同一份 last-run。
 
 M5 的行为边界（与第 5.3 节、第 12.6 节一致）：
 

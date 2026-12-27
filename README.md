@@ -47,6 +47,24 @@ harness status
 | `harness context` | 完整上下文（本体背景 + 续接简报 + 规则索引，离线） |
 | `harness inject` | 输出每轮注入文本（受字数预算约束）；`--write` 写到 `.harness-cache/injection.md` |
 | `harness dossier <项目>` | 生成项目档案草稿到 `distilled/`，`--apply` 才落地到 `projects/<项目>/docs/` |
+| `harness service` | 独立后台同步服务（Windows 计划任务）：`install / uninstall / status / run`，不依赖任何编码软件 |
+
+### 后台同步服务（Windows）
+
+后台服务只操作 vault 这个 Git 仓库，不针对某个编码软件做适配；规则提炼、升维、去重都在服务端夜间批里做：
+
+```powershell
+harness service install --mode sync --account alice                       # 每次登录后 60 秒自动同步一次
+harness service install --mode nightly --account alice --at 03:00 --env-file C:\harness\llm.env   # 每天定时跑夜间批并回推
+harness service run --mode sync --account alice --json                    # 手动执行一次（与计划任务同一入口）
+harness service status --json                                             # 计划任务是否注册 + 最近一次运行结果
+harness service uninstall --mode sync                                     # 删除计划任务
+```
+
+- 计划任务用与当前解释器同目录的 `pythonw.exe` 启动（不弹控制台窗口），也可用 `python -m server.vault.service run ...` 等价调用。
+- 结果写入 `%APPDATA%\harness\logs\service.log` 与 `%APPDATA%\harness\service\last-run.json`（`HARNESS_HOME` 可覆盖）。
+- `--mode sync`：本机提交 → 拉取裁决 → 推送；`--mode nightly`：拉取 → 夜间批 → 合入清单 → 回推，`--env-file` 读入模型配置。
+- 本地没有配置远端时不报错：同步任务如实记录原因，夜间批照常分析并跳过回推。
 
 ### 旧仓库迁移
 
@@ -94,6 +112,8 @@ harness analyze --account alice                 # 产出 distilled/<run_id>/run.
 harness dossier demo --account alice            # 起草项目档案（有模型出模型稿，异常降级确定性稿）
 harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/（只覆盖托管且未被手改的文件）
 ```
+
+需要每天自动跑「拉取 → 分析 → 合入回推」时，用 `harness service install --mode nightly --account alice --at 03:00 --env-file <模型配置>` 注册计划任务（见上文「后台同步服务」）。
 
 模型通过 `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` 配置；不配置时 `analyze` 只做确定性预筛，`dossier` 出确定性草稿。
 

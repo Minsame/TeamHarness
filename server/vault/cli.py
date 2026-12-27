@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Sequence
 
+from server.vault import service
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -52,6 +55,14 @@ def _ensure_utf8_stdout() -> None:
         except (AttributeError, ValueError):
             # 被重定向到不支持 reconfigure 的对象时忽略，保持默认行为
             continue
+
+
+def _ensure_std_streams() -> None:
+    """pythonw 等无控制台的宿主下 stdout/stderr 为 None，挂到 devnull 兜底。"""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
 def _parse_softwares(raw: str | None) -> list[str] | None:
@@ -273,15 +284,7 @@ def _try_build_llm() -> tuple[object | None, str]:
     没有配置时返回 None：夜间批降级为「只做确定性预筛，其余转人工」，
     而不是拿一个空地址去发请求再一路超时。
     """
-    try:
-        from server.distill_personal.llm_provider import create_llm_provider
-
-        provider = create_llm_provider()
-    except Exception as exc:  # noqa: BLE001 - 配置错误不该让整条命令崩掉
-        return None, f"模型初始化失败：{exc}"
-    if not getattr(provider, "base_url", ""):
-        return None, "未配置 LLM_BASE_URL，本次只做确定性预筛"
-    return provider, ""
+    return service.try_build_llm()
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
@@ -682,6 +685,104 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 独立后台同步服务（Windows 计划任务）
+# ---------------------------------------------------------------------------
+
+
+def _cmd_service_run(args: argparse.Namespace) -> int:
+    """计划任务调用的一次性执行入口（也可手动触发）。"""
+    result = service.run_once(
+        args.mode,
+        account=args.account,
+        local_root=args.local_root or "",
+        delay_seconds=args.delay,
+        env_file=args.env_file,
+        use_llm=not args.no_llm,
+        force=args.force,
+    )
+
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if result.ok else 1
+
+    mark = "OK  " if result.ok else "FAIL"
+    print(f"[{mark}] {result.mode}  {result.message}")
+    root = result.detail.get("root")
+    if root:
+        print(f"  vault：{root}")
+    return 0 if result.ok else 1
+
+
+def _cmd_service_install(args: argparse.Namespace) -> int:
+    """注册 Windows 计划任务（sync：登录时；nightly：每天定时）。"""
+    result = service.install_task(
+        args.mode,
+        account=args.account,
+        local_root=args.local_root or "",
+        at=args.at,
+        delay_seconds=args.delay,
+        env_file=args.env_file,
+        task_name=args.name,
+    )
+
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if result.ok else 1
+
+    if result.ok:
+        print(f"已注册计划任务：{result.task_name}（{result.detail.get('schedule', '')}）")
+        command = result.detail.get("command") or []
+        if command:
+            print(f"  命令：{subprocess.list2cmdline(command)}")
+    else:
+        print(result.message, file=sys.stderr)
+    return 0 if result.ok else 1
+
+
+def _cmd_service_uninstall(args: argparse.Namespace) -> int:
+    """删除已注册的计划任务。"""
+    result = service.uninstall_task(args.mode, task_name=args.name)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if result.ok else 1
+    if result.ok:
+        print(f"已删除计划任务：{result.task_name}")
+    else:
+        print(result.message, file=sys.stderr)
+    return 0 if result.ok else 1
+
+
+def _cmd_service_status(args: argparse.Namespace) -> int:
+    """查看计划任务是否注册，以及最近一次后台执行结果。"""
+    tasks = {
+        mode: service.query_task(mode).to_dict()
+        for mode in service.MODES
+    }
+    last = service.last_run()
+    payload = {"windows": service.is_windows(), "tasks": tasks, "last_run": last}
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if not payload["windows"]:
+        print("计划任务仅支持 Windows；当前系统不可注册。")
+    for mode in service.MODES:
+        info = tasks[mode]
+        state = "已注册" if info.get("ok") else "未注册"
+        print(f"任务 {info.get('task_name')}：{state}（{mode}）")
+    if last:
+        mark = "成功" if last.get("ok") else "失败"
+        print(
+            f"上次后台运行：{last.get('at', '')} {last.get('mode', '')} "
+            f"{mark}  {last.get('message', '')}"
+        )
+    else:
+        print("尚无后台运行记录")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # 参数解析
 # ---------------------------------------------------------------------------
 
@@ -812,11 +913,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_migrate.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_migrate.set_defaults(func=_cmd_migrate)
 
+    p_svc = sub.add_parser(
+        "service", help="独立后台同步服务（Windows 计划任务，不依赖任何 coding 软件）"
+    )
+    svc = p_svc.add_subparsers(dest="service_command", required=True)
+
+    def _add_service_common(node: argparse.ArgumentParser, *, with_name: bool) -> None:
+        node.add_argument("--mode", choices=list(service.MODES), default=service.MODE_SYNC)
+        node.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+        node.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+        if with_name:
+            node.add_argument("--name", default="", help="计划任务名，缺省按模式取默认名")
+        node.add_argument("--json", action="store_true", help="以 JSON 输出")
+
+    p_svc_run = svc.add_parser("run", help="立即执行一次 sync 或 nightly（计划任务调用此入口）")
+    _add_service_common(p_svc_run, with_name=False)
+    p_svc_run.add_argument("--delay", type=int, default=0, help="执行前等待秒数（等开机网络就绪）")
+    p_svc_run.add_argument("--env-file", default="", help="KEY=VALUE 环境文件（模型配置等）")
+    p_svc_run.add_argument("--no-llm", action="store_true", help="nightly 时只做确定性预筛")
+    p_svc_run.add_argument("--force", action="store_true", help="nightly 时忽略幂等重跑")
+    p_svc_run.set_defaults(func=_cmd_service_run)
+
+    p_svc_install = svc.add_parser("install", help="注册计划任务（sync 登录时触发，nightly 定时触发）")
+    _add_service_common(p_svc_install, with_name=True)
+    p_svc_install.add_argument("--at", default=service.DEFAULT_NIGHTLY_AT, help="nightly 每日触发时间 HH:MM")
+    p_svc_install.add_argument(
+        "--delay", type=int, default=None, help="执行前等待秒数；缺省 sync 60，nightly 0"
+    )
+    p_svc_install.add_argument("--env-file", default="", help="KEY=VALUE 环境文件（模型配置等）")
+    p_svc_install.set_defaults(func=_cmd_service_install)
+
+    p_svc_uninstall = svc.add_parser("uninstall", help="删除计划任务")
+    _add_service_common(p_svc_uninstall, with_name=True)
+    p_svc_uninstall.set_defaults(func=_cmd_service_uninstall)
+
+    p_svc_status = svc.add_parser("status", help="查看计划任务与最近一次后台运行结果")
+    p_svc_status.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_svc_status.set_defaults(func=_cmd_service_status)
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI 入口。"""
+    _ensure_std_streams()
     _ensure_utf8_stdout()
     parser = build_parser()
     args = parser.parse_args(argv)

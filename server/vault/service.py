@@ -1,0 +1,656 @@
+"""独立后台同步服务：不依赖任何 coding 软件，只操作 vault 这个 Git 仓库。
+
+两种模式：
+- sync：每天开机登录后跑一次——提交本机规则/踩坑改动 → 拉取 → 裁决 → 推送。
+- nightly：服务端每天定时跑一次——拉取 → 夜间批分析 → 合入清单 → 回推。
+
+计划任务由 Windows 任务计划程序（schtasks）注册，用 pythonw 启动不弹控制台窗口；
+每次运行结果写入机关目录的 logs/service.log 与 service/last-run.json。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Sequence
+
+from server.vault.bootstrap import default_local_root
+from server.vault.manifest import MANIFEST_RELPATH, adopt, load_manifest
+from server.vault.nightly import run_batch
+from server.vault.paths import app_home
+from server.vault.profile import get_active_account, load_profile
+from server.vault.sync import sync
+
+MODE_SYNC = "sync"
+MODE_NIGHTLY = "nightly"
+MODES = (MODE_SYNC, MODE_NIGHTLY)
+
+SYNC_TASK_NAME = "HarnessVaultSync"
+NIGHTLY_TASK_NAME = "HarnessVaultNightly"
+
+DEFAULT_NIGHTLY_AT = "03:00"
+DEFAULT_SYNC_DELAY_SECONDS = 60
+
+# 「本地仓库没有配置远端」不是错误：单机也能跑分析，只是没有可推拉的对象
+_NO_REMOTE_MARK = "没有配置远端"
+
+
+class ServiceError(RuntimeError):
+    """服务层可直接展示给用户的错误。"""
+
+
+@dataclass
+class ServiceResult:
+    """一次后台执行的最终结果。"""
+
+    ok: bool = False
+    mode: str = MODE_SYNC
+    message: str = ""
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "mode": self.mode,
+            "message": self.message,
+            "detail": self.detail,
+        }
+
+
+@dataclass
+class TaskResult:
+    """计划任务操作（安装 / 卸载 / 查询）的结果。"""
+
+    ok: bool = False
+    action: str = ""
+    task_name: str = ""
+    message: str = ""
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "action": self.action,
+            "task_name": self.task_name,
+            "message": self.message,
+            "detail": self.detail,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 路径与日志
+# ---------------------------------------------------------------------------
+
+
+def log_path() -> Path:
+    """后台运行日志（pythonw 下没有控制台，只能落文件）。"""
+    return app_home() / "logs" / "service.log"
+
+
+def last_run_path() -> Path:
+    """最近一次运行结果的 JSON，供 `service status` 展示。"""
+    return app_home() / "service" / "last-run.json"
+
+
+def _append_log(line: str) -> None:
+    """追加一行日志；写失败不影响主流程。"""
+    try:
+        target = log_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(target, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"{stamp} {line.rstrip()}\n")
+    except OSError:
+        pass
+
+
+def _save_last_run(result: ServiceResult) -> None:
+    """记录最近一次运行结果；写失败不影响主流程。"""
+    try:
+        target = last_run_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "at": datetime.now().isoformat(timespec="seconds"),
+            **result.to_dict(),
+        }
+        target.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def last_run() -> dict[str, Any] | None:
+    """读取最近一次运行结果；没有或损坏返回 None。"""
+    target = last_run_path()
+    if not target.is_file():
+        return None
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# 环境文件与模型
+# ---------------------------------------------------------------------------
+
+
+def apply_env_file(path: Path | str) -> int:
+    """把 KEY=VALUE 形式的环境文件读入 os.environ。
+
+    已存在的环境变量不覆盖：计划任务继承的系统环境优先。
+    返回实际写入的键数量。
+    """
+    target = Path(path)
+    if not target.is_file():
+        raise ServiceError(f"环境文件不存在：{target}")
+    applied = 0
+    for raw in target.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key or key in os.environ:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ[key] = value
+        applied += 1
+    return applied
+
+
+def try_build_llm() -> tuple[object | None, str]:
+    """按环境变量构造 LLM 客户端；没配置时返回 (None, 原因)。"""
+    try:
+        from server.distill_personal.llm_provider import create_llm_provider
+
+        provider = create_llm_provider()
+    except Exception as exc:  # noqa: BLE001 - 配置错误不该让整条命令崩掉
+        return None, f"模型初始化失败：{exc}"
+    if not getattr(provider, "base_url", ""):
+        return None, "未配置 LLM_BASE_URL，本次只做确定性预筛"
+    return provider, ""
+
+
+# ---------------------------------------------------------------------------
+# 仓库定位
+# ---------------------------------------------------------------------------
+
+
+def resolve_root(account: str = "", local_root: str = "") -> Path:
+    """按显式账号 / 激活账号定位 vault 目录；定位不到抛 ServiceError。"""
+    name = (account or "").strip() or (get_active_account() or "")
+    if not name:
+        raise ServiceError("尚未登录任何账号，请先执行：harness login <账号>")
+    profile = load_profile(name)
+    if profile is None:
+        raise ServiceError(f"账号 {name} 没有 profile 记录")
+    root = Path(local_root) if local_root else Path(
+        profile.local_root or default_local_root(name)
+    )
+    if not root.is_dir():
+        raise ServiceError(f"vault 目录不存在：{root}（请先 bootstrap）")
+    return root
+
+
+# ---------------------------------------------------------------------------
+# 一次执行：sync / nightly
+# ---------------------------------------------------------------------------
+
+
+def run_sync(
+    account: str = "",
+    local_root: str = "",
+    *,
+    remote: str = "origin",
+    branch: str = "",
+    push_enabled: bool = True,
+) -> ServiceResult:
+    """执行一次同步（提交本机改动 → 拉取裁决 → 推送）。"""
+    try:
+        root = resolve_root(account, local_root)
+    except ServiceError as exc:
+        return ServiceResult(ok=False, mode=MODE_SYNC, message=str(exc))
+
+    try:
+        result = sync(root, remote=remote, branch=branch, push_enabled=push_enabled)
+    except Exception as exc:  # noqa: BLE001 - 后台任务不能把 traceback 抛到无人看的地方
+        return ServiceResult(
+            ok=False,
+            mode=MODE_SYNC,
+            message=f"同步异常：{exc}",
+            detail={"root": str(root)},
+        )
+
+    message = result.message or ("同步完成" if result.ok else "同步未完成")
+    return ServiceResult(
+        ok=result.ok,
+        mode=MODE_SYNC,
+        message=message,
+        detail={"root": str(root), "sync": result.to_dict()},
+    )
+
+
+def _is_no_remote(message: str) -> bool:
+    return _NO_REMOTE_MARK in (message or "")
+
+
+def run_nightly(
+    account: str = "",
+    local_root: str = "",
+    *,
+    llm: Any | None = None,
+    force: bool = False,
+    remote: str = "origin",
+    now: datetime | None = None,
+) -> ServiceResult:
+    """服务端夜间任务：拉取 → 夜间批分析 → 合入清单 → 回推。"""
+    try:
+        root = resolve_root(account, local_root)
+    except ServiceError as exc:
+        return ServiceResult(ok=False, mode=MODE_NIGHTLY, message=str(exc))
+
+    detail: dict[str, Any] = {"root": str(root)}
+
+    pre = sync(root, remote=remote)
+    detail["pull"] = pre.to_dict()
+    if not pre.ok and not _is_no_remote(pre.message):
+        return ServiceResult(
+            ok=False,
+            mode=MODE_NIGHTLY,
+            message=f"拉取失败：{pre.message}",
+            detail=detail,
+        )
+
+    try:
+        batch = run_batch(root, llm=llm, force=force, write=True, now=now)
+    except Exception as exc:  # noqa: BLE001
+        return ServiceResult(
+            ok=False,
+            mode=MODE_NIGHTLY,
+            message=f"夜间批失败：{exc}",
+            detail=detail,
+        )
+    detail["batch"] = batch.to_report()
+
+    try:
+        manifest = load_manifest(root / MANIFEST_RELPATH)
+    except ValueError as exc:
+        return ServiceResult(
+            ok=False,
+            mode=MODE_NIGHTLY,
+            message=f"清单损坏：{exc}",
+            detail=detail,
+        )
+
+    if manifest is None:
+        detail["adopt"] = None
+        return ServiceResult(
+            ok=True,
+            mode=MODE_NIGHTLY,
+            message="夜间批完成，无下发清单",
+            detail=detail,
+        )
+
+    adopted = adopt(root, manifest)
+    detail["adopt"] = adopted.to_dict()
+
+    post = sync(root, remote=remote)
+    detail["push"] = post.to_dict()
+    if post.ok:
+        push_text = "回推成功"
+    elif _is_no_remote(post.message):
+        push_text = "未配置远端，跳过回推"
+    else:
+        push_text = "回推失败：" + post.message
+    push_ok = post.ok or _is_no_remote(post.message)
+
+    ok = adopted.ok and push_ok
+    message = (
+        f"夜间批完成：新增 {len(adopted.added)}，替换 {len(adopted.replaced)}，"
+        f"待确认 {len(adopted.pending)}，跳过 {len(adopted.skipped)}；{push_text}"
+    )
+    return ServiceResult(ok=ok, mode=MODE_NIGHTLY, message=message, detail=detail)
+
+
+def run_once(
+    mode: str = MODE_SYNC,
+    *,
+    account: str = "",
+    local_root: str = "",
+    delay_seconds: int = 0,
+    env_file: str = "",
+    llm: Any | None = None,
+    use_llm: bool = True,
+    force: bool = False,
+    remote: str = "origin",
+) -> ServiceResult:
+    """后台任务入口：等待延迟 → 执行 → 写日志与最近运行结果。"""
+    if mode not in MODES:
+        return ServiceResult(ok=False, mode=str(mode), message=f"未知模式：{mode}")
+
+    try:
+        if env_file:
+            apply_env_file(env_file)
+    except ServiceError as exc:
+        result = ServiceResult(ok=False, mode=mode, message=str(exc))
+        _append_log(f"[{mode}] ok=False {result.message}")
+        _save_last_run(result)
+        return result
+
+    if delay_seconds and delay_seconds > 0:
+        time.sleep(delay_seconds)
+
+    if mode == MODE_SYNC:
+        result = run_sync(account, local_root, remote=remote)
+    else:
+        llm_client = llm
+        note = ""
+        if llm_client is None and use_llm:
+            llm_client, note = try_build_llm()
+        result = run_nightly(
+            account, local_root, llm=llm_client, force=force, remote=remote
+        )
+        if note and not llm_client:
+            result.detail["llm_note"] = note
+
+    _append_log(f"[{mode}] ok={result.ok} {result.message}")
+    try:
+        detail_text = json.dumps(result.detail, ensure_ascii=False)
+    except (TypeError, ValueError):
+        detail_text = str(result.detail)
+    _append_log(f"[{mode}] detail={detail_text}")
+    _save_last_run(result)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Windows 计划任务
+# ---------------------------------------------------------------------------
+
+
+def is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _no_window_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_windows() else 0
+
+
+def default_task_name(mode: str) -> str:
+    return SYNC_TASK_NAME if mode == MODE_SYNC else NIGHTLY_TASK_NAME
+
+
+def validate_time(at: str) -> str:
+    """校验 HH:MM 24 小时制时间。"""
+    text = (at or "").strip()
+    try:
+        hour_text, minute_text = text.split(":")
+        hour, minute = int(hour_text), int(minute_text)
+    except ValueError as exc:
+        raise ValueError(f"时间格式应为 HH:MM：{at!r}") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"时间超出范围：{at!r}")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _service_python() -> str:
+    """计划任务用的解释器：Windows 优先同目录的 pythonw.exe（无控制台窗口）。"""
+    exe = Path(sys.executable)
+    if is_windows():
+        pythonw = exe.with_name("pythonw.exe")
+        if pythonw.is_file():
+            return str(pythonw)
+    return str(exe)
+
+
+def build_task_command(
+    mode: str,
+    *,
+    account: str = "",
+    local_root: str = "",
+    delay_seconds: int | None = None,
+    env_file: str = "",
+    python_exe: str = "",
+) -> list[str]:
+    """构造计划任务要执行的命令行（已拆分好的参数列表）。"""
+    if mode not in MODES:
+        raise ValueError(f"未知模式：{mode}")
+    if delay_seconds is None:
+        delay_seconds = DEFAULT_SYNC_DELAY_SECONDS if mode == MODE_SYNC else 0
+
+    argv = [python_exe or _service_python(), "-m", "server.vault.service", "run"]
+    argv += ["--mode", mode]
+    if account:
+        argv += ["--account", account]
+    if local_root:
+        argv += ["--local-root", str(local_root)]
+    if delay_seconds and delay_seconds > 0:
+        argv += ["--delay", str(int(delay_seconds))]
+    if env_file:
+        argv += ["--env-file", str(env_file)]
+    return argv
+
+
+def _schedule_args(mode: str, at: str) -> list[str]:
+    if mode == MODE_SYNC:
+        return ["/SC", "ONLOGON"]
+    return ["/SC", "DAILY", "/ST", validate_time(at)]
+
+
+def build_create_args(
+    mode: str,
+    *,
+    task_name: str,
+    command: Sequence[str],
+    at: str = DEFAULT_NIGHTLY_AT,
+) -> list[str]:
+    """构造 schtasks /Create 的参数列表（不含 schtasks 本身）。"""
+    if mode not in MODES:
+        raise ValueError(f"未知模式：{mode}")
+    tr = subprocess.list2cmdline(list(command))
+    return [
+        "/Create",
+        "/TN",
+        task_name,
+        "/TR",
+        tr,
+        *_schedule_args(mode, at),
+        "/RL",
+        "LIMITED",
+        "/F",
+    ]
+
+
+def _run_schtasks(args: Sequence[str], *, runner: Any | None = None) -> subprocess.CompletedProcess:
+    fn = runner or subprocess.run
+    return fn(
+        ["schtasks", *args],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        creationflags=_no_window_flags(),
+    )
+
+
+def _output_of(completed: subprocess.CompletedProcess) -> str:
+    return ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+
+
+def install_task(
+    mode: str = MODE_SYNC,
+    *,
+    account: str = "",
+    local_root: str = "",
+    at: str = DEFAULT_NIGHTLY_AT,
+    delay_seconds: int | None = None,
+    env_file: str = "",
+    task_name: str = "",
+    runner: Any | None = None,
+) -> TaskResult:
+    """注册 Windows 计划任务：sync 在登录时触发，nightly 每天定时触发。"""
+    if mode not in MODES:
+        return TaskResult(ok=False, action="install", message=f"未知模式：{mode}")
+    if not is_windows():
+        return TaskResult(
+            ok=False,
+            action="install",
+            task_name=task_name or default_task_name(mode),
+            message="仅支持 Windows 任务计划程序",
+        )
+
+    name = task_name or default_task_name(mode)
+    resolved_account = (account or "").strip() or (get_active_account() or "")
+    if not resolved_account:
+        return TaskResult(
+            ok=False,
+            action="install",
+            task_name=name,
+            message="尚未登录任何账号，请先执行：harness login <账号>",
+        )
+
+    # 计划任务的工作目录是系统目录，相对路径必须提前转成绝对路径
+    if env_file:
+        env_path = Path(env_file).expanduser()
+        if not env_path.is_file():
+            return TaskResult(
+                ok=False,
+                action="install",
+                task_name=name,
+                message=f"环境文件不存在：{env_path}",
+            )
+        env_file = str(env_path.resolve())
+    if local_root:
+        local_root = str(Path(local_root).expanduser().resolve())
+
+    try:
+        if mode == MODE_NIGHTLY:
+            at = validate_time(at)
+        command = build_task_command(
+            mode,
+            account=resolved_account,
+            local_root=local_root,
+            delay_seconds=delay_seconds,
+            env_file=env_file,
+        )
+        args = build_create_args(mode, task_name=name, command=command, at=at)
+    except ValueError as exc:
+        return TaskResult(ok=False, action="install", task_name=name, message=str(exc))
+
+    completed = _run_schtasks(args, runner=runner)
+    ok = completed.returncode == 0
+    return TaskResult(
+        ok=ok,
+        action="install",
+        task_name=name,
+        message="计划任务已注册" if ok else f"注册失败：{_output_of(completed)}",
+        detail={
+            "command": command,
+            "schedule": "ONLOGON" if mode == MODE_SYNC else f"DAILY {at}",
+            "args": args,
+            "output": _output_of(completed),
+        },
+    )
+
+
+def uninstall_task(
+    mode: str = MODE_SYNC,
+    *,
+    task_name: str = "",
+    runner: Any | None = None,
+) -> TaskResult:
+    """删除已注册的计划任务。"""
+    if mode not in MODES:
+        return TaskResult(ok=False, action="uninstall", message=f"未知模式：{mode}")
+    name = task_name or default_task_name(mode)
+    if not is_windows():
+        return TaskResult(
+            ok=False, action="uninstall", task_name=name, message="仅支持 Windows 任务计划程序"
+        )
+    completed = _run_schtasks(["/Delete", "/TN", name, "/F"], runner=runner)
+    ok = completed.returncode == 0
+    return TaskResult(
+        ok=ok,
+        action="uninstall",
+        task_name=name,
+        message="计划任务已删除" if ok else f"删除失败：{_output_of(completed)}",
+        detail={"output": _output_of(completed)},
+    )
+
+
+def query_task(
+    mode: str = MODE_SYNC,
+    *,
+    task_name: str = "",
+    runner: Any | None = None,
+) -> TaskResult:
+    """查询计划任务是否已注册。"""
+    if mode not in MODES:
+        return TaskResult(ok=False, action="query", message=f"未知模式：{mode}")
+    name = task_name or default_task_name(mode)
+    if not is_windows():
+        return TaskResult(
+            ok=False, action="query", task_name=name, message="仅支持 Windows 任务计划程序"
+        )
+    completed = _run_schtasks(["/Query", "/TN", name, "/FO", "LIST"], runner=runner)
+    installed = completed.returncode == 0
+    return TaskResult(
+        ok=installed,
+        action="query",
+        task_name=name,
+        message="已注册" if installed else "未注册",
+        detail={"installed": installed, "output": _output_of(completed)},
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """`python -m server.vault.service ...` 等价于 `harness service ...`。"""
+    from server.vault.cli import main as cli_main
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    return cli_main(["service", *args])
+
+
+__all__ = [
+    "DEFAULT_NIGHTLY_AT",
+    "DEFAULT_SYNC_DELAY_SECONDS",
+    "MODE_NIGHTLY",
+    "MODE_SYNC",
+    "MODES",
+    "NIGHTLY_TASK_NAME",
+    "SYNC_TASK_NAME",
+    "ServiceError",
+    "ServiceResult",
+    "TaskResult",
+    "apply_env_file",
+    "build_create_args",
+    "build_task_command",
+    "default_task_name",
+    "install_task",
+    "is_windows",
+    "last_run",
+    "last_run_path",
+    "log_path",
+    "main",
+    "query_task",
+    "resolve_root",
+    "run_nightly",
+    "run_once",
+    "run_sync",
+    "try_build_llm",
+    "uninstall_task",
+    "validate_time",
+]
+
+if __name__ == "__main__":
+    raise SystemExit(main())
