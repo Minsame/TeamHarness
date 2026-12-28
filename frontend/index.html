@@ -142,17 +142,16 @@
                         <span>成员管理</span>
                     </el-menu-item>
                 </el-menu>
-                <div class="sidebar-foot">
-                    规则、记忆、技能与提示词统一治理
-                </div>
             </div>
             <div class="app-main">
                 <div class="page-head">
                     <div>
                         <div class="page-eyebrow">TEAMHARNESS · WORKSPACE</div>
                         <h1 class="page-title">{{ pageMeta.title }}</h1>
-                        <p class="page-subtitle">{{ pageMeta.subtitle }}</p>
                     </div>
+                    <el-tooltip :content="pageMeta.subtitle" placement="left">
+                        <span class="page-help" tabindex="0" aria-label="页面说明">?</span>
+                    </el-tooltip>
                 </div>
                 <!-- 我的规则库 -->
                 <template v-if="activeMenu === 'my'">
