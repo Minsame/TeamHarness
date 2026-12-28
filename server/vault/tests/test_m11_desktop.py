@@ -390,6 +390,92 @@ def test_desktop_is_ready_and_vault_root_helpers(app_home: Path, vault_root: Pat
 
 
 # ---------------------------------------------------------------------------
+# SSH 公钥辅助
+# ---------------------------------------------------------------------------
+
+
+def test_ssh_key_helpers_generation_and_auth_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ssh_home = tmp_path / "ssh"
+    monkeypatch.setenv("HARNESS_SSH_DIR", str(ssh_home))
+
+    assert desktop.is_ssh_url("git@gitee.com:minsame/th_-rep.git") is True
+    assert desktop.is_ssh_url("ssh://git@example.com:2222/vault.git") is True
+    assert desktop.is_ssh_url("https://gitee.com/minsame/th_-rep.git") is False
+    assert desktop.ssh_repo_host("git@gitee.com:minsame/th_-rep.git") == "gitee.com"
+    assert desktop.ssh_repo_host("ssh://git@example.com:2222/vault.git") == "example.com"
+    assert desktop.ssh_repo_host("https://github.com/a/b") == ""
+    assert "Gitee → 设置 → SSH 公钥" in desktop.ssh_add_instruction("git@gitee.com:a/b.git")
+    assert "GitHub → Settings" in desktop.ssh_add_instruction("git@github.com:a/b.git")
+
+    # 已有公钥时直接读取，不重新覆盖或生成
+    ssh_home.mkdir(parents=True)
+    pub_file = ssh_home / "id_ed25519.pub"
+    pub_file.write_text("ssh-ed25519 AAAATESTKEY user@pc\n", encoding="utf-8")
+    existing = desktop.ensure_ssh_key()
+    assert existing["ok"] is True
+    assert existing["created"] is False
+    assert existing["public_key"] == "ssh-ed25519 AAAATESTKEY user@pc"
+    assert existing["public_key_path"] == str(pub_file)
+    assert "已有 SSH 公钥" in existing["message"]
+
+    # 无密钥时调用 ssh-keygen 生成（用假实现避免依赖本机工具）
+    gen_dir = tmp_path / "ssh-gen"
+    monkeypatch.setenv("HARNESS_SSH_DIR", str(gen_dir))
+
+    class _FakeCompleted:
+        def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):  # noqa: ANN001
+        calls.append(list(args))
+        assert args[0] == "ssh-keygen"
+        assert "-t" in args and "ed25519" in args
+        target = Path(args[args.index("-f") + 1])
+        target.write_text("PRIVATE", encoding="utf-8")
+        Path(str(target) + ".pub").write_text(
+            "ssh-ed25519 AAAAGENKEY personal-vault@test\n", encoding="utf-8"
+        )
+        return _FakeCompleted(0, "generated", "")
+
+    monkeypatch.setattr(desktop, "find_ssh_keygen", lambda: "ssh-keygen")
+    monkeypatch.setattr(desktop.subprocess, "run", fake_run)
+    generated = desktop.ensure_ssh_key()
+    assert generated["ok"] is True
+    assert generated["created"] is True
+    assert generated["public_key"].startswith("ssh-ed25519 AAAAGENKEY")
+    assert calls and any("personal-vault@" in arg for arg in calls[0])
+
+    # 没有 ssh-keygen 时给出明确原因
+    monkeypatch.setenv("HARNESS_SSH_DIR", str(tmp_path / "ssh-missing"))
+    monkeypatch.setattr(desktop, "find_ssh_keygen", lambda: None)
+    missing = desktop.ensure_ssh_key()
+    assert missing["ok"] is False and "ssh-keygen" in missing["message"]
+
+    ok, message = desktop.summarize_result(
+        {
+            "ok": False,
+            "steps": [
+                {
+                    "name": "workspace",
+                    "ok": False,
+                    "detail": "git clone 失败：git@gitee.com: Permission denied (publickey).",
+                }
+            ],
+        }
+    )
+    assert ok is False
+    assert "Permission denied (publickey)" in message
+    assert "SSH 公钥未通过认证" in message
+    assert "SSH 公钥" in message
+
+
+# ---------------------------------------------------------------------------
 # 真实本地仓库链路
 # ---------------------------------------------------------------------------
 
@@ -550,5 +636,24 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         app._finish_task("err", "物化到本机", ("DesktopError: vault 目录不存在：C:/x", "trace"))
         assert errors[-1][0] == "物化到本机失败"
         assert "vault 目录不存在" in errors[-1][1]
+
+        # SSH 公钥入口与公钥弹窗
+        assert app.ssh_button.cget("text") == "SSH 公钥"
+        ssh_home = app_home / "ssh"
+        ssh_home.mkdir(parents=True, exist_ok=True)
+        (ssh_home / "id_ed25519.pub").write_text(
+            "ssh-ed25519 AAAAGUIOUTKEY pc@test\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("HARNESS_SSH_DIR", str(ssh_home))
+        app._show_ssh_key_dialog(None, "git@gitee.com:minsame/th_-rep.git")
+        dialogs = [child for child in root.winfo_children() if isinstance(child, tk.Toplevel)]
+        assert dialogs and dialogs[-1].title() == "SSH 公钥"
+        texts = [
+            child.get("1.0", "end").strip()
+            for child in dialogs[-1].winfo_children()
+            if isinstance(child, tk.Text)
+        ]
+        assert any("AAAAGUIOUTKEY" in text for text in texts)
+        dialogs[-1].destroy()
     finally:
         root.destroy()

@@ -408,6 +408,7 @@ M11 反馈闭环、通用写入与轻量桌面端（`rule_events.py` / `rule_hea
 - **通用资产写入**：`add_asset` 自动编号、正文重复不新建、踩坑强制绑定已存在同项目场景；写入后刷新图谱，刷新失败返回 `graph_refreshed=false` 与 warning 而不丢已写文件；场景支持触发上下文 / 期望行为；项目名做了路径穿越校验。
 - **Skill 与工具**：`harness/skills/rule-curation.md` 随骨架创建（不覆盖修改）并进入物化清单；CLI 新增 `asset add / rule feedback / audit` 与 `memory add --evidence-notes`；MCP 工具 11 → 14（`asset_add / rule_feedback / rule_audit`），`get_context` 与 `memory_search` 自动记录 `surfaced`。
 - **桌面双模式**：客户端保存配置时剥离 `env_file / nightly`，禁止保存模型配置与夜间整理；服务端额外校验夜间时间、写入 `llm.env`（API Key 留空沿用已有，界面不回显密钥）并允许夜间整理。两种模式的立即操作都走 `service.run_once`，与计划任务共享日志与 `last-run.json`；计划任务客户端只装登录 sync，服务端装 sync + nightly。
+- **SSH 公钥辅助**：填写 `git@` / `ssh://` 仓库地址首次保存或拉取失败于 `Permission denied (publickey)` 时，自动检查 / 生成 `~/.ssh/id_ed25519` 并弹出公钥与复制按钮；「基本配置 → SSH 公钥」可随时查看或复制，`HARNESS_SSH_DIR` 可覆盖密钥目录。
 - **打包验证**：PyInstaller one-folder 产物 `dist/personal-vault/personal-vault.exe` 约 35 MB；`console=False` 下入口对 stdout/stderr 为 None 兜底；构建排除重依赖后通过 `server.recall` 包懒加载（只引 bm25 时不再带出 FastAPI / SQLAlchemy），避免「开发机能跑、打包缺模块」。打包 exe 实测 `--headless-status`、真实本地裸仓库上两次 `--run-service run --mode sync`（含新增规则提交并推送、写 `service.log` / `last-run.json`）通过；GUI 冒烟验证首次模式选择、返回入口、客户端无模型页 / 服务端有模型页与标签切换。
 - **遗留**：Gitee 个人 vault 远端仍因本机 SSH 公钥未在账号生效而无法做真实跨设备验证；其余链路已用本地裸仓库和真实打包 exe 验证。桌面端目前仅支持 Windows 计划任务，非 Windows 需自行用 cron 调用 `harness service run`。
 

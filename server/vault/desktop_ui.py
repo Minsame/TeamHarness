@@ -177,6 +177,9 @@ class DesktopApp:
         buttons.grid(row=5, column=0, columnspan=2, sticky="w", pady=(16, 0))
         self.save_button = ttk.Button(buttons, text="保存配置", command=self._on_save)
         self.save_button.pack(side="left")
+        self.ssh_button = ttk.Button(buttons, text="SSH 公钥", command=self._on_show_ssh_key)
+        self.ssh_button.pack(side="left", padx=(8, 0))
+        _Tooltip(self.ssh_button, "查看或生成本机 SSH 公钥，复制后添加到代码托管平台账号")
         self.bootstrap_button = ttk.Button(buttons, text="初始化 / 拉取仓库", command=self._on_bootstrap)
         self.bootstrap_button.pack(side="left", padx=8)
         self.materialize_button = ttk.Button(buttons, text="物化到本机", command=self._on_materialize)
@@ -301,7 +304,67 @@ class DesktopApp:
         return saved
 
     def _on_save(self) -> None:
-        self._save_config_internal()
+        previous_url = self.config.vault_url if self.config else ""
+        cfg = self._save_config_internal()
+        if cfg is not None:
+            first_ssh_url = desktop.is_ssh_url(cfg.vault_url) and cfg.vault_url != previous_url
+            self._ensure_ssh_for_url(cfg.vault_url, show_existing=first_ssh_url)
+
+    def _ensure_ssh_for_url(self, url: str, *, show_existing: bool = False) -> bool:
+        if not desktop.is_ssh_url(url):
+            return True
+        info = desktop.ensure_ssh_key()
+        if not info.get("ok"):
+            messagebox.showerror("SSH 密钥不可用", str(info.get("message") or "SSH 密钥不可用"))
+            return False
+        if info.get("created") or show_existing:
+            self._show_ssh_key_dialog(info, url)
+        else:
+            self._append_result(
+                f"SSH 公钥已就绪：{info.get('public_key_path')}"
+                "（首次使用请点击“SSH 公钥”复制并添加到代码托管平台账号）"
+            )
+        return True
+
+    def _on_show_ssh_key(self) -> None:
+        cfg = self._collect_config(silent=True)
+        self._show_ssh_key_dialog(None, cfg.vault_url if cfg else "")
+
+    def _show_ssh_key_dialog(self, info: dict[str, Any] | None = None, url: str = "") -> None:
+        info = info or desktop.ensure_ssh_key()
+        if not info.get("ok"):
+            messagebox.showerror("SSH 密钥不可用", str(info.get("message") or "SSH 密钥不可用"))
+            return
+        win = tk.Toplevel(self.root)
+        win.title("SSH 公钥")
+        win.geometry("720x320")
+        win.transient(self.root)
+        ttk.Label(
+            win,
+            text=desktop.ssh_add_instruction(url),
+            wraplength=680,
+            justify="left",
+        ).pack(anchor="w", padx=12, pady=(12, 8))
+        box = tk.Text(win, height=4, wrap="char")
+        box.insert("1.0", str(info.get("public_key") or ""))
+        box.configure(state="disabled")
+        box.pack(fill="x", padx=12)
+        status = tk.StringVar(value=f"公钥文件：{info.get('public_key_path')}")
+
+        def copy_key() -> None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(info.get("public_key") or ""))
+            self.root.update_idletasks()
+            status.set("已复制到剪贴板")
+
+        buttons = ttk.Frame(win)
+        buttons.pack(anchor="w", padx=12, pady=10)
+        ttk.Button(buttons, text="复制公钥", command=copy_key).pack(side="left")
+        ttk.Button(buttons, text="关闭", command=win.destroy).pack(side="left", padx=8)
+        ttk.Label(win, textvariable=status, wraplength=680, justify="left").pack(
+            anchor="w", padx=12, pady=(0, 12)
+        )
+        win.grab_set()
 
     def _on_save_model(self) -> None:
         cfg = self._save_config_internal()
@@ -338,6 +401,9 @@ class DesktopApp:
             )
             if not ok:
                 messagebox.showerror(f"{label}失败", summary)
+                if "SSH 公钥未通过认证" in summary:
+                    cfg = self._collect_config(silent=True)
+                    self._show_ssh_key_dialog(None, cfg.vault_url if cfg else "")
             return
         message, trace = payload
         self._append_result(f"{label}：失败\n{message}\n\n{trace}")
@@ -388,6 +454,8 @@ class DesktopApp:
     def _on_bootstrap(self) -> None:
         cfg = self._save_config_internal()
         if cfg is None:
+            return
+        if not self._ensure_ssh_for_url(cfg.vault_url, show_existing=False):
             return
         self._run_async(
             "初始化 / 拉取仓库",

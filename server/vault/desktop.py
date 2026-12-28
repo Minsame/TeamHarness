@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import getpass
 import os
+import shutil
 import socket
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlparse
 
 import yaml
 
@@ -69,6 +72,231 @@ def default_account() -> str:
     return "personal"
 
 
+SSH_KEY_TYPES = ("id_ed25519", "id_ecdsa", "id_rsa")
+SSH_KEY_SUFFIX = ".pub"
+
+
+def is_ssh_url(url: str) -> bool:
+    """判断仓库地址是否为 SSH 形式（git@host:path 或 ssh://）。"""
+    text = str(url or "").strip().lower()
+    return text.startswith("ssh://") or (text.startswith("git@") and ":" in text)
+
+
+def ssh_repo_host(url: str) -> str:
+    """从 SSH 仓库地址提取主机名；无法识别时返回空字符串。"""
+    text = str(url or "").strip()
+    if not is_ssh_url(text):
+        return ""
+    if text.lower().startswith("ssh://"):
+        try:
+            return (urlparse(text).hostname or "").lower()
+        except ValueError:
+            return ""
+    _, _, rest = text.partition("@")
+    host, _, _ = rest.partition(":")
+    return host.strip().lower()
+
+
+def ssh_dir() -> Path:
+    override = os.environ.get("HARNESS_SSH_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".ssh"
+
+
+def find_ssh_keygen() -> str | None:
+    """查找 ssh-keygen：PATH、Git for Windows 安装目录、Windows OpenSSH。"""
+    found = shutil.which("ssh-keygen")
+    if found:
+        return found
+    candidates: list[Path] = []
+    git_exe = shutil.which("git")
+    if git_exe:
+        git_path = Path(git_exe).resolve()
+        # cmd/git.exe 或 bin/git.exe 上溯到安装根目录
+        for parent in (git_path.parent, git_path.parent.parent, git_path.parent.parent.parent):
+            candidates.extend(
+                [
+                    parent / "usr" / "bin" / "ssh-keygen.exe",
+                    parent / "bin" / "ssh-keygen",
+                    parent / "ssh-keygen.exe",
+                ]
+            )
+    if os.name == "nt":
+        candidates.append(Path(r"C:\Windows\System32\OpenSSH\ssh-keygen.exe"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _ssh_key_candidates(key_path: Path | None = None) -> list[Path]:
+    if key_path is not None:
+        path = Path(key_path)
+        return [path.with_suffix("") if path.suffix == SSH_KEY_SUFFIX else path]
+    base = ssh_dir()
+    return [base / name for name in SSH_KEY_TYPES]
+
+
+def _find_existing_ssh_key(key_path: Path | None = None) -> Path | None:
+    candidates = _ssh_key_candidates(key_path)
+    for path in candidates:
+        if path.is_file() or Path(str(path) + SSH_KEY_SUFFIX).is_file():
+            return path
+    return None
+
+
+def ssh_public_key_info(key_path: Path | None = None) -> dict[str, Any]:
+    """返回本机已有 SSH 公钥信息（不生成、不修改文件）。"""
+    key = _find_existing_ssh_key(key_path)
+    if key is None:
+        default = _ssh_key_candidates(key_path)[0]
+        return {
+            "exists": False,
+            "private_key_path": str(default),
+            "public_key_path": str(default) + SSH_KEY_SUFFIX,
+            "public_key": "",
+            "message": f"尚未找到 SSH 密钥：{default}",
+        }
+    pub_path = Path(str(key) + SSH_KEY_SUFFIX)
+    public_key = ""
+    error = ""
+    if pub_path.is_file():
+        try:
+            public_key = pub_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as exc:
+            error = f"读取公钥失败：{exc}"
+    if not public_key:
+        keygen = find_ssh_keygen()
+        if keygen:
+            try:
+                completed = subprocess.run(
+                    [keygen, "-y", "-f", str(key)],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                completed = None
+                error = error or f"无法从私钥导出公钥：{exc}"
+            if completed is not None and completed.returncode == 0 and completed.stdout.strip():
+                public_key = completed.stdout.strip()
+                if not path_is_writable(pub_path):
+                    error = f"公钥文件写入失败：{pub_path}"
+                else:
+                    try:
+                        pub_path.write_text(public_key + "\n", encoding="utf-8")
+                    except OSError as exc:
+                        error = f"写入公钥文件失败：{exc}"
+            elif completed is not None:
+                error = error or (completed.stderr.strip() or "无法从私钥导出公钥（私钥可能带口令）")
+        else:
+            error = error or "未找到 ssh-keygen，无法读取或生成 SSH 公钥"
+    return {
+        "exists": bool(public_key),
+        "private_key_path": str(key),
+        "public_key_path": str(pub_path),
+        "public_key": public_key,
+        "message": error or ("已找到 SSH 公钥" if public_key else "SSH 公钥为空"),
+    }
+
+
+def path_is_writable(path: Path) -> bool:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return os.access(path.parent, os.W_OK)
+    except OSError:
+        return False
+
+
+def ensure_ssh_key(key_path: Path | None = None) -> dict[str, Any]:
+    """确保本机存在 SSH 密钥；没有时生成 ed25519 并返回公钥供用户添加到账号。"""
+    existing = _find_existing_ssh_key(key_path)
+    if existing is not None:
+        info = ssh_public_key_info(key_path)
+        info["ok"] = bool(info.get("exists"))
+        info["created"] = False
+        if not info["ok"] and not info.get("message"):
+            info["message"] = "SSH 公钥不可用"
+        if info["ok"]:
+            info["message"] = f"已使用本机已有 SSH 公钥：{info['public_key_path']}"
+        return info
+
+    target = _ssh_key_candidates(key_path)[0]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except OSError:
+        pass
+    keygen = find_ssh_keygen()
+    if not keygen:
+        return {
+            "ok": False,
+            "created": False,
+            "exists": False,
+            "private_key_path": str(target),
+            "public_key_path": str(target) + SSH_KEY_SUFFIX,
+            "public_key": "",
+            "message": "未找到 ssh-keygen，请先安装 Git for Windows 或 Windows OpenSSH Client",
+        }
+    comment = f"personal-vault@{default_account()}"
+    completed = subprocess.run(
+        [keygen, "-t", "ed25519", "-N", "", "-C", comment, "-f", str(target)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip() or f"exit={completed.returncode}"
+        return {
+            "ok": False,
+            "created": False,
+            "exists": False,
+            "private_key_path": str(target),
+            "public_key_path": str(target) + SSH_KEY_SUFFIX,
+            "public_key": "",
+            "message": f"生成 SSH 密钥失败：{detail}",
+        }
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    info = ssh_public_key_info(target)
+    info["ok"] = bool(info.get("exists"))
+    info["created"] = bool(info.get("exists"))
+    if info["ok"]:
+        info["message"] = f"已生成新的 SSH 密钥：{info['public_key_path']}"
+    return info
+
+
+def ssh_add_instruction(url: str = "") -> str:
+    """给出把公钥添加到代码托管平台的简短指引。"""
+    host = ssh_repo_host(url)
+    if host.endswith("gitee.com"):
+        return "复制下面的公钥，打开 Gitee → 设置 → SSH 公钥 → 添加公钥；完成后重新点击“初始化 / 拉取仓库”。"
+    if host.endswith("github.com"):
+        return "复制下面的公钥，打开 GitHub → Settings → SSH and GPG keys → New SSH key；完成后重新点击“初始化 / 拉取仓库”。"
+    if "gitlab" in host:
+        return "复制下面的公钥，打开 GitLab → Preferences → SSH Keys 添加；完成后重新点击“初始化 / 拉取仓库”。"
+    return "复制下面的公钥，添加到代码托管平台的账号设置 → SSH 公钥；完成后重新点击“初始化 / 拉取仓库”。"
+
+
+def _append_git_auth_hint(message: str) -> str:
+    lower = message.lower()
+    if "permission denied (publickey)" in lower or "publickey" in lower:
+        hint = "SSH 公钥未通过认证：点击“SSH 公钥”复制本机公钥并添加到代码托管平台账号后重试"
+        if hint not in message:
+            return f"{message}\n{hint}"
+    if "host key verification failed" in lower:
+        hint = "首次连接该主机会要求确认主机指纹；请在终端执行一次 git clone 或 ssh -T 确认后重试"
+        if hint not in message:
+            return f"{message}\n{hint}"
+    return message
+
+
 def summarize_result(payload: Any) -> tuple[bool, str]:
     """把操作结果整理成 (是否成功, 具体结论)，供桌面界面直接展示。"""
     if not isinstance(payload, dict):
@@ -100,7 +328,8 @@ def summarize_result(payload: Any) -> tuple[bool, str]:
             if not message:
                 errors = [str(e).strip() for e in (payload.get("errors") or []) if str(e).strip()]
                 message = "；".join(errors)
-        return False, message or "操作失败，未返回具体原因（详见下方结果）"
+        message = message or "操作失败，未返回具体原因（详见下方结果）"
+        return False, _append_git_auth_hint(message)
 
     errors = [str(e).strip() for e in (payload.get("errors") or []) if str(e).strip()]
     counts = payload.get("counts") if isinstance(payload.get("counts"), dict) else None

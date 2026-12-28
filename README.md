@@ -163,6 +163,7 @@ uv run --extra tray pyinstaller deploy/vault_desktop.spec --noconfirm --clean
 
 - **客户端模式**：只配置账号 / vault 仓库地址 / 本机目录 / 物化软件；**不提供模型配置与夜间整理**（保存时自动剥离），只做 bootstrap、立即同步、物化、计划任务（仅登录后 sync）、查看服务日志 / 冲突留档 / 资产审计。
 - **账号默认取当前电脑名**：账号只是本机 profile 名称（隔离 device_id、默认 vault 目录与本地观察库），不是 Git 账号或密码；多台机器可各用各的电脑名，同一个 vault 仍可同步。操作失败时界面会弹出并展示具体原因（例如目录非空、不是 Git 仓库、计划任务安装失败、物化错误），底部结果区同时保留完整明细。
+- **SSH 公钥辅助**：填写 `git@...` / `ssh://...` 仓库地址并首次保存时，程序自动检查本机 `~/.ssh`（优先 `id_ed25519`，其次 `id_ecdsa` / `id_rsa`）；没有密钥就生成 ed25519 密钥（`HARNESS_SSH_DIR` 可覆盖目录），并弹窗显示公钥和复制按钮，照提示添加到 Gitee / GitHub / GitLab 账号即可。之后可随时点「基本配置 → SSH 公钥」再次查看 / 复制；拉取仓库遇到 `Permission denied (publickey)` 时会给出中文说明并自动弹出公钥窗口。
 - **服务端模式**：额外提供夜间整理开关 / 时间（默认 `03:00`）与模型配置（OpenAI 兼容 / Anthropic，写入 `%APPDATA%\harness\llm.env`，界面不回显完整密钥，留空保存沿用已有密钥），注册登录 sync + 每日 nightly 两个计划任务。
 - 配置文件 `%APPDATA%\harness\desktop.yaml`（`HARNESS_HOME` 可覆盖）；界面按「基本配置 / 同步与计划 / 模型配置（仅服务端）/ 状态与日志」标签分区，顶部有「返回模式选择」和右上角问号说明。
 - 立即同步 / 立即夜间整理与计划任务走同一个 `service.run_once` 入口，同样写 `logs/service.log` 与 `service/last-run.json`；打包后的 exe 由计划任务以 `personal-vault.exe --run-service run ...` 无窗口运行。
