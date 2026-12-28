@@ -27,4 +27,6 @@ __all__ = [
     "service",
     "memory",
     "asset_meta",
+    "memory_graph",
+    "memory_consolidate",
 ]

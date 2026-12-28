@@ -5,10 +5,12 @@
 对应 Task 20：作为成员 AI 通信的统一 skill 入口，让 Claude Code 等 AI 软件
 可通过 MCP 调用 ask_peer / search_team_assets / list_peers / share_asset / resume_conversation。
 M4 新增 get_context：只读本机个人金库（离线，不经过 bridge，断网可用）。
+M10 新增 memory_search / memory_entity / memory_timeline / memory_remember / memory_profile：
+读写本机 vault 与 SQLite 记忆图谱侧车，同样不经过 bridge、不访问网络。
 
 设计要点：
 - MCP SDK 可选：``mcp`` 包未安装时降级为 Stub，保证模块可导入、可测试
-- 工具注册：6 个工具共享同一套 TOOL_DEFINITIONS；get_context 走本地 vault，其余走 transport_bridge
+- 工具注册：11 个工具共享同一套 TOOL_DEFINITIONS；get_context 与 5 个记忆工具走本地，其余走 transport_bridge
 - 与 CLI 共享底层：MCP Server 和 CLI 子命令调用同一套 PeerComm / async_comm 层
 """
 
@@ -98,7 +100,8 @@ class McpServer:
         """调用工具。
 
         Args:
-            name: 工具名称（ask_peer / list_peers / share_asset / search_team_assets）。
+            name: ask_peer / list_peers / share_asset / search_team_assets /
+                resume_conversation / get_context / memory_* 工具名。
             arguments: 工具参数。
 
         Returns:

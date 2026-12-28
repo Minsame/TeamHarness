@@ -19,6 +19,12 @@ category: term          # preference / profile / context / term / entity
 tags: [发布]
 aliases: [发布, 上线]    # 别名 / 常用说法，检索与注入时一起参与匹配
 related: [R010, M002]   # 关联的其他资产 ID
+status: inferred        # confirmed / inferred / candidate / deprecated
+confidence: 0.86
+scope: [coding]         # 适用范围
+valid_from: 2026-12-27
+evidence: [OBS-001]     # 证据来源
+supersedes: [M003]      # 被本条替代的旧条目
 updated_at: 2026-12-27
 source: manual
 ---
@@ -39,7 +45,13 @@ from typing import Any, Sequence
 
 import yaml
 
-from server.vault.asset_meta import merge_frontmatter, split_frontmatter, string_list
+from server.vault.asset_meta import (
+    merge_frontmatter,
+    normalize_status,
+    parse_confidence,
+    split_frontmatter,
+    string_list,
+)
 
 MEMORY_DIR_RELPATH = "harness/memory"
 MEMORY_KIND = "memory"
@@ -64,6 +76,12 @@ CATEGORY_LABELS = {
     CATEGORY_CONTEXT: "近期关注",
     CATEGORY_TERM: "常用语",
     CATEGORY_ENTITY: "描述对象",
+}
+STATUS_LABELS = {
+    "confirmed": "已确认",
+    "inferred": "推断",
+    "candidate": "候选",
+    "deprecated": "已失效",
 }
 
 # 正文摘要单行长度上限（与 resume 的规则摘要一致）
@@ -95,6 +113,14 @@ class MemoryItem:
     rel_path: str = ""
     updated_at: str = ""
     source: str = ""
+    status: str = "confirmed"
+    confidence: float | None = None
+    scope: list[str] = field(default_factory=list)
+    valid_from: str = ""
+    valid_to: str = ""
+    evidence: list[str] = field(default_factory=list)
+    supersedes: list[str] = field(default_factory=list)
+    superseded_by: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +135,15 @@ class MemoryItem:
             "rel_path": self.rel_path,
             "updated_at": self.updated_at,
             "source": self.source,
+            "status": self.status,
+            "status_label": STATUS_LABELS.get(self.status, self.status),
+            "confidence": self.confidence,
+            "scope": list(self.scope),
+            "valid_from": self.valid_from,
+            "valid_to": self.valid_to,
+            "evidence": list(self.evidence),
+            "supersedes": list(self.supersedes),
+            "superseded_by": self.superseded_by,
         }
 
 
@@ -124,6 +159,27 @@ def normalize_category(category: str | None) -> str:
             f"未知分类：{category!r}，可选：{' / '.join(CATEGORIES)}"
         )
     return value
+
+
+def _normalize_memory_status(status: str | None, *, default: str = "confirmed") -> str:
+    raw = (status or "").strip().lower()
+    if not raw:
+        return default
+    normalized = normalize_status(raw)
+    if not normalized:
+        raise MemoryError(
+            f"未知状态：{status!r}，可选：confirmed / inferred / candidate / deprecated"
+        )
+    return normalized
+
+
+def _confidence_of(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    parsed = parse_confidence(value)
+    if parsed is None:
+        raise MemoryError(f"置信度应为 0~1 之间的数字：{value!r}")
+    return parsed
 
 
 def _statement_of(body: str) -> str:
@@ -149,6 +205,7 @@ def parse_memory(text: str, *, asset_id: str = "", rel_path: str = "") -> Memory
     if not title:
         heading = _HEADING_RE.search(body)
         title = heading.group(1).strip() if heading else (asset_id or "")
+    confidence = parse_confidence(meta.get("confidence"))
     return MemoryItem(
         asset_id=asset_id,
         title=title,
@@ -161,6 +218,14 @@ def parse_memory(text: str, *, asset_id: str = "", rel_path: str = "") -> Memory
         rel_path=rel_path,
         updated_at=str(meta.get("updated_at") or ""),
         source=str(meta.get("source") or ""),
+        status=normalize_status(meta.get("status")) or "confirmed",
+        confidence=confidence,
+        scope=string_list(meta.get("scope")),
+        valid_from=str(meta.get("valid_from") or ""),
+        valid_to=str(meta.get("valid_to") or ""),
+        evidence=string_list(meta.get("evidence")),
+        supersedes=string_list(meta.get("supersedes")),
+        superseded_by=str(meta.get("superseded_by") or ""),
     )
 
 
@@ -174,17 +239,43 @@ def render_memory(
     related: Sequence[str] = (),
     updated_at: str = "",
     source: str = "manual",
+    status: str = "confirmed",
+    confidence: float | None = None,
+    scope: Sequence[str] = (),
+    valid_from: str = "",
+    valid_to: str = "",
+    evidence: Sequence[str] = (),
+    supersedes: Sequence[str] = (),
 ) -> str:
     """生成新条目的完整文件内容（frontmatter + 正文）。"""
+    normalized_status = _normalize_memory_status(status)
     meta: dict[str, Any] = {
         "title": title,
         "category": normalize_category(category),
         "tags": string_list(list(tags)),
         "aliases": string_list(list(aliases)),
         "related": string_list(list(related)),
-        "updated_at": updated_at or datetime.now().strftime("%Y-%m-%d"),
-        "source": source or "manual",
     }
+    if normalized_status != "confirmed":
+        meta["status"] = normalized_status
+    parsed_confidence = _confidence_of(confidence)
+    if parsed_confidence is not None:
+        meta["confidence"] = parsed_confidence
+    scope_items = string_list(list(scope))
+    if scope_items:
+        meta["scope"] = scope_items
+    if valid_from:
+        meta["valid_from"] = valid_from
+    if valid_to:
+        meta["valid_to"] = valid_to
+    evidence_items = string_list(list(evidence))
+    if evidence_items:
+        meta["evidence"] = evidence_items
+    supersedes_items = string_list(list(supersedes))
+    if supersedes_items:
+        meta["supersedes"] = supersedes_items
+    meta["updated_at"] = updated_at or datetime.now().strftime("%Y-%m-%d")
+    meta["source"] = source or "manual"
     head = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).rstrip("\n")
     return f"---\n{head}\n---\n{statement.strip()}\n"
 
@@ -238,6 +329,13 @@ def add_memory(
     related: Sequence[str] = (),
     source: str = "manual",
     asset_id: str = "",
+    status: str = "confirmed",
+    confidence: float | None = None,
+    scope: Sequence[str] = (),
+    valid_from: str = "",
+    valid_to: str = "",
+    evidence: Sequence[str] = (),
+    supersedes: Sequence[str] = (),
 ) -> tuple[MemoryItem, Path, bool]:
     """写入一条个人档案，返回 (条目, 路径, 是否新建)。
 
@@ -248,12 +346,16 @@ def add_memory(
     if not normalized:
         raise MemoryError("个人档案内容不能为空")
     category = normalize_category(category)
+    normalized_status = _normalize_memory_status(status)
+    parsed_confidence = _confidence_of(confidence)
     base = Path(root)
     folder = memory_dir(base)
 
     incoming = parse_memory(normalized, asset_id="")
     incoming_text = " ".join(incoming.body.split())
     for existing in list_memories(base):
+        if existing.status == "deprecated":
+            continue
         if " ".join(existing.body.split()) == incoming_text:
             return existing, base / existing.rel_path, False
 
@@ -273,6 +375,13 @@ def add_memory(
         aliases=aliases,
         related=related,
         source=source,
+        status=normalized_status,
+        confidence=parsed_confidence,
+        scope=scope,
+        valid_from=valid_from,
+        valid_to=valid_to,
+        evidence=evidence,
+        supersedes=supersedes,
     )
     folder.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8", newline="\n")
@@ -282,6 +391,107 @@ def add_memory(
         rel_path=str(target.relative_to(base)).replace("\\", "/"),
     )
     return item, target, True
+
+
+def update_memory_fields(
+    root: Path | str,
+    asset_id: str,
+    *,
+    title: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    confidence: float | None = None,
+    scope: Sequence[str] | None = None,
+    valid_from: str | None = None,
+    valid_to: str | None = None,
+    evidence_add: Sequence[str] = (),
+    supersedes_add: Sequence[str] = (),
+    tags_add: Sequence[str] = (),
+    aliases_add: Sequence[str] = (),
+    related_add: Sequence[str] = (),
+    source: str | None = None,
+    updated_at: str = "",
+    body: str | None = None,
+    superseded_by: str | None = None,
+) -> MemoryItem:
+    """原地更新一条个人档案的元数据（列表项取并集），原子写回。
+
+    参数为 None 表示不改；valid_from / valid_to / superseded_by 传空串表示删除该字段。
+    """
+    base = Path(root)
+    short_id = (asset_id or "").strip().split("/")[-1]
+    if not _ID_RE.match(short_id):
+        raise MemoryError(f"个人档案 ID 应为 {MEMORY_PREFIX} + 数字：{asset_id!r}")
+    target = memory_dir(base) / f"{short_id}.md"
+    if not target.is_file():
+        raise MemoryError(f"个人档案不存在：{short_id}")
+    text = target.read_text(encoding="utf-8")
+    meta, existing_body = split_frontmatter(text)
+    meta = dict(meta)
+
+    if title is not None and title.strip():
+        meta["title"] = title.strip()
+    if category is not None:
+        meta["category"] = normalize_category(category)
+    if status is not None:
+        meta["status"] = _normalize_memory_status(status)
+    if confidence is not None:
+        meta["confidence"] = _confidence_of(confidence)
+    if scope is not None:
+        items = string_list(list(scope))
+        if items:
+            merged_scope = string_list(meta.get("scope"))
+            for item in items:
+                if item not in merged_scope:
+                    merged_scope.append(item)
+            meta["scope"] = merged_scope
+        else:
+            meta.pop("scope", None)
+    for key, value in (("valid_from", valid_from), ("valid_to", valid_to)):
+        if value is None:
+            continue
+        cleaned = str(value).strip()
+        if cleaned:
+            meta[key] = cleaned
+        else:
+            meta.pop(key, None)
+    if superseded_by is not None:
+        cleaned = str(superseded_by).strip()
+        if cleaned:
+            meta["superseded_by"] = cleaned
+        else:
+            meta.pop("superseded_by", None)
+
+    for key, additions in (
+        ("evidence", evidence_add),
+        ("supersedes", supersedes_add),
+        ("tags", tags_add),
+        ("aliases", aliases_add),
+        ("related", related_add),
+    ):
+        merged = string_list(meta.get(key))
+        for item in string_list(list(additions)):
+            if item not in merged:
+                merged.append(item)
+        if merged:
+            meta[key] = merged
+    if source is not None and source.strip():
+        meta["source"] = source.strip()
+    meta["updated_at"] = updated_at or datetime.now().strftime("%Y-%m-%d")
+
+    final_body = existing_body.strip() if body is None else body.strip()
+    if not final_body:
+        raise MemoryError("个人档案正文不能为空")
+    head = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).rstrip("\n")
+    new_text = f"---\n{head}\n---\n{final_body}\n"
+    tmp = target.with_suffix(".md.tmp")
+    tmp.write_text(new_text, encoding="utf-8", newline="\n")
+    tmp.replace(target)
+    return parse_memory(
+        new_text,
+        asset_id=short_id,
+        rel_path=str(target.relative_to(base)).replace("\\", "/"),
+    )
 
 
 def ensure_memory_frontmatter(
@@ -310,6 +520,10 @@ def category_label(category: str) -> str:
     return CATEGORY_LABELS.get(category, category)
 
 
+def status_label(status: str) -> str:
+    return STATUS_LABELS.get(status, status)
+
+
 __all__ = [
     "CATEGORIES",
     "CATEGORY_CONTEXT",
@@ -323,6 +537,7 @@ __all__ = [
     "MEMORY_KIND",
     "MEMORY_PREFIX",
     "STATEMENT_MAX_CHARS",
+    "STATUS_LABELS",
     "MemoryError",
     "MemoryItem",
     "add_memory",
@@ -334,4 +549,6 @@ __all__ = [
     "normalize_category",
     "parse_memory",
     "render_memory",
+    "status_label",
+    "update_memory_fields",
 ]

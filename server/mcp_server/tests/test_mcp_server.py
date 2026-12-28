@@ -404,9 +404,9 @@ class TestTransportBridge:
 class TestToolDefinitions:
     """工具定义测试。"""
 
-    def test_six_tools_defined(self):
-        """6 个工具定义存在（M4 新增 get_context）。"""
-        assert len(TOOL_DEFINITIONS) == 6
+    def test_eleven_tools_defined(self):
+        """11 个工具定义存在（M4 新增 get_context，M10 新增 5 个记忆图谱工具）。"""
+        assert len(TOOL_DEFINITIONS) == 11
 
     def test_each_tool_has_required_fields(self):
         """每个工具有 name / description / inputSchema。"""
@@ -427,6 +427,11 @@ class TestToolDefinitions:
             "share_asset",
             "resume_conversation",
             "get_context",
+            "memory_search",
+            "memory_entity",
+            "memory_timeline",
+            "memory_remember",
+            "memory_profile",
         }
 
     def test_ask_peer_required_only_includes_question(self):
@@ -696,13 +701,13 @@ class TestExecuteTool:
 class TestMcpServer:
     """McpServer 主类测试。"""
 
-    def test_list_tools_returns_six_tools(self, tmp_path: Path):
-        """list_tools 返回 6 个工具（含 M4 新增的 get_context）。"""
+    def test_list_tools_returns_eleven_tools(self, tmp_path: Path):
+        """list_tools 返回 11 个工具（含 M4 get_context 与 M10 记忆图谱工具）。"""
         server = McpServer(_make_config(tmp_path))
 
         tools = server.list_tools()
 
-        assert len(tools) == 6
+        assert len(tools) == 11
         names = {t["name"] for t in tools}
         assert names == {
             "ask_peer",
@@ -711,6 +716,11 @@ class TestMcpServer:
             "share_asset",
             "resume_conversation",
             "get_context",
+            "memory_search",
+            "memory_entity",
+            "memory_timeline",
+            "memory_remember",
+            "memory_profile",
         }
 
     def test_get_context_tool_definition(self):

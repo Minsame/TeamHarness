@@ -78,7 +78,11 @@ vault/
 ├── distilled/                   # 不进仓库：服务端产物 + 待确认队列（在 .gitignore）
 │   ├── manifest.json            # 次日增量清单（指纹 + aliases + supersedes）
 │   ├── pending/                 # 模型拿不准的条目，等人确认
+│   ├── memory-consolidate/      # M10 短期观察整理报告与待确认项（本机审计）
 │   └── backup/<时间戳>/          # 被合并/覆盖前的旧文件
+├── .harness-cache/              # 不进仓库：本机派生缓存
+│   ├── injection.md             # 每轮注入快照
+│   └── memory.sqlite3           # M10 记忆图谱侧车（节点 / 边 / 观察 / 情节，可重建、损坏自动隔离）
 ├── sync-conflicts/<时间戳>/      # 不进仓库：两侧都改时对远端版本的整份留档
 └── .teamharness/{mapping.yaml,categories.yaml,vault.yaml}
 ```
@@ -100,6 +104,8 @@ vault/
 > M8 起了第四类资产：**个人档案 `M0xx`**（`harness/memory/`），放使用者的偏好（`preference`）、个人信息（`profile`）与近期关注（`context`）。它和 R/G/S 同级、走同一条扫描 / 注入 / 夜间批 / adopt / 同步链路，区别只在语义——规则是「该怎么做」，个人档案是「我是谁、我偏好什么」；`MEMORY.md` 仍是常驻的本体背景摘要。
 >
 > M9 把个人档案扩成**个人本体层**：新增 `term` 常用语（术语、缩写、口头禅、行话）与 `entity` 描述对象（人物、项目、概念、组织），并给个人档案与规则共用一套 frontmatter（`title / category / tags / aliases / related`）。两者在统一资产索引里按分类成组、相邻展示（组内个人档案在前），AI 按分类既能找规则也能看到旁边的个人信息，也能用别名 / 常用语检索到条目。
+>
+> M10 在不改变 Vault Markdown + Git 真相层的前提下增加**本机 SQLite 记忆图谱侧车**（`.harness-cache/memory.sqlite3`，可重建、不进 Git、损坏自动隔离重建），并扩展事实元数据 `status / confidence / scope / valid_from / valid_to / evidence / supersedes`：规则与个人档案统一入图，支持按主题混合检索 + 1~2 跳图扩展、实体关系网、时间线、个人画像与短期观察（TTL 14 天）。夜间整理消费观察，高置信（≥0.75）生成 `status=inferred` 的个人档案，冲突旧事实自动 `deprecated` 并保留时间线，推断关系只写图谱不改规则正文。明确不引入 Graphiti 运行时、图数据库、额外容器或独立 LLM 查询服务；真相与最终解释权仍留在 Markdown 文件。
 
 原设计里 `.trae/rules/gotchas.md` 那批 R036、R041–R050 全部是踩坑实例却挂了 R 编号，抽象规则和项目实例混在一层。这次借前缀拆分把语义对齐，不改文件内容，只改编号与归档位置。
 
@@ -245,7 +251,7 @@ vault/
 1. **项目档案 job**：输入某项目的规则 + 踩坑 + 决策 → 产出 `docs/{overview,decisions,todo}.md` 草稿。**服务端不直接 commit**，也不进数据库（理由同第 7 节）：草稿落 `distilled/projects/<项目>/dossier/`（含 `dossier.json` 带全文与指纹），客户端 `harness dossier <项目> --apply` 落地到 `projects/<项目>/docs/`。`apply` 复用物化的托管思路——只有「上次 dossier 写的、之后没被改过」的文档会被覆盖，覆盖前备份到 `distilled/backup/<时间戳>/`，用户手改或手写的文档进 `pending` 等人定（`--force` 才覆盖）。
 2. **续接简报（resume）**：`harness resume [--project P] [--since 7d|2w|YYYY-MM-DD] [--query Q] [--top-k N]` → 最近决策、未完成 TODO、按分类分组的统一资产索引（个人档案与规则同级，见 3.1 注记与 M9）。**纯本机离线**读取（第 5 节前提：注入只读本机磁盘，不校验服务端），输入是 `projects/<项目>/docs/{decisions,todo}.md` 与项目资产；有 `--query` 时用 `recall.bm25` 打分排序（标题 / 别名 / 标签 / 正文），没有查询词时按「本项目优先 → 个人档案 → 规则/踩坑/场景 → ID」稳定排序。`since` 只过滤带日期的条目，无日期条目一律保留（宁可多给，不静默吞掉一条决策）。
 3. **上下文装配（context / inject）**：`harness context` 输出完整上下文（本体背景 + 续接简报 + 统一资产索引），`harness inject` 输出受字数预算约束的**每轮注入文本**（超预算时从统一资产索引尾部裁剪并注明省略条数；个人分类分组排在自定义分类与默认规则组之前，优先保留个人档案）。`harness inject --write` 落到 `<vault>/.harness-cache/injection.md`（已在 `.gitignore`），供只支持文件注入的客户端每轮读取。
-4. **MCP `get_context`**：第 6 个 MCP 工具，只读本机金库（`HARNESS_VAULT_ROOT` 或激活账号 profile），不经过 `TransportBridge`、不访问网络，断网可注入。`bootstrap` 第 6 步的 `context.md` 快照同样带上各项目续接简报，与 MCP 读的是同一份本地数据。
+4. **MCP `get_context` 与记忆工具**：`get_context` 只读本机金库（`HARNESS_VAULT_ROOT` 或激活账号 profile），不经过 `TransportBridge`、不访问网络，断网可注入。`bootstrap` 第 6 步的 `context.md` 快照同样带上各项目续接简报，与 MCP 读的是同一份本地数据。M10 起 MCP 另提供 5 个离线记忆工具：`memory_search`（混合检索 + 1~2 跳图扩展）、`memory_entity`（实体关系网）、`memory_timeline`（节点 / 边 / 观察时间线）、`memory_remember`（写短期观察到本机侧车，不进 Git）、`memory_profile`（按主题画像）；CLI 对应 `harness memory search / entity / timeline / remember / observations / consolidate / profile` 与 `harness graph rebuild / status`。
 
 ---
 
@@ -288,6 +294,8 @@ distilled/manifest.json          下发清单：entries（合并产出的新条�
 
 数据库只在「多租户服务化」时才需要——那时才会有跨账号查询、权限、审计的诉求。个人单账号场景下，`grep` 一下 `run.json` 比建表快。
 
+> M10 补充：仍然不为金库数据引入关系库 / 真相数据库。新增的 `.harness-cache/memory.sqlite3` 是**本机派生侧车**——所有节点与边都能从 vault Markdown 全量重建（`harness graph rebuild` 幂等），删库不影响任何事实，损坏会自动隔离重建；规则与个人档案的最终真相、版本历史和冲突留档仍全部在 Git 仓库的 Markdown 文件里。短期观察（TTL 14 天）只存在本机侧车，不回写 Git；夜间整理把高置信结果写回 `harness/memory/M0xx.md` 后，下一台机器同步即可从文件重建同一视图。
+
 `asset_index` 的 `aliases` / `contributors` 仍然重要，只是它们活在清单条目里而不是表里：次日客户端靠 `aliases` 认出「这条规则吞并了我本地哪几条」。`owner` 字段保留兼容，`member × team` 在 vault 模型下恒等于「本人 × 空团队」。
 
 ---
@@ -302,6 +310,8 @@ distilled/manifest.json          下发清单：entries（合并产出的新条�
 | M3 | 夜间批：确定性预筛 + 模型判定 + 待确认队列；批次按 commit 冻结、幂等可重跑 | 同一 `as_of_commit` 重跑两次结论一致；产出能原样过一遭 `adopt` |
 | M4 | 分析与续接：项目档案 job + resume + MCP `get_context` + DSH 每轮注入接本地 | 开箱带背景，无需复述；断网可注入 |
 | M5 | 瘦身：摘 team/comm 路由、迁移脚本、重写 README/TECH_PROPOSAL | 文档与代码一致，无死代码路径 |
+| M6–M9 | 加固 / 后台服务 / 个人档案与个人本体层 / 统一资产索引 | 见第 11 节实施状态；个人单账号、独立后台、无 DSH 插件绑定 |
+| M10 | 个人记忆图谱：SQLite 侧车（节点/边/观察/情节）、事实元数据扩展、短期观察与夜间整理/画像推演、规则入图双向检索、CLI/MCP 工具 | 全量测试（每链路≥2 次、复杂与异常场景）通过、文档同步、推送到远端 main |
 
 M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧改同一文件后同步，本机内容逐字节不变、远端版本能在 `sync-conflicts/` 里找到原文，且 `sync.log` 与服务端产物不被提交进仓库。
 
@@ -345,6 +355,7 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M7 后台同步服务 | 完成 | 新增 `service.py`（约 640 行实现 + 900 行测试）；命令 `harness service run / install / uninstall / status`；Windows 计划任务（登录时 sync + 每日定时 nightly），pythonw 无控制台，日志与 last-run 落机关目录 |
 | M8 个人档案层 | 完成 | 新增 `memory.py`（个人档案 `harness/memory/M0xx.md`，偏好 / 个人信息 / 近期关注）与 `test_memory.py` 23 条；命令 `harness memory add / list`；接入 `scan_local` / nightly（`nightly-v2`）/ resume / context / inject / adopt / 同步回推 |
 | M9 个人本体层与统一索引 | 完成 | 新增 `asset_meta.py`（规则与个人档案统一 frontmatter 解析 / 并集合并）；`memory.py` 新增 `term` 常用语 / `entity` 描述对象与 `aliases / related`；resume / context / inject 改为统一资产索引（按分类分组、个人档案与同分类规则相邻、别名参与 BM25），`context` 升 `vault-context-v2`；夜间批保留并取并集元数据（`nightly-v3`）；新增 `test_ontology.py` 26 条 |
+| M10 个人记忆图谱 | 完成 | 新增 `memory_graph.py`（SQLite 侧车：节点/边/观察/情节、可重建、损坏隔离自愈、混合检索与图扩展、实体/画像/时间线、扫描+BM25 回退）与 `memory_consolidate.py`（观察整理、置信度门槛、supersede 失效、关系边、needs_review、无模型确定性模式）；`asset_meta / memory / resume` 扩展事实元数据与注入过滤；`service` 在 sync/nightly 后刷新图谱并整理观察；CLI `memory search/entity/timeline/remember/observations/consolidate/profile` 与 `graph rebuild/status`；MCP 新增 5 个离线记忆工具（总 11） |
 
 全量回归（M3 交付时）：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
 
@@ -374,6 +385,17 @@ M8 个人档案层（`server/vault/memory.py` + `harness memory`）：`server/va
 - **实测链路**：单测覆盖条目读写 / 去重 / 校验、扫描收录与清单路径、物化清单、resume 拆分与 Markdown、context payload 与 Markdown、inject 顺序与无档案兼容、夜间批完全重复合并 → `adopt` 写盘删旧文件且分类保留、模型合并无 frontmatter 仍保留分类、个人档案不与规则配对；CLI `memory add/list`（文本 / `--json` / 退出码 / 未登录报错）；端到端跨设备（A 写入 → `sync` 推送 → B 拉取可读可注入 → B 重复记录不新建 → B 新增推回 → A 拉取可见）。
 
 M9 全量回归：**3086 passed / 1 failed / 16 skipped**，唯一红仍是 M0 基线就有的 `test_dashboard_data_field_order_stable`，无新增失败。
+
+M10 全量回归：**3131 passed / 1 failed / 16 skipped**，唯一红仍是 M0 基线就有的 `test_dashboard_data_field_order_stable`，无新增失败（较 M9 新增 45 条测试：`test_memory_graph.py` 14、`test_memory_consolidate.py` 11、`test_m10_cli.py` 5、`test_m10_resume.py` 4、`test_m10_service.py` 6、`server/mcp_server/tests/test_memory_tools.py` 5）。`server/vault/tests` + `server/mcp_server/tests` 合计 **412 passed**。
+
+M10 个人记忆图谱（`memory_graph.py` / `memory_consolidate.py` / `asset_meta.py` / `memory.py` / `resume.py` / `service.py` / `cli.py` / `mcp_server/tools.py`）行为边界：
+
+- **真相层与派生层**：vault Markdown + Git 仍是唯一真相；`.harness-cache/memory.sqlite3` 只存可重建的节点 / 边 / 情节与短期观察，`rebuild_index` 全量重建幂等并保留概念节点与推断边；损坏库自动隔离 `memory.sqlite3.corrupt-<时间戳>`（重名加 `-1` 后缀）后重建，回退路径为扫描 + BM25；`scope` 同时参与过滤与检索文本，`memory profile writing` / `memory search writing` 可命中带该范围的条目（含 fallback）。
+- **元数据与过滤**：`status / confidence / scope / valid_from / valid_to / evidence / supersedes` 解析容错并进入合并 / 检索；`resume / context / inject` 排除 `deprecated`、已过期、未生效资产，索引行展示状态 / 置信度 / 范围 / 有效期；旧条目留在文件与时间线可查；`memory add` 去重跳过 `deprecated`，`scope` 更新取并集。
+- **观察与整理**：观察只进本机侧车（TTL 14 天），不进 Git；`consolidate_memories` 高置信（≥0.75）才生成 `status=inferred` 的个人档案，低置信 / 缺证据 / 非法输入 / 模型异常转 `needs_review` 或保留观察；冲突旧条目 `deprecated + valid_to + superseded_by`，新条目写 `supersedes`；模型关系只写图谱不改规则正文；无模型模式仅确定性去重且无匹配观察保持 pending，确定性更新后同步重建图谱（`graph status` 不残留 stale）；单批证据只认本批观察，避免张冠李戴；部分关系失败时对应观察优先转 `needs_review`。
+- **服务与同步**：`run_sync` 成功后自动重建图谱（失败只记 `detail.graph` 不阻断同步）；`run_nightly` 在 `adopt` 后整理观察、刷新图谱并回推，整理异常使 `ok=false` 但已落盘变更仍回推；`.harness-cache/` 与 `distilled/*/` 经 `.git/info/exclude` 本地排除（保留 `distilled/manifest.json` 可随同步下发），SQLite 侧车与整理审计不会进 Git 导致二次同步脏提交。
+- **工具与跨设备**：CLI `memory search / entity / timeline / remember / observations / consolidate / profile`、`graph rebuild / status` 与 5 个 MCP 工具（总 11）全离线；测试覆盖每链路至少两轮（含 CLI 行为与 MCP 离线调用）、损坏库自愈、图谱不可用回退、模型失败保留观察、跨设备 A→B→A 同步后图谱与检索一致，并另做真实 CLI 子进程冒烟。
+- **测试判定说明**：`scan_local` 对非 UTF-8 文件按既有约定跳过（不崩溃、不影响其余资产）；`resume` 对损坏 YAML frontmatter 按无元数据兜底；日期边界以 `date.today()` 相对计算，`valid_to == today` 仍有效、`valid_from == today` 已生效。
 
 M9 个人本体层与统一索引（`asset_meta.py` / `memory.py` / `resume.py` / `context.py` / `nightly.py`）：`server/vault` 313 条 + `server/mcp_server` 54 条 = **367 条全绿**，其中新增 `test_ontology.py` 26 条、`test_memory.py` 23 条。
 

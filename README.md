@@ -11,6 +11,7 @@ TeamHarness 现在是一个**个人金库（vault）**：你在不同编码软�
 - **服务端只读快照、不回写仓库**：夜间批把建议写到 `distilled/`，客户端 `harness adopt` 合入。
 - **四类资产**：抽象规则 `R`、踩坑实例 `G`、可回测场景 `S`、个人档案 `M`（偏好 `preference` / 个人信息 `profile` / 近期关注 `context` / 常用语 `term` / 描述对象 `entity`）；踩坑必须配场景，才能作为回归用例。
 - **个人档案与规则同级**：`harness/memory/M0xx.md` 和规则走同一条链路——扫描、注入、夜间批去重合并、`adopt` 合入、回推同步；两者共用一套 frontmatter 元数据（`title / category / tags / aliases / related`），在统一资产索引里按分类成组、相邻展示，AI 可按分类双向查找；`MEMORY.md` 保留为简短的本体背景摘要。
+- **记忆图谱与事实演化（M10）**：vault 仍是唯一真相（Markdown + Git），本机 `.harness-cache/memory.sqlite3` SQLite 侧车由 vault 派生、可随时重建；frontmatter 增加 `status / confidence / scope / valid_from / valid_to / evidence / supersedes`，支持短期观察（TTL 14 天）在夜间整理成带置信度的推断档案，冲突旧事实自动失效并保留时间线；提供离线检索、实体关系网、时间线、个人画像与观察写入工具。
 - **不存对话原文**：只保留从对话里提炼出的规则、决策、待办与档案。
 
 ## 快速开始（客户端）
@@ -48,8 +49,16 @@ harness status
 | `harness context` | 完整上下文（本体背景 + 续接简报 + 统一资产索引，离线） |
 | `harness inject` | 输出每轮注入文本（受字数预算约束）；`--write` 写到 `.harness-cache/injection.md` |
 | `harness dossier <项目>` | 生成项目档案草稿到 `distilled/`，`--apply` 才落地到 `projects/<项目>/docs/` |
-| `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --json`；内容完全重复时不新建 |
-| `harness memory list` | 列出个人档案（含标签 / 别名 / 关联），`--category` 过滤，`--json` 输出结构化结果 |
+| `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --scope / --status confirmed\|inferred\|candidate\|deprecated / --confidence / --valid-from / --valid-to / --evidence / --supersedes / --json`；内容完全重复时不新建（已失效条目除外） |
+| `harness memory list` | 列出个人档案（含状态 / 范围 / 标签 / 别名 / 关联），`--category` 过滤，`--json` 输出结构化结果 |
+| `harness memory search [查询]` | 混合检索当前有效资产（BM25 + 1~2 跳图谱扩展）：`--kind / --project / --entity / --scope / --as-of / --depth / --limit / --include-inactive / --json` |
+| `harness memory entity <名称>` | 查实体（ID / 标题 / 别名）的信息与关系网：`--depth / --limit / --as-of / --include-inactive / --json` |
+| `harness memory timeline <名称>` | 查看节点有效期、关系边与相关观察的时间线：`--limit / --json` |
+| `harness memory remember <观察>` | 写一条短期观察（只进本机 `.harness-cache/memory.sqlite3`，不进 Git）：`--category / --scope / --evidence / --source / --occurred-at / --json` |
+| `harness memory observations` | 列出短期观察：`--status pending\|needs_review\|consolidated\|discarded / --include-expired / --limit / --json` |
+| `harness memory consolidate` | 把待整理观察整理为长期记忆与关系边：`--no-llm`（确定性去重）/ `--dry-run` / `--limit / --json` |
+| `harness memory profile [主题]` | 查看个人画像（按主题取偏好 / 信息 / 两跳相关规则）：`--as-of / --include-candidate / --limit / --json` |
+| `harness graph rebuild` / `harness graph status` | 从 vault 全量重建 SQLite 记忆图谱 / 查看图谱状态（`--json`） |
 | `harness service` | 独立后台同步服务（Windows 计划任务）：`install / uninstall / status / run`，不依赖任何编码软件 |
 
 ### 个人档案与个人本体（偏好 / 常用语 / 描述对象）
@@ -71,6 +80,35 @@ harness memory list --category term --json
 - 夜间批只在同一类资产内部判重（个人档案不与规则互相配对）；模型合并只产出正文，落盘前自动把左右两条的 `category / tags / aliases / related` 保留并取并集（提示词 `nightly-v3`）。
 - 跨项目 / 提到顶层的个人档案升维仍走人工确认（`pending/`），自动合并只做同级同类去重精简。
 
+### 记忆图谱、短期观察与夜间整理（M10）
+
+在不改变「Vault Markdown + Git 是真相层」的前提下，本机增加一个派生 SQLite 记忆图谱侧车，用于把规则库与个人档案连成可检索、可追溯的关系网：
+
+```bash
+# 对话中实时记一条观察（只进本机侧车，不进 Git）
+harness memory remember "用户偏好简洁中文输出" --category preference --scope writing
+harness memory observations
+
+# 夜间整理（或接入 harness service run --mode nightly 自动执行）
+harness memory consolidate --dry-run --json
+harness memory consolidate --no-llm       # 无模型时只做确定性去重；有模型时调模型做升维/推演
+
+# 按主题查记忆、实体关系网、时间线与个人画像
+harness memory search "中文输出" --scope writing --depth 2 --json
+harness memory entity "九峰" --depth 2 --json
+harness memory timeline M001 --json
+harness memory profile coding --json
+harness graph status --json
+```
+
+- **真相层与派生层分离**：`harness/memory/M0xx.md`、规则 / 踩坑 / 场景与 `MEMORY.md` 仍是可读可改可合并的 Git 资产；`.harness-cache/memory.sqlite3` 只存节点、边、观察（observations）、情节（episodes）与重建元信息，可随时 `harness graph rebuild` 从 vault 全量重建（幂等）。数据库损坏时自动隔离为 `memory.sqlite3.corrupt-<时间戳>` 并重建；图谱不可用时检索 / 实体 / 画像自动回退到扫描 + BM25。
+- **事实元数据扩展**：frontmatter 在既有 `title / category / tags / aliases / related` 上增加 `status`（`confirmed` / `inferred` / `candidate` / `deprecated`，缺省 `confirmed`）、`confidence`（0~1）、`scope`（适用范围列表）、`valid_from / valid_to`（YYYY-MM-DD）、`evidence`（观察 / 来源 ID）、`supersedes`（被替代资产 ID）；个人档案 `memory add` 支持对应参数。`scope` 多次更新取并集，已 `deprecated` 的条目不再参与新建去重，允许以新条目重新激活。
+- **注入过滤**：`resume / context / inject` 只输出当前有效资产（排除 `status=deprecated`、`valid_to` 已过、`valid_from` 未到），索引行在非默认状态 / 有置信度 / 有范围 / 有过期时间时追加 `状态：推断 0.86；范围：coding；有效期至：…`；旧条目仍留在文件中，可通过 `memory timeline` / `memory search --include-inactive` 追溯。
+- **短期观察**：`memory remember` / MCP `memory_remember` 写入本机侧车，默认 TTL 14 天，分类沿用 `preference / profile / context / term / entity`；不进 Git、不跨设备同步，未整理的观察过期后不再进入整理批次。
+- **夜间整理**：`harness service run --mode nightly` 在拉取 → 夜间批 → `adopt` 之后执行 `consolidate_memories`：有模型时把 pending 观察按 schema 整理为创建 / 更新 / 替代 / 关系 / 丢弃；置信度 ≥ 0.75 才落盘为 `harness/memory/M0xx.md`（`status=inferred`），低置信、缺证据、schema 异常等进入 `needs_review` 并保留观察；无模型时只做确定性去重（无匹配观察保持 pending，不误标待确认）。冲突时旧条目标 `deprecated` + `valid_to` + `superseded_by`，新条目写 `supersedes`；推断关系边只写图谱，不改规则正文。整理报告落 `distilled/memory-consolidate/{last,pending}.json`（本机审计，不进 Git）。
+- **同步联动**：`sync` 成功后自动重建图谱，`nightly` 在整理后再重建并回推；`.harness-cache/` 与 `distilled/*/` 由 `.git/info/exclude` 本地排除，但 `distilled/manifest.json` 仍随同步下发（`distilled/` 整体在默认 `.gitignore` 中不入库）。
+- **MCP 工具**：`server/mcp_server` 现暴露 11 个工具：原有 `get_context` 与 5 个停用的团队工具，加上 5 个离线记忆工具 `memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`（均只读写本机 vault / 侧车，不访问网络）。
+
 ### 后台同步服务（Windows）
 
 后台服务只操作 vault 这个 Git 仓库，不针对某个编码软件做适配；规则提炼、升维、去重都在服务端夜间批里做：
@@ -85,7 +123,7 @@ harness service uninstall --mode sync                                     # 删�
 
 - 计划任务用与当前解释器同目录的 `pythonw.exe` 启动（不弹控制台窗口），也可用 `python -m server.vault.service run ...` 等价调用。
 - 结果写入 `%APPDATA%\harness\logs\service.log` 与 `%APPDATA%\harness\service\last-run.json`（`HARNESS_HOME` 可覆盖）。
-- `--mode sync`：本机提交 → 拉取裁决 → 推送；`--mode nightly`：拉取 → 夜间批 → 合入清单 → 回推，`--env-file` 读入模型配置。
+- `--mode sync`：本机提交 → 拉取裁决 → 推送 → 成功后重建本机记忆图谱；`--mode nightly`：拉取 → 夜间批 → 合入清单 → 整理短期观察为个人记忆 → 重建图谱 → 回推，`--env-file` 读入模型配置；整理失败会让本次结果 `ok=false` 并在消息与详情中说明原因，但已落盘变更仍会回推。
 - 本地没有配置远端时不报错：同步任务如实记录原因，夜间批照常分析并跳过回推。
 
 ### 旧仓库迁移
@@ -104,7 +142,7 @@ harness migrate D:/old-teamharness --account alice
 
 1. **物化**：`harness bootstrap` / `harness materialize` 把 vault 的 `harness/` 写到 `coding_adapters` 探测到的记忆目录（规则为源，软件目录里的是副本，不反向修改）。
 2. **每轮注入（离线）**：`harness inject` 输出「本体背景 → 最近决策与未完成 TODO → 统一资产索引（个人档案与规则同级、按分类分组）」，默认 4000 字符预算；`harness inject --write` 原子写入 `<vault>/.harness-cache/injection.md`，供只支持文件注入的客户端读取。
-3. **MCP 工具 `get_context`**：`server/mcp_server` 暴露 6 个工具，其中 `get_context` 只读本机 vault（不访问网络），返回本体背景、续接简报与统一资产索引（含 `index` 分组字段，保留 `rule_index` / `memory_index` 兼容字段）；其余 5 个（`ask_peer` / `list_peers` / `share_asset` / `search_team_assets` / `resume_conversation`）属于已停用的团队链路，保留代码但服务端默认不再注册对应路由。DSH 接入配置见 `deploy/dsh-teamharness.cordis.yml`。
+3. **MCP 工具**：`server/mcp_server` 暴露 11 个工具。`get_context` 与 5 个记忆工具（`memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`）只读 / 只写本机 vault 与 SQLite 侧车（不访问网络），`get_context` 返回本体背景、续接简报与统一资产索引（含 `index` 分组字段，保留 `rule_index` / `memory_index` 兼容字段）；记忆工具分别在需要时按主题检索、查实体关系网、查时间线、写短期观察、看个人画像。其余 5 个（`ask_peer` / `list_peers` / `share_asset` / `search_team_assets` / `resume_conversation`）属于已停用的团队链路，保留代码但服务端默认不再注册对应路由。DSH 接入配置见 `deploy/dsh-teamharness.cordis.yml`。
 
 ## 部署服务端（家里常开的机器）
 
@@ -165,7 +203,8 @@ harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/�
 │   ├── sync.yaml                # 可选：upload: false 关闭该项目出站同步
 │   └── INDEX.md
 ├── secret/                      # 显式密钥目录，永不进仓库
-├── distilled/                   # 服务端分析产物与备份（不入库）
+├── distilled/                   # 服务端分析产物与备份（默认 .gitignore 排除；manifest.json 可在未忽略的仓库同步下发）
+├── .harness-cache/              # 本机派生缓存：injection.md、memory.sqlite3 图谱侧车（不入库）
 └── .teamharness/vault.yaml      # vault 版本与归属账号
 ```
 
@@ -189,8 +228,8 @@ TeamHarness/
 │   │   ├── cli.py  paths.py  profile.py  layout.py  git_ops.py
 │   │   ├── materialize.py  bootstrap.py  sync.py  manifest.py
 │   │   ├── nightly.py  resume.py  context.py  dossier.py  migrate.py
-│   │   ├── service.py  memory.py
-│   ├── mcp_server/              # MCP Server（6 工具，get_context 只读本机）
+│   │   ├── service.py  memory.py  memory_graph.py  memory_consolidate.py
+│   ├── mcp_server/              # MCP Server（11 工具：get_context + 5 记忆工具 + 5 旧团队工具）
 │   ├── binding/  assets/  governance/  recall/  distill_personal/
 │   ├── comm/  team/  async_comm/  transport/   # 旧团队链路（默认不注册路由）
 │   ├── coding_adapters/         # 本机编码软件探测与记忆目录路径

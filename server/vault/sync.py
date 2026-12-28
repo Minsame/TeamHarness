@@ -626,8 +626,10 @@ def _ensure_local_exclude(base: Path) -> None:
     """把本机产物写进 `.git/info/exclude`。
 
     用 info/exclude 而不是仓库根的 .gitignore：后者是仓库资产、会跟着同步走，
-    改它等于改用户文件；而这里列的两样东西纯属本机——冲突留档是审计材料、
-    同步日志是运行记录，都不该传播给对方机器。
+    改它等于改用户文件；而这里列的东西纯属本机——冲突留档是审计材料、
+    同步日志是运行记录，都不该传播给对方机器；派生缓存与 distilled 下的
+    审计/备份/草稿子目录也一并兜底，但保留 distilled/manifest.json 可同步，
+    因为它是夜间批计划、另一台机器需要拉取。
 
     漏了这一步的后果很实际：`git add -A` 会把它们顺手带进提交，
     另一台机器同步时就凭空多出几个「远端改动」。
@@ -644,7 +646,12 @@ def _ensure_local_exclude(base: Path) -> None:
     exclude = info_dir / "exclude"
 
     existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
-    patterns = [f"{CONFLICT_DIRNAME}/", SYNC_LOG_RELPATH]
+    patterns = [
+        f"{CONFLICT_DIRNAME}/",
+        SYNC_LOG_RELPATH,
+        ".harness-cache/",
+        "distilled/*/",
+    ]
     missing = [p for p in patterns if p not in existing]
     if not missing:
         return

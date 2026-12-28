@@ -176,6 +176,13 @@ class RuleRef:
     tags: list[str] = field(default_factory=list)
     aliases: list[str] = field(default_factory=list)
     related: list[str] = field(default_factory=list)
+    status: str = "confirmed"
+    confidence: float | None = None
+    scope: list[str] = field(default_factory=list)
+    valid_from: str = ""
+    valid_to: str = ""
+    evidence: list[str] = field(default_factory=list)
+    supersedes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -193,6 +200,14 @@ class RuleRef:
             "tags": list(self.tags),
             "aliases": list(self.aliases),
             "related": list(self.related),
+            "status": self.status,
+            "status_label": memory.STATUS_LABELS.get(self.status, self.status),
+            "confidence": self.confidence,
+            "scope": list(self.scope),
+            "valid_from": self.valid_from,
+            "valid_to": self.valid_to,
+            "evidence": list(self.evidence),
+            "supersedes": list(self.supersedes),
         }
 
 
@@ -302,6 +317,20 @@ def render_index_line(item: dict[str, Any], *, show_group: bool = True) -> str:
     if statement and statement != title:
         line += f"：{statement}"
     extras: list[str] = []
+    status = str(item.get("status") or "confirmed")
+    confidence = item.get("confidence")
+    if status != "confirmed" or confidence is not None:
+        status_text = memory.STATUS_LABELS.get(status, status)
+        if confidence is not None:
+            try:
+                status_text += f" {float(confidence):.2f}"
+            except (TypeError, ValueError):
+                pass
+        extras.append("状态：" + status_text)
+    if item.get("scope"):
+        extras.append("范围：" + "、".join(str(scope) for scope in item["scope"]))
+    if item.get("valid_to"):
+        extras.append("有效期至：" + str(item["valid_to"]))
     if item.get("tags"):
         extras.append("标签：" + "、".join(str(tag_item) for tag_item in item["tags"]))
     if item.get("aliases"):
@@ -462,6 +491,26 @@ class _Candidate:
     tags: list[str]
     aliases: list[str]
     related: list[str]
+    status: str = "confirmed"
+    confidence: float | None = None
+    scope: list[str] = field(default_factory=list)
+    valid_from: str = ""
+    valid_to: str = ""
+    evidence: list[str] = field(default_factory=list)
+    supersedes: list[str] = field(default_factory=list)
+
+
+def _is_current_asset(fields: dict[str, Any], today: str) -> bool:
+    """未失效且已生效的资产才进入当前注入索引；旧条目仍保留在文件里可查时间线。"""
+    if fields.get("status") == "deprecated":
+        return False
+    valid_to = str(fields.get("valid_to") or "")
+    if valid_to and valid_to < today:
+        return False
+    valid_from = str(fields.get("valid_from") or "")
+    if valid_from and valid_from > today:
+        return False
+    return True
 
 
 def _rank_rules(
@@ -480,6 +529,7 @@ def _rank_rules(
     （个人档案与规则各自独立取 top-k，互不挤占名额）。
     """
     assets = scan_local(root)
+    today = date.today().isoformat()
     candidates: list[_Candidate] = []
     for key, asset in assets.items():
         if kinds is not None and asset.kind not in kinds:
@@ -488,6 +538,8 @@ def _rank_rules(
             continue
         text = _read_text(asset.path)
         fields = meta_fields(text)
+        if not _is_current_asset(fields, today):
+            continue
         _meta, body = split_frontmatter(text)
         title = fields["title"] or asset.asset_id
         candidates.append(
@@ -501,6 +553,13 @@ def _rank_rules(
                 tags=fields["tags"],
                 aliases=fields["aliases"],
                 related=fields["related"],
+                status=fields["status"] or "confirmed",
+                confidence=fields["confidence"],
+                scope=fields["scope"],
+                valid_from=fields["valid_from"],
+                valid_to=fields["valid_to"],
+                evidence=fields["evidence"],
+                supersedes=fields["supersedes"],
             )
         )
 
@@ -545,6 +604,13 @@ def _rank_rules(
                 tags=candidate.tags,
                 aliases=candidate.aliases,
                 related=candidate.related,
+                status=candidate.status,
+                confidence=candidate.confidence,
+                scope=candidate.scope,
+                valid_from=candidate.valid_from,
+                valid_to=candidate.valid_to,
+                evidence=candidate.evidence,
+                supersedes=candidate.supersedes,
             )
         )
     return refs

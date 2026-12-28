@@ -22,6 +22,8 @@ from typing import Any, Sequence
 
 from server.vault.bootstrap import default_local_root
 from server.vault.manifest import MANIFEST_RELPATH, adopt, load_manifest
+from server.vault.memory_consolidate import consolidate_memories
+from server.vault.memory_graph import rebuild_index
 from server.vault.nightly import run_batch
 from server.vault.paths import app_home
 from server.vault.profile import get_active_account, load_profile
@@ -233,12 +235,24 @@ def run_sync(
         )
 
     message = result.message or ("同步完成" if result.ok else "同步未完成")
+    detail: dict[str, Any] = {"root": str(root), "sync": result.to_dict()}
+    if result.ok:
+        detail["graph"] = _refresh_graph(root)
     return ServiceResult(
         ok=result.ok,
         mode=MODE_SYNC,
         message=message,
-        detail={"root": str(root), "sync": result.to_dict()},
+        detail=detail,
     )
+
+
+def _refresh_graph(root: Path) -> dict[str, Any]:
+    """同步/合入后重建派生图谱；失败只记录，不阻断 Git 同步。"""
+    try:
+        return rebuild_index(root)
+    except Exception as exc:  # noqa: BLE001 - 派生索引失败不能掩盖同步结果
+        _append_log(f"[graph] rebuild_failed {exc}")
+        return {"rebuilt": False, "ok": False, "error": str(exc)}
 
 
 def _is_no_remote(message: str) -> bool:
@@ -293,17 +307,20 @@ def run_nightly(
             detail=detail,
         )
 
+    adopted = None
     if manifest is None:
         detail["adopt"] = None
-        return ServiceResult(
-            ok=True,
-            mode=MODE_NIGHTLY,
-            message="夜间批完成，无下发清单",
-            detail=detail,
-        )
+    else:
+        adopted = adopt(root, manifest)
+        detail["adopt"] = adopted.to_dict()
 
-    adopted = adopt(root, manifest)
-    detail["adopt"] = adopted.to_dict()
+    try:
+        consolidation = consolidate_memories(root, llm=llm, write=True, now=now)
+    except Exception as exc:  # noqa: BLE001 - 整理失败要可见，但不让 traceback 丢给后台
+        _append_log(f"[memory_consolidate] failed {exc}")
+        consolidation = {"ok": False, "status": "error", "errors": [str(exc)]}
+    detail["memory_consolidation"] = consolidation
+    detail["graph"] = _refresh_graph(root)
 
     post = sync(root, remote=remote)
     detail["push"] = post.to_dict()
@@ -315,11 +332,22 @@ def run_nightly(
         push_text = "回推失败：" + post.message
     push_ok = post.ok or _is_no_remote(post.message)
 
-    ok = adopted.ok and push_ok
-    message = (
-        f"夜间批完成：新增 {len(adopted.added)}，替换 {len(adopted.replaced)}，"
-        f"待确认 {len(adopted.pending)}，跳过 {len(adopted.skipped)}；{push_text}"
-    )
+    adopted_ok = adopted.ok if adopted is not None else True
+    consolidation_ok = bool(consolidation.get("ok", True))
+    ok = adopted_ok and push_ok and consolidation_ok
+    if adopted is None:
+        message = f"夜间批完成，无下发清单；{push_text}"
+    else:
+        message = (
+            f"夜间批完成：新增 {len(adopted.added)}，替换 {len(adopted.replaced)}，"
+            f"待确认 {len(adopted.pending)}，跳过 {len(adopted.skipped)}；{push_text}"
+        )
+    if consolidation.get("status") not in ("empty", ""):
+        message += (
+            f"；记忆整理：新建 {len(consolidation.get('created', []))}，"
+            f"更新 {len(consolidation.get('updated', []))}，"
+            f"待确认 {len(consolidation.get('pending', []))}"
+        )
     return ServiceResult(ok=ok, mode=MODE_NIGHTLY, message=message, detail=detail)
 
 

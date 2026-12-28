@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from server.vault import memory, service
+from server.vault import memory, memory_consolidate, memory_graph, service
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -714,6 +714,13 @@ def _cmd_memory_add(args: argparse.Namespace) -> int:
             aliases=_split_csv(args.aliases),
             related=_split_csv(args.related),
             source=args.source,
+            status=getattr(args, "status", "confirmed"),
+            confidence=getattr(args, "confidence", None),
+            scope=_split_csv(getattr(args, "scope", "")),
+            valid_from=getattr(args, "valid_from", ""),
+            valid_to=getattr(args, "valid_to", ""),
+            evidence=_split_csv(getattr(args, "evidence", "")),
+            supersedes=_split_csv(getattr(args, "supersedes", "")),
         )
     except memory.MemoryError as exc:
         print(str(exc), file=sys.stderr)
@@ -775,9 +782,333 @@ def _cmd_memory_list(args: argparse.Namespace) -> int:
             extras.append("别名：" + "、".join(item.aliases))
         if item.related:
             extras.append("关联：" + "、".join(item.related))
+        if item.status != "confirmed" or item.confidence is not None:
+            status_text = memory.status_label(item.status)
+            if item.confidence is not None:
+                status_text += f" {item.confidence:.2f}"
+            extras.append("状态：" + status_text)
+        if item.scope:
+            extras.append("范围：" + "、".join(item.scope))
+        if item.valid_to:
+            extras.append("有效期至：" + item.valid_to)
         meta = f"（{'；'.join(extras)}）" if extras else ""
         label = memory.category_label(item.category) if item.category else "未分类"
         print(f"- [{label}] {item.asset_id} {item.title}{statement}{meta}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 记忆图谱 / 短期观察 / 夜间整理
+# ---------------------------------------------------------------------------
+
+
+def _cmd_graph_rebuild(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        report = memory_graph.rebuild_index(root)
+    except memory_graph.GraphError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(f"记忆图谱已重建：{report['db_path']}")
+    print(
+        f"  扫描资产 {report['assets_scanned']} 条，节点 {report['nodes']} 个，"
+        f"关系 {report['edges']} 条"
+    )
+    print(f"  保留概念节点 {report['preserved_concepts']} 个，推断关系 {report['preserved_inferred_edges']} 条")
+    return 0
+
+
+def _cmd_graph_status(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    status = memory_graph.graph_status(root)
+    if args.json:
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0 if status.get("ok") else 1
+    if not status.get("exists"):
+        print("记忆图谱尚未建立（执行 harness graph rebuild 或任意查询会自动建立）")
+        return 0
+    if not status.get("ok"):
+        print(f"记忆图谱异常：{status.get('error', '')}", file=sys.stderr)
+        return 1
+    print(f"记忆图谱：{status['db_path']}")
+    print(
+        f"  节点 {status.get('nodes', 0)} 个，关系 {status.get('edges', 0)} 条，"
+        f"证据片段 {status.get('episodes', 0)} 条"
+    )
+    print(f"  节点分布：{status.get('nodes_by_kind', {})}")
+    print(f"  观察分布：{status.get('observations', {})}")
+    print(f"  是否过期：{'是（下次查询会自动重建）' if status.get('stale') else '否'}")
+    return 0
+
+
+def _print_graph_hit(item: dict, *, index: int = 0) -> None:
+    kind = str(item.get("kind") or "")
+    label = str(item.get("category_label") or "") or kind
+    prefix = f"{index}. " if index else "- "
+    title = item.get("title") or item.get("id")
+    summary = str(item.get("summary") or "")
+    extras: list[str] = []
+    status = str(item.get("status") or "confirmed")
+    confidence = item.get("confidence")
+    if status != "confirmed" or confidence is not None:
+        status_text = memory.status_label(status)
+        if confidence is not None:
+            status_text += f" {float(confidence):.2f}"
+        extras.append("状态：" + status_text)
+    if item.get("scope"):
+        extras.append("范围：" + "、".join(item["scope"]))
+    if item.get("valid_to"):
+        extras.append("有效期至：" + item["valid_to"])
+    if item.get("aliases"):
+        extras.append("别名：" + "、".join(item["aliases"]))
+    if item.get("evidence"):
+        extras.append("证据：" + "、".join(item["evidence"]))
+    if item.get("score"):
+        extras.append(f"相关度：{item['score']}")
+    meta = f"（{'；'.join(extras)}）" if extras else ""
+    print(f"{prefix}[{label}·{kind}] {item.get('id')} {title}：{summary}{meta}")
+    if item.get("rel_path"):
+        print(f"   路径：{item['rel_path']}")
+    for neighbor in item.get("neighbors") or []:
+        direction = "→" if neighbor.get("direction") == "out" else "←"
+        print(
+            f"   关系 {neighbor.get('relation')} {direction} "
+            f"{neighbor.get('node_id')} {neighbor.get('title')}"
+            f"（{neighbor.get('source')}，置信度 {neighbor.get('confidence')}）"
+        )
+
+
+def _cmd_memory_search(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    result = memory_graph.search_memory(
+        root,
+        args.query or "",
+        kinds=_split_csv(args.kind) or None,
+        project=args.project,
+        entity=args.entity,
+        scope=args.scope,
+        as_of=args.as_of,
+        include_inactive=args.include_inactive,
+        limit=args.limit,
+        depth=args.depth,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if result.get("warning"):
+        print(f"提示：{result['warning']}", file=sys.stderr)
+    hits = result.get("hits") or []
+    if not hits:
+        print("没有匹配结果")
+        return 0
+    for index, item in enumerate(hits, 1):
+        _print_graph_hit(item, index=index)
+    return 0
+
+
+def _cmd_memory_entity(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        result = memory_graph.entity_lookup(
+            root,
+            args.name,
+            as_of=args.as_of,
+            include_inactive=args.include_inactive,
+            depth=args.depth,
+            limit=args.limit,
+            kinds=_split_csv(args.kind) or None,
+        )
+    except memory_graph.GraphError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if result.get("warning"):
+        print(f"提示：{result['warning']}", file=sys.stderr)
+    if not result.get("found"):
+        print(f"未找到实体：{args.name}")
+        return 0
+    print(f"实体：{args.name}")
+    for node in result.get("nodes") or []:
+        _print_graph_hit(node)
+    edges = result.get("edges") or []
+    if edges:
+        print("关系：")
+        for edge in edges:
+            print(
+                f"  - {edge['src_title']} --{edge['rel']}--> {edge['dst_title']}"
+                f"（{edge['source']}，置信度 {edge['confidence']}）"
+            )
+    return 0
+
+
+def _cmd_memory_timeline(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        result = memory_graph.timeline(root, args.name, limit=args.limit)
+    except memory_graph.GraphError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    events = result.get("events") or []
+    if not events:
+        print(f"没有找到与 {args.name} 相关的时间线记录")
+        return 0
+    for event in events:
+        date_text = event.get("date") or "（无日期）"
+        kind = event.get("type")
+        if kind == "node":
+            print(
+                f"- {date_text} [节点·{event.get('kind')}] {event.get('id')} "
+                f"{event.get('title')}（{memory.status_label(event.get('status', ''))}）"
+            )
+        elif kind == "edge":
+            print(
+                f"- {date_text} [关系] {event.get('src_title')} --{event.get('relation')}--> "
+                f"{event.get('dst_title')}（{event.get('source')}，置信度 {event.get('confidence')}）"
+            )
+        else:
+            print(
+                f"- {date_text} [观察] {event.get('id')} {event.get('text')}（{event.get('status')}）"
+            )
+    return 0
+
+
+def _cmd_memory_remember(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        category = memory.normalize_category(args.category)
+        observation = memory_graph.add_observation(
+            root,
+            args.text,
+            category=category,
+            scope=_split_csv(args.scope),
+            source=args.source,
+            evidence=_split_csv(args.evidence),
+            occurred_at=args.occurred_at,
+        )
+    except (memory.MemoryError, memory_graph.GraphError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(observation, ensure_ascii=False, indent=2))
+        return 0
+    print(f"已记录短期观察：{observation['id']}（{memory.category_label(observation['category'])}）")
+    print(f"  内容：{observation['text']}")
+    print(f"  过期时间：{observation['expires_at']}")
+    return 0
+
+
+def _cmd_memory_observations(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    items = memory_graph.list_observations(
+        root,
+        status=args.status,
+        include_expired=args.include_expired,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps({"items": items, "total": len(items)}, ensure_ascii=False, indent=2))
+        return 0
+    if not items:
+        print("暂无短期观察")
+        return 0
+    for obs in items:
+        print(
+            f"- [{obs['status']}·{memory.category_label(obs['category'])}] {obs['id']} "
+            f"{obs['text']}（{obs['occurred_at']}）"
+        )
+    return 0
+
+
+def _cmd_memory_consolidate(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    llm: object | None = None
+    note = ""
+    if not args.no_llm:
+        llm, note = _try_build_llm()
+    report = memory_consolidate.consolidate_memories(
+        root,
+        llm=llm,
+        write=not args.dry_run,
+        max_observations=args.limit,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok", True) else 1
+    if note and report.get("needs_llm"):
+        print(f"说明：{note}")
+    prefix = "[预演] " if args.dry_run else ""
+    print(f"{prefix}记忆整理（{report.get('status', '')}）：处理 {report.get('observations', 0)} 条观察")
+    if report.get("status") == "empty":
+        print("  没有待整理的短期观察")
+        return 0
+    if args.dry_run:
+        planned = report.get("planned") or []
+        print(f"  模型计划项 {len(planned)} 条（预演未落盘）")
+        for item in planned:
+            print(f"  - {item.get('action')}（置信度 {item.get('confidence')}）{item.get('statement') or item.get('reason')}")
+        return 0
+    print(
+        f"  新建 {len(report.get('created', []))}，更新 {len(report.get('updated', []))}，"
+        f"替代 {len(report.get('superseded', []))}，关系 {len(report.get('relations', []))} 条，"
+        f"丢弃 {len(report.get('discarded', []))}，待确认 {len(report.get('pending', []))}"
+    )
+    if report.get("needs_llm"):
+        print(f"  未配模型，仍需模型处理的观察：{len(report['needs_llm'])} 条")
+    for error in report.get("errors") or []:
+        print(f"  错误：{error}", file=sys.stderr)
+    return 0 if report.get("ok", True) else 1
+
+
+def _cmd_memory_profile(args: argparse.Namespace) -> int:
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    result = memory_graph.profile_view(
+        root,
+        args.topic or "",
+        as_of=args.as_of,
+        include_candidate=args.include_candidate,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if result.get("warning"):
+        print(f"提示：{result['warning']}", file=sys.stderr)
+    counts = result.get("counts") or {}
+    print(f"个人画像（{result.get('topic') or '全部'}）：{counts.get('total', 0)} 条")
+    print(f"  分类：{counts.get('by_category', {})}；状态：{counts.get('by_status', {})}")
+    for item in result.get("items") or []:
+        _print_graph_hit(item)
+    related_rules = result.get("related_rules") or []
+    if related_rules:
+        print("相关规则：")
+        for item in related_rules:
+            _print_graph_hit(item)
     return 0
 
 
@@ -1021,6 +1352,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_mem_add.add_argument("--tags", default="", help="标签，逗号分隔")
     p_mem_add.add_argument("--aliases", default="", help="别名 / 常用说法，逗号分隔")
     p_mem_add.add_argument("--related", default="", help="关联的其他资产 ID（如 R010,M002），逗号分隔")
+    p_mem_add.add_argument("--scope", default="", help="适用范围，逗号分隔（如 coding,project:demo）")
+    p_mem_add.add_argument(
+        "--status",
+        choices=["confirmed", "inferred", "candidate", "deprecated"],
+        default="confirmed",
+        help="事实状态，缺省 confirmed",
+    )
+    p_mem_add.add_argument("--confidence", type=float, default=None, help="置信度 0~1（可选）")
+    p_mem_add.add_argument("--valid-from", default="", help="生效日期 YYYY-MM-DD（可选）")
+    p_mem_add.add_argument("--valid-to", default="", help="失效日期 YYYY-MM-DD（可选）")
+    p_mem_add.add_argument("--evidence", default="", help="证据来源 ID，逗号分隔（可选）")
+    p_mem_add.add_argument("--supersedes", default="", help="被本条替代的资产 ID，逗号分隔")
     p_mem_add.add_argument("--source", default="manual", help="来源标记，缺省 manual")
     p_mem_add.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
     p_mem_add.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
@@ -1033,6 +1376,100 @@ def build_parser() -> argparse.ArgumentParser:
     p_mem_list.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_mem_list.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_mem_list.set_defaults(func=_cmd_memory_list)
+
+    p_mem_search = mem.add_parser("search", help="混合检索个人档案 / 规则 / 概念（BM25 + 图谱扩展）")
+    p_mem_search.add_argument("query", nargs="?", default="", help="查询词（可省略以列出当前有效节点）")
+    p_mem_search.add_argument("--kind", default="", help="限定类型，逗号分隔：memory,rule,gotcha,scenario,concept")
+    p_mem_search.add_argument("--project", default="", help="限定项目（包含全局资产）")
+    p_mem_search.add_argument("--entity", default="", help="以实体名作为检索起点")
+    p_mem_search.add_argument("--scope", default="", help="限定适用范围（如 coding / communication）")
+    p_mem_search.add_argument("--as-of", default="", help="按日期快照检索 YYYY-MM-DD")
+    p_mem_search.add_argument("--depth", type=int, default=1, help="图扩展跳数 0~2")
+    p_mem_search.add_argument("--limit", type=int, default=10, help="返回条数上限")
+    p_mem_search.add_argument("--include-inactive", action="store_true", help="包含已失效 / 未来生效条目")
+    p_mem_search.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_search.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_search.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_search.set_defaults(func=_cmd_memory_search)
+
+    p_mem_entity = mem.add_parser("entity", help="查一个实体的信息与关系网")
+    p_mem_entity.add_argument("name", help="实体名 / 别名 / 资产 ID")
+    p_mem_entity.add_argument("--kind", default="", help="限定返回类型，逗号分隔")
+    p_mem_entity.add_argument("--as-of", default="", help="按日期快照查询 YYYY-MM-DD")
+    p_mem_entity.add_argument("--depth", type=int, default=1, help="关系扩展跳数")
+    p_mem_entity.add_argument("--limit", type=int, default=20, help="返回条数上限")
+    p_mem_entity.add_argument("--include-inactive", action="store_true", help="包含已失效条目")
+    p_mem_entity.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_entity.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_entity.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_entity.set_defaults(func=_cmd_memory_entity)
+
+    p_mem_timeline = mem.add_parser("timeline", help="查看实体的节点 / 关系 / 观察时间线")
+    p_mem_timeline.add_argument("name", help="实体名 / 别名 / 资产 ID")
+    p_mem_timeline.add_argument("--limit", type=int, default=50, help="返回事件上限")
+    p_mem_timeline.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_timeline.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_timeline.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_timeline.set_defaults(func=_cmd_memory_timeline)
+
+    p_mem_remember = mem.add_parser("remember", help="写入一条短期观察（只进本机侧车，不进 Git）")
+    p_mem_remember.add_argument("text", help="观察内容")
+    p_mem_remember.add_argument(
+        "--category",
+        choices=list(memory.CATEGORIES),
+        default=memory.CATEGORY_PREFERENCE,
+        help="观察分类",
+    )
+    p_mem_remember.add_argument("--scope", default="", help="适用范围，逗号分隔")
+    p_mem_remember.add_argument("--evidence", default="", help="证据来源，逗号分隔")
+    p_mem_remember.add_argument("--source", default="model", help="来源标记")
+    p_mem_remember.add_argument("--occurred-at", default="", help="发生时间 ISO 格式（测试 / 导入用）")
+    p_mem_remember.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_remember.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_remember.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_remember.set_defaults(func=_cmd_memory_remember)
+
+    p_mem_obs = mem.add_parser("observations", help="列出短期观察")
+    p_mem_obs.add_argument("--status", default="pending", help="pending / needs_review / consolidated / discarded（空串为全部）")
+    p_mem_obs.add_argument("--include-expired", action="store_true", help="包含已过期观察")
+    p_mem_obs.add_argument("--limit", type=int, default=200, help="返回条数上限")
+    p_mem_obs.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_obs.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_obs.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_obs.set_defaults(func=_cmd_memory_observations)
+
+    p_mem_cons = mem.add_parser("consolidate", help="把短期观察整理为个人记忆与关系边")
+    p_mem_cons.add_argument("--no-llm", action="store_true", help="不调模型，只做确定性去重")
+    p_mem_cons.add_argument("--dry-run", action="store_true", help="只让模型给出计划，不写 vault 与侧车")
+    p_mem_cons.add_argument("--limit", type=int, default=memory_consolidate.MAX_OBSERVATIONS, help="单批观察上限")
+    p_mem_cons.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_cons.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_cons.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_cons.set_defaults(func=_cmd_memory_consolidate)
+
+    p_mem_profile = mem.add_parser("profile", help="查看个人画像（按主题取偏好 / 信息 / 关系）")
+    p_mem_profile.add_argument("topic", nargs="?", default="", help="主题 / 实体名（可选）")
+    p_mem_profile.add_argument("--as-of", default="", help="按日期快照查询 YYYY-MM-DD")
+    p_mem_profile.add_argument("--include-candidate", action="store_true", help="包含候选状态条目")
+    p_mem_profile.add_argument("--limit", type=int, default=30, help="返回条数上限")
+    p_mem_profile.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_mem_profile.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_mem_profile.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_mem_profile.set_defaults(func=_cmd_memory_profile)
+
+    p_graph = sub.add_parser("graph", help="记忆图谱侧车（SQLite 派生索引，可重建）")
+    graph = p_graph.add_subparsers(dest="graph_command", required=True)
+    p_graph_rebuild = graph.add_parser("rebuild", help="从 vault 全量重建记忆图谱")
+    p_graph_rebuild.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_graph_rebuild.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_graph_rebuild.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_graph_rebuild.set_defaults(func=_cmd_graph_rebuild)
+
+    p_graph_status = graph.add_parser("status", help="查看记忆图谱状态")
+    p_graph_status.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_graph_status.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_graph_status.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_graph_status.set_defaults(func=_cmd_graph_status)
 
     p_migrate = sub.add_parser(
         "migrate",

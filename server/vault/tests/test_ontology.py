@@ -91,6 +91,13 @@ def test_meta_fields_falls_back_to_first_h1() -> None:
         "tags": [],
         "aliases": [],
         "related": [],
+        "status": "",
+        "confidence": None,
+        "scope": [],
+        "valid_from": "",
+        "valid_to": "",
+        "evidence": [],
+        "supersedes": [],
     }
 
     fields = asset_meta.meta_fields(
