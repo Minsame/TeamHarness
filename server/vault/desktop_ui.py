@@ -58,6 +58,7 @@ class DesktopApp:
         self.root.geometry("920x680")
         self.root.minsize(760, 560)
         self._busy = False
+        self._action_buttons: list[ttk.Button] = []
         self._container = ttk.Frame(self.root, padding=12)
         self._container.pack(fill="both", expand=True)
         if config is None:
@@ -66,6 +67,7 @@ class DesktopApp:
             self._show_main()
 
     def _clear(self) -> None:
+        self._action_buttons = []
         for child in self._container.winfo_children():
             child.destroy()
 
@@ -158,6 +160,21 @@ class DesktopApp:
         self.notebook.add(frame, text=title)
         return frame
 
+    def _action_button(
+        self, parent: tk.Widget, text: str, command: Callable[[], None]
+    ) -> ttk.Button:
+        button = ttk.Button(parent, text=text, command=command)
+        self._action_buttons.append(button)
+        return button
+
+    def _set_actions_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for button in self._action_buttons:
+            try:
+                button.configure(state=state)
+            except tk.TclError:
+                pass
+
     def _field(self, parent: ttk.Frame, row: int, label: str, value: str) -> tk.StringVar:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=5)
         var = tk.StringVar(value=value)
@@ -175,14 +192,14 @@ class DesktopApp:
         self.softwares_var = self._field(frame, 4, "物化软件（逗号分隔，留空自动探测）", ",".join(cfg.softwares))
         buttons = ttk.Frame(frame)
         buttons.grid(row=5, column=0, columnspan=2, sticky="w", pady=(16, 0))
-        self.save_button = ttk.Button(buttons, text="保存配置", command=self._on_save)
+        self.save_button = self._action_button(buttons, "保存配置", self._on_save)
         self.save_button.pack(side="left")
-        self.ssh_button = ttk.Button(buttons, text="SSH 公钥", command=self._on_show_ssh_key)
+        self.ssh_button = self._action_button(buttons, "SSH 公钥", self._on_show_ssh_key)
         self.ssh_button.pack(side="left", padx=(8, 0))
         _Tooltip(self.ssh_button, "查看或生成本机 SSH 公钥，复制后添加到代码托管平台账号")
-        self.bootstrap_button = ttk.Button(buttons, text="初始化 / 拉取仓库", command=self._on_bootstrap)
+        self.bootstrap_button = self._action_button(buttons, "初始化 / 拉取仓库", self._on_bootstrap)
         self.bootstrap_button.pack(side="left", padx=8)
-        self.materialize_button = ttk.Button(buttons, text="物化到本机", command=self._on_materialize)
+        self.materialize_button = self._action_button(buttons, "物化到本机", self._on_materialize)
         self.materialize_button.pack(side="left")
 
     def _build_schedule_tab(self) -> None:
@@ -203,12 +220,12 @@ class DesktopApp:
 
         buttons = ttk.Frame(frame)
         buttons.pack(anchor="w", pady=(16, 0))
-        ttk.Button(buttons, text="保存配置", command=self._on_save).pack(side="left")
-        ttk.Button(buttons, text="立即同步", command=self._on_sync).pack(side="left", padx=8)
-        ttk.Button(buttons, text="安装计划任务", command=self._on_install_schedule).pack(side="left")
-        ttk.Button(buttons, text="卸载计划任务", command=self._on_uninstall_schedule).pack(side="left", padx=8)
+        self._action_button(buttons, "保存配置", self._on_save).pack(side="left")
+        self._action_button(buttons, "立即同步", self._on_sync).pack(side="left", padx=8)
+        self._action_button(buttons, "安装计划任务", self._on_install_schedule).pack(side="left")
+        self._action_button(buttons, "卸载计划任务", self._on_uninstall_schedule).pack(side="left", padx=8)
         if cfg.mode == desktop.MODE_SERVER:
-            ttk.Button(buttons, text="立即夜间整理", command=self._on_nightly).pack(side="left")
+            self._action_button(buttons, "立即夜间整理", self._on_nightly).pack(side="left")
 
     def _build_model_tab(self) -> None:
         frame = self._add_tab("模型配置")
@@ -230,7 +247,7 @@ class DesktopApp:
             row=2, column=1, sticky="ew", pady=5, padx=(10, 0)
         )
         self.model_var = self._field(frame, 3, "LLM_MODEL", values.get("LLM_MODEL", ""))
-        ttk.Button(frame, text="保存模型配置", command=self._on_save_model).grid(
+        self._action_button(frame, "保存模型配置", self._on_save_model).grid(
             row=4, column=0, columnspan=2, sticky="w", pady=(16, 0)
         )
 
@@ -337,8 +354,13 @@ class DesktopApp:
             return
         win = tk.Toplevel(self.root)
         win.title("SSH 公钥")
-        win.geometry("720x320")
+        width, height = 720, 320
+        self.root.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - width) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
         win.transient(self.root)
+        win.bind("<Escape>", lambda _event: win.destroy())
         ttk.Label(
             win,
             text=desktop.ssh_add_instruction(url),
@@ -414,6 +436,7 @@ class DesktopApp:
             messagebox.showinfo("请稍候", "当前有任务正在执行")
             return
         self._busy = True
+        self._set_actions_enabled(False)
         self._append_result(f"{label}：执行中…")
         results: queue.Queue[tuple[str, Any]] = queue.Queue()
 
@@ -437,6 +460,7 @@ class DesktopApp:
                 self.root.after(100, poll)
                 return
             self._busy = False
+            self._set_actions_enabled(True)
             self._finish_task(kind, label, payload)
             self.root.after(30, self._refresh_status)
 
@@ -511,6 +535,12 @@ class DesktopApp:
             f"仓库就绪：{'是' if snapshot.get('vault_ready') else '否'}",
             f"资产：{snapshot.get('vault_summary', {}).get('harness_total', 0)} 条",
         ]
+        if desktop.is_ssh_url(str(snapshot.get("vault_url") or "")):
+            ssh = snapshot.get("ssh_key") or {}
+            if ssh.get("exists"):
+                overview.append(f"SSH 公钥：已就绪（{ssh.get('public_key_path', '')}）")
+            else:
+                overview.append("SSH 公钥：未生成（保存配置或点击“SSH 公钥”生成）")
         if config_error:
             overview.append(f"配置读取失败：{config_error}")
         last = snapshot.get("last_run")

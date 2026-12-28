@@ -43,6 +43,25 @@ def has_git() -> bool:
     return git_executable() is not None
 
 
+def git_env() -> dict[str, str]:
+    """给 git 子进程准备非交互环境，避免后台任务卡在账号/主机指纹提示。"""
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GCM_INTERACTIVE", "never")
+    if not env.get("GIT_SSH_COMMAND"):
+        ssh = shutil.which("ssh")
+        if not ssh and os.name == "nt":
+            candidate = Path(r"C:\Windows\System32\OpenSSH\ssh.exe")
+            if candidate.is_file():
+                ssh = str(candidate)
+        if ssh:
+            exe = ssh.replace("\\", "/")
+            if " " in exe:
+                exe = f'"{exe}"'
+            env["GIT_SSH_COMMAND"] = f"{exe} -o StrictHostKeyChecking=accept-new"
+    return env
+
+
 def run_git(
     args: list[str],
     *,
@@ -66,14 +85,21 @@ def run_git(
     if exe is None:
         raise FileNotFoundError("未找到 git 可执行文件，请先安装 Git 并加入 PATH")
 
-    completed = subprocess.run(
-        [exe, *args],
-        cwd=str(cwd) if cwd is not None else None,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        creationflags=_CREATE_NO_WINDOW,
-    )
+    try:
+        completed = subprocess.run(
+            [exe, *args],
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=git_env(),
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        message = f"git 操作超时（超过 {timeout} 秒），请检查网络或远端地址"
+        if check:
+            raise GitCommandError(args, 124, message) from None
+        return subprocess.CompletedProcess([exe, *args], 124, "", message)
     if check and completed.returncode != 0:
         raise GitCommandError(args, completed.returncode, completed.stderr)
     return completed
@@ -245,7 +271,13 @@ def is_dirty(path: Path | str) -> bool:
     return bool(worktree_changes(path))
 
 
-def fetch(path: Path | str, *, remote: str = "origin", timeout: int = 300) -> bool:
+def fetch(
+    path: Path | str,
+    *,
+    remote: str = "origin",
+    timeout: int = 300,
+    error_out: list[str] | None = None,
+) -> bool:
     """拉取远端引用，不合并。
 
     `--prune` 让远端已删除的分支同步消失，避免 manifest 指向不存在的 ref。
@@ -254,6 +286,8 @@ def fetch(path: Path | str, *, remote: str = "origin", timeout: int = 300) -> bo
     if not is_repo(path):
         return False
     completed = run_git(["fetch", "--prune", remote], cwd=path, timeout=timeout)
+    if completed.returncode != 0 and error_out is not None:
+        error_out.append((completed.stderr or completed.stdout or "").strip())
     return completed.returncode == 0
 
 
@@ -390,6 +424,7 @@ def push(
     branch: str = "",
     set_upstream: bool = False,
     timeout: int = 600,
+    error_out: list[str] | None = None,
 ) -> bool:
     """推送到远端；分支未指定时用当前分支。
 
@@ -406,6 +441,8 @@ def push(
         args.append("-u")
     args.extend([remote, target_branch])
     completed = run_git(args, cwd=path, timeout=timeout)
+    if completed.returncode != 0 and error_out is not None:
+        error_out.append((completed.stderr or completed.stdout or "").strip())
     return completed.returncode == 0
 
 
@@ -430,6 +467,7 @@ __all__ = [
     "current_branch",
     "ensure_identity",
     "fetch",
+    "git_env",
     "git_executable",
     "has_git",
     "has_remote",

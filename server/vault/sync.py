@@ -154,6 +154,43 @@ def _write_text(target: Path, content: str) -> None:
         handle.write(content)
 
 
+def _git_error_detail(errors: list[str]) -> str:
+    """把 git stderr 压成适合展示给用户的一行原因。"""
+    if not errors:
+        return ""
+    lines = [line.strip() for line in errors[-1].splitlines() if line.strip()]
+    if not lines:
+        return ""
+    # 首行通常是 fatal / Permission denied 关键原因，尾部是补充说明
+    if len(lines) <= 3:
+        parts = lines
+    else:
+        parts = [lines[0], *lines[-2:]]
+    return "；".join(parts)[:300]
+
+
+def _with_git_error(prefix: str, err: str) -> str:
+    return f"{prefix}：{err}" if err else prefix
+
+
+def _push_with_error(
+    base: Path,
+    *,
+    remote: str,
+    branch: str = "",
+    set_upstream: bool = False,
+) -> tuple[bool, str]:
+    errors: list[str] = []
+    pushed = git_ops.push(
+        base,
+        remote=remote,
+        branch=branch,
+        set_upstream=set_upstream,
+        error_out=errors,
+    )
+    return pushed, _git_error_detail(errors)
+
+
 def build_plan(
     root: Path | str,
     *,
@@ -179,8 +216,12 @@ def build_plan(
         return plan
     plan.has_remote = True
 
-    if not git_ops.fetch(base, remote=remote, timeout=timeout):
-        plan.reason = "fetch 失败（网络不通或远端不可达），本次跳过远端比对"
+    fetch_errors: list[str] = []
+    if not git_ops.fetch(base, remote=remote, timeout=timeout, error_out=fetch_errors):
+        detail = _git_error_detail(fetch_errors)
+        plan.reason = _with_git_error(
+            "fetch 失败（网络不通或远端不可达），本次跳过远端比对", detail
+        )
         return plan
 
     plan.local_sha = git_ops.head_sha(base)
@@ -419,11 +460,15 @@ def sync(
             result.ok = True
             result.message = "远端为空但未启用推送"
             return result
-        pushed = git_ops.push(base, remote=remote, branch=branch_name, set_upstream=True)
+        pushed, push_err = _push_with_error(
+            base, remote=remote, branch=branch_name, set_upstream=True
+        )
         result.pushed = pushed
-        result.steps.append(SyncStep("推送", pushed, "已推送到空远端" if pushed else "推送失败"))
+        result.steps.append(
+            SyncStep("推送", pushed, "已推送到空远端" if pushed else _with_git_error("推送失败", push_err))
+        )
         result.ok = pushed
-        result.message = "已推送" if pushed else "推送失败"
+        result.message = "已推送" if pushed else _with_git_error("推送失败", push_err)
         _write_sync_log(base, f"{_timestamp()} push-empty ok={pushed}")
         return result
 
@@ -478,13 +523,24 @@ def sync(
             f"archived={archived_count}",
         )
         if push_enabled:
-            pushed = git_ops.push(base, remote=remote, branch=branch_name)
+            pushed, push_err = _push_with_error(base, remote=remote, branch=branch_name)
             result.pushed = pushed
-            result.steps.append(SyncStep("推送", pushed, "已推送（含合并提交）" if pushed else "推送失败"))
+            result.steps.append(
+                SyncStep(
+                    "推送",
+                    pushed,
+                    "已推送（含合并提交）" if pushed else _with_git_error("推送失败", push_err),
+                )
+            )
             result.ok = pushed
+            result.message = (
+                "已完成：保留本机版本，远端版本留档"
+                if pushed
+                else _with_git_error("合并历史成功但推送失败", push_err)
+            )
         else:
             result.ok = True
-        result.message = "已完成：保留本机版本，远端版本留档"
+            result.message = "已完成：保留本机版本，远端版本留档"
         return result
 
     # --- 第 7 步：只在本地领先 → 直接推 ---
@@ -499,11 +555,13 @@ def sync(
             result.ok = True
             result.message = "仅本地领先，未推送"
             return result
-        pushed = git_ops.push(base, remote=remote, branch=branch_name)
+        pushed, push_err = _push_with_error(base, remote=remote, branch=branch_name)
         result.pushed = pushed
-        result.steps.append(SyncStep("推送", pushed, "已推送" if pushed else "推送失败"))
+        result.steps.append(
+            SyncStep("推送", pushed, "已推送" if pushed else _with_git_error("推送失败", push_err))
+        )
         result.ok = pushed
-        result.message = "已推送" if pushed else "推送失败"
+        result.message = "已推送" if pushed else _with_git_error("推送失败", push_err)
         _write_sync_log(base, f"{conflict_ts} push-only ok={pushed}")
         return result
 
@@ -604,11 +662,15 @@ def sync(
         )
 
     if push_enabled:
-        pushed = git_ops.push(base, remote=remote, branch=branch_name)
+        pushed, push_err = _push_with_error(base, remote=remote, branch=branch_name)
         result.pushed = pushed
-        result.steps.append(SyncStep("推送", pushed, "已推送" if pushed else "推送失败"))
+        result.steps.append(
+            SyncStep("推送", pushed, "已推送" if pushed else _with_git_error("推送失败", push_err))
+        )
         result.ok = pushed
-        result.message = "同步完成" if pushed else "合入成功但推送失败"
+        result.message = (
+            "同步完成" if pushed else _with_git_error("合入成功但推送失败", push_err)
+        )
     else:
         result.ok = True
         result.message = "已合入远端改动（未推送）"

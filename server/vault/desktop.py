@@ -723,6 +723,7 @@ def status_snapshot(
             if cfg and cfg.mode == MODE_CLIENT and mode == service.MODE_NIGHTLY:
                 continue
             tasks[mode] = service.query_task(mode).to_dict()
+    ssh_info = ssh_public_key_info()
     return {
         "mode": cfg.mode if cfg else "",
         "mode_label": MODE_LABELS.get(cfg.mode, "") if cfg else "",
@@ -732,6 +733,10 @@ def status_snapshot(
         "local_root": str(root) if root else "",
         "vault_ready": root_exists,
         "device_id": profile.device_id if profile else "",
+        "ssh_key": {
+            "exists": bool(ssh_info.get("exists")),
+            "public_key_path": ssh_info.get("public_key_path", ""),
+        },
         "vault_summary": {
             "harness_total": summary.get("harness_total", 0),
             "rules_total": summary.get("rules_total", 0),

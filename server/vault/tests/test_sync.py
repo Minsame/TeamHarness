@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -386,3 +387,57 @@ def test_plan_fetch_failure_reports_reason(remote_repo: Path, tmp_path: Path) ->
 
     assert plan.can_proceed is False
     assert "fetch 失败" in plan.reason
+    assert "missing.git" in plan.reason
+
+
+def test_git_env_noninteractive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    monkeypatch.delenv("GCM_INTERACTIVE", raising=False)
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+
+    env = git_ops.git_env()
+
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GCM_INTERACTIVE"] == "never"
+    assert env.get("GIT_SSH_COMMAND", "").endswith("StrictHostKeyChecking=accept-new") or (
+        env.get("GIT_SSH_COMMAND", "") == ""
+    )
+    if "GIT_SSH_COMMAND" in env:
+        assert "-o StrictHostKeyChecking=accept-new" in env["GIT_SSH_COMMAND"]
+
+
+def test_sync_push_failure_message_includes_git_detail(
+    remote_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    machine = make_clone(remote_repo, tmp_path / "m-push", name="dev-p")
+    seed_commit(machine, {"a.md": "local\n"}, message="seed")
+
+    def fake_push(path, *, remote="origin", branch="", set_upstream=False, timeout=600, error_out=None):
+        if error_out is not None:
+            error_out.append("fatal: remote rejected; Permission denied (publickey)")
+        return False
+
+    monkeypatch.setattr(git_ops, "push", fake_push)
+    result = sync(machine)
+
+    assert result.ok is False
+    assert "推送失败" in result.message
+    assert "remote rejected" in result.message
+    assert "Permission denied (publickey)" in result.message
+
+
+def test_run_git_timeout_reports_clear_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def fake_run(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, 5)
+
+    monkeypatch.setattr(git_ops, "git_executable", lambda: "git")
+    monkeypatch.setattr(git_ops.subprocess, "run", fake_run)
+
+    completed = git_ops.run_git(["fetch", "origin"], cwd=tmp_path, timeout=5)
+    assert completed.returncode == 124
+    assert "超时" in completed.stderr
+    assert "5 秒" in completed.stderr
+
+    with pytest.raises(git_ops.GitCommandError) as excinfo:
+        git_ops.run_git(["fetch", "origin"], cwd=tmp_path, check=True, timeout=5)
+    assert "超时" in str(excinfo.value)

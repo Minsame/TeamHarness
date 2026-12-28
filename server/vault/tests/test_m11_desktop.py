@@ -395,7 +395,7 @@ def test_desktop_is_ready_and_vault_root_helpers(app_home: Path, vault_root: Pat
 
 
 def test_ssh_key_helpers_generation_and_auth_hint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ssh_home = tmp_path / "ssh"
     monkeypatch.setenv("HARNESS_SSH_DIR", str(ssh_home))
@@ -419,6 +419,9 @@ def test_ssh_key_helpers_generation_and_auth_hint(
     assert existing["public_key"] == "ssh-ed25519 AAAATESTKEY user@pc"
     assert existing["public_key_path"] == str(pub_file)
     assert "已有 SSH 公钥" in existing["message"]
+    snapshot = desktop.status_snapshot(query_tasks=False)
+    assert snapshot["ssh_key"]["exists"] is True
+    assert snapshot["ssh_key"]["public_key_path"] == str(pub_file)
 
     # 无密钥时调用 ssh-keygen 生成（用假实现避免依赖本机工具）
     gen_dir = tmp_path / "ssh-gen"
@@ -655,5 +658,21 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         ]
         assert any("AAAAGUIOUTKEY" in text for text in texts)
         dialogs[-1].destroy()
+
+        # 首次填入 SSH 仓库地址保存时主动弹出公钥窗口
+        opened: list[str] = []
+        monkeypatch.setattr(
+            app, "_show_ssh_key_dialog", lambda info=None, url="": opened.append(url)
+        )
+        app.vault_url_var.set("git@gitee.com:minsame/th_-rep.git")
+        app._on_save()
+        assert opened and "gitee.com" in opened[-1]
+
+        # 执行后台任务期间动作按钮禁用，结束后恢复
+        assert app._action_buttons
+        app._set_actions_enabled(False)
+        assert all(str(button.cget("state")) == "disabled" for button in app._action_buttons)
+        app._set_actions_enabled(True)
+        assert all(str(button.cget("state")) == "normal" for button in app._action_buttons)
     finally:
         root.destroy()
