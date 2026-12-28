@@ -341,6 +341,41 @@ def test_desktop_headless_status_and_conflicts_logs(
     assert snapshot2["vault_ready"] is True
 
 
+def test_desktop_default_account_and_result_summary() -> None:
+    assert desktop.default_account().strip() != ""
+    original = desktop.socket.gethostname
+    try:
+        desktop.socket.gethostname = lambda: "  My-PC  "
+        assert desktop.default_account() == "My-PC"
+        desktop.socket.gethostname = lambda: ""
+        assert desktop.default_account().strip() != ""
+    finally:
+        desktop.socket.gethostname = original
+
+    ok, message = desktop.summarize_result({"ok": False, "message": "不是 Git 仓库：C:/v"})
+    assert ok is False and "不是 Git 仓库" in message
+
+    ok, message = desktop.summarize_result(
+        {"ok": False, "steps": [{"name": "workspace", "ok": False, "detail": "目录非空且不是 Git 仓库"}]}
+    )
+    assert ok is False and "workspace" in message and "目录非空" in message
+
+    ok, message = desktop.summarize_result(
+        {"ok": False, "tasks": [{"ok": False, "task_name": "HarnessVaultSync", "message": "schtasks 失败"}]}
+    )
+    assert ok is False and "HarnessVaultSync" in message and "schtasks 失败" in message
+
+    ok, message = desktop.summarize_result({"ok": False, "tasks": []})
+    assert ok is False and "没有可执行的任务" in message
+
+    ok, message = desktop.summarize_result({"ok": True, "message": "已推送"})
+    assert ok is True and message == "已推送"
+    ok, message = desktop.summarize_result({"errors": ["目标目录无权限"], "counts": {}})
+    assert ok is False and "无权限" in message
+    ok, message = desktop.summarize_result({"errors": [], "counts": {"copied": 3, "skipped": 1, "conflict": 1, "error": 0}})
+    assert ok is True and "已复制 3" in message and "冲突 1" in message
+
+
 def test_desktop_is_ready_and_vault_root_helpers(app_home: Path, vault_root: Path) -> None:
     vault_root.mkdir(parents=True, exist_ok=True)
     cfg = desktop.save_config(_client_config(local_root=str(vault_root)))
@@ -446,14 +481,21 @@ def test_desktop_bootstrap_asset_sync_and_materialize_flow(
 # ---------------------------------------------------------------------------
 
 
-def test_desktop_gui_tabs_back_entry_and_mode_switch(app_home: Path) -> None:
+def test_desktop_gui_tabs_back_entry_and_mode_switch(
+    app_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tk = pytest.importorskip("tkinter")
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001 - 无显示环境跳过
         pytest.skip(f"当前环境无法创建 Tk 窗口：{exc}")
     root.withdraw()
+    from server.vault import desktop_ui
     from server.vault.desktop_ui import DesktopApp
+
+    errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(desktop_ui.messagebox, "showerror", lambda title, msg: errors.append((title, str(msg))))
+    default_name = desktop.default_account()
 
     try:
         # 首次启动：模式选择页
@@ -472,6 +514,7 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(app_home: Path) -> None:
         tab_titles = [app.notebook.tab(i, "text") for i in range(app.notebook.index("end"))]
         assert tab_titles == ["基本配置", "同步与计划", "状态与日志"]
         assert "模型配置" not in tab_titles
+        assert app.account_var.get() == default_name
         top = app._container.winfo_children()[0]
         top_buttons = [
             child.cget("text") for child in top.winfo_children()
@@ -492,8 +535,20 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(app_home: Path) -> None:
         app._choose_mode()
         server_titles = [app.notebook.tab(i, "text") for i in range(app.notebook.index("end"))]
         assert server_titles == ["基本配置", "同步与计划", "模型配置", "状态与日志"]
-        assert app.account_var.get() == ""
+        assert app.account_var.get() == default_name
         app.notebook.select(2)
         assert app.notebook.tab(app.notebook.select(), "text") == "模型配置"
+
+        # 失败结果要显示具体原因（不是只显示“完成”或空错误）
+        app._finish_task("ok", "立即同步", {"ok": False, "message": "不是 Git 仓库：C:/vault"})
+        assert errors and "立即同步失败" == errors[-1][0]
+        assert "不是 Git 仓库：C:/vault" in errors[-1][1]
+        result_text = app.result_box.get("1.0", "end")
+        assert "立即同步：失败" in result_text and "不是 Git 仓库：C:/vault" in result_text
+
+        # 异常也要带异常类型和具体文本
+        app._finish_task("err", "物化到本机", ("DesktopError: vault 目录不存在：C:/x", "trace"))
+        assert errors[-1][0] == "物化到本机失败"
+        assert "vault 目录不存在" in errors[-1][1]
     finally:
         root.destroy()

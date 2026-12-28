@@ -6,6 +6,7 @@ import json
 import queue
 import threading
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any, Callable
@@ -97,6 +98,8 @@ class DesktopApp:
             return
         base = self.config or desktop.DesktopConfig()
         base.mode = mode
+        if not base.account.strip():
+            base.account = desktop.default_account()
         if mode == desktop.MODE_SERVER:
             if not base.nightly_at:
                 base.nightly_at = service.DEFAULT_NIGHTLY_AT
@@ -132,7 +135,8 @@ class DesktopApp:
         _Tooltip(
             help_label,
             "客户端只负责同步、物化到本机 coding 工具和查看状态；"
-            "服务端还负责模型配置与每日夜间整理。配置保存在本机用户目录。",
+            "服务端还负责模型配置与每日夜间整理。账号是本机档案标识（默认取电脑名），"
+            "不是 Git 账号或密码。配置保存在本机用户目录。",
         )
 
         self.notebook = ttk.Notebook(self._container)
@@ -325,6 +329,20 @@ class DesktopApp:
         self.result_box.see("end")
         self.result_box.configure(state="disabled")
 
+    def _finish_task(self, kind: str, label: str, payload: Any) -> None:
+        if kind == "ok":
+            ok, summary = desktop.summarize_result(payload)
+            status = "成功" if ok else "失败"
+            self._append_result(
+                f"{label}：{status}\n{summary}\n\n明细：\n{self._format_result(payload)}"
+            )
+            if not ok:
+                messagebox.showerror(f"{label}失败", summary)
+            return
+        message, trace = payload
+        self._append_result(f"{label}：失败\n{message}\n\n{trace}")
+        messagebox.showerror(f"{label}失败", str(message))
+
     def _run_async(self, label: str, fn: Callable[[], Any]) -> None:
         if self._busy:
             messagebox.showinfo("请稍候", "当前有任务正在执行")
@@ -337,7 +355,12 @@ class DesktopApp:
             try:
                 results.put(("ok", fn()))
             except Exception as exc:  # noqa: BLE001 - 界面要把错误显示出来
-                results.put(("err", str(exc)))
+                detail = str(exc).strip()
+                if not detail:
+                    detail = type(exc).__name__
+                elif not isinstance(exc, desktop.DesktopError):
+                    detail = f"{type(exc).__name__}: {detail}"
+                results.put(("err", (detail, traceback.format_exc())))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -348,11 +371,8 @@ class DesktopApp:
                 self.root.after(100, poll)
                 return
             self._busy = False
-            if kind == "ok":
-                self._append_result(f"{label}：完成\n{self._format_result(payload)}")
-            else:
-                self._append_result(f"{label}：失败\n{payload}")
-                messagebox.showerror(label, str(payload))
+            self._finish_task(kind, label, payload)
+            self.root.after(30, self._refresh_status)
 
         self.root.after(100, poll)
 
@@ -373,7 +393,6 @@ class DesktopApp:
             "初始化 / 拉取仓库",
             lambda: desktop.bootstrap_from_config(cfg),
         )
-        self._after_task_refresh()
 
     def _on_materialize(self) -> None:
         cfg = self._save_config_internal()
@@ -386,18 +405,15 @@ class DesktopApp:
         if cfg is None:
             return
         self._run_async("立即同步", lambda: desktop.sync_now(cfg))
-        self._after_task_refresh()
 
     def _on_install_schedule(self) -> None:
         cfg = self._save_config_internal()
         if cfg is None:
             return
         self._run_async("安装计划任务", lambda: desktop.install_schedules(cfg))
-        self._after_task_refresh()
 
     def _on_uninstall_schedule(self) -> None:
         self._run_async("卸载计划任务", lambda: desktop.uninstall_schedules())
-        self._after_task_refresh()
 
     def _on_nightly(self) -> None:
         cfg = self._save_config_internal()
@@ -405,19 +421,18 @@ class DesktopApp:
             return
         self._run_async("立即夜间整理", lambda: desktop.nightly_now(cfg))
 
-    def _after_task_refresh(self) -> None:
-        self.root.after(1200, self._refresh_status)
-
     def _refresh_status(self) -> None:
         cfg = None
+        config_error = ""
         try:
             cfg = desktop.load_config()
-        except desktop.DesktopError:
+        except desktop.DesktopError as exc:
             cfg = self.config
+            config_error = str(exc)
         try:
             snapshot = desktop.status_snapshot(cfg, query_tasks=False)
         except Exception as exc:  # noqa: BLE001
-            self._set_text(self.overview_box, f"状态读取失败：{exc}")
+            self._set_text(self.overview_box, f"状态读取失败：{type(exc).__name__}: {exc}")
             return
         overview = [
             f"模式：{snapshot.get('mode_label') or '未选择'}",
@@ -428,6 +443,8 @@ class DesktopApp:
             f"仓库就绪：{'是' if snapshot.get('vault_ready') else '否'}",
             f"资产：{snapshot.get('vault_summary', {}).get('harness_total', 0)} 条",
         ]
+        if config_error:
+            overview.append(f"配置读取失败：{config_error}")
         last = snapshot.get("last_run")
         if last:
             overview.append(
@@ -459,7 +476,7 @@ class DesktopApp:
             report = rule_health.audit_vault(root)
             text = rule_health.render_audit_report(report, limit=100)
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("审计失败", str(exc))
+            messagebox.showerror("审计失败", f"{type(exc).__name__}: {exc}")
             return
         self._set_text(self.audit_box, text)
 

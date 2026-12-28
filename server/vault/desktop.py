@@ -10,7 +10,9 @@ GUI 只负责收集参数和展示结果；所有路径、配置校验收口在�
 
 from __future__ import annotations
 
+import getpass
 import os
+import socket
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -52,6 +54,70 @@ def config_path() -> Path:
 
 def default_env_file() -> Path:
     return app_home() / MODEL_ENV_FILENAME
+
+
+def default_account() -> str:
+    """默认账号名：当前电脑名，取不到时回退系统用户名。"""
+    for candidate in (
+        socket.gethostname(),
+        os.environ.get("COMPUTERNAME", ""),
+        getpass.getuser(),
+    ):
+        value = str(candidate or "").strip()
+        if value:
+            return value
+    return "personal"
+
+
+def summarize_result(payload: Any) -> tuple[bool, str]:
+    """把操作结果整理成 (是否成功, 具体结论)，供桌面界面直接展示。"""
+    if not isinstance(payload, dict):
+        return True, str(payload)
+
+    if "ok" in payload:
+        ok = bool(payload.get("ok"))
+        if ok:
+            message = str(payload.get("message") or "").strip()
+            return True, message or "操作成功"
+        message = str(payload.get("message") or "").strip()
+        if not message:
+            steps = [s for s in (payload.get("steps") or []) if isinstance(s, dict) and not s.get("ok")]
+            if steps:
+                first = steps[0]
+                name = str(first.get("name") or "").strip()
+                detail = str(first.get("detail") or "").strip()
+                message = f"{name}：{detail}" if name and detail else (detail or name)
+            tasks = [t for t in (payload.get("tasks") or []) if isinstance(t, dict) and not t.get("ok")]
+            if not message and tasks:
+                parts = []
+                for task in tasks:
+                    name = str(task.get("task_name") or task.get("mode") or "").strip()
+                    detail = str(task.get("message") or "").strip() or "操作失败"
+                    parts.append(f"{name}：{detail}" if name else detail)
+                message = "；".join(parts)
+            if not message and not payload.get("tasks") and "tasks" in payload:
+                message = "没有可执行的任务（请至少勾选登录自动同步或夜间整理）"
+            if not message:
+                errors = [str(e).strip() for e in (payload.get("errors") or []) if str(e).strip()]
+                message = "；".join(errors)
+        return False, message or "操作失败，未返回具体原因（详见下方结果）"
+
+    errors = [str(e).strip() for e in (payload.get("errors") or []) if str(e).strip()]
+    counts = payload.get("counts") if isinstance(payload.get("counts"), dict) else None
+    if errors:
+        return False, "；".join(errors)
+    if counts is not None:
+        copied = int(counts.get("copied", 0) or 0)
+        skipped = int(counts.get("skipped", 0) or 0)
+        conflicts = int(counts.get("conflict", 0) or 0)
+        errors_count = int(counts.get("error", 0) or 0)
+        if errors_count:
+            return False, f"物化出现 {errors_count} 个错误（复制 {copied}，跳过 {skipped}，冲突 {conflicts}）"
+        message = f"已复制 {copied}，跳过 {skipped}"
+        if conflicts:
+            message += f"，冲突 {conflicts}（详见下方明细）"
+        return True, message
+    return True, "操作成功"
 
 
 @dataclass
@@ -492,6 +558,7 @@ __all__ = [
     "apply_profile",
     "bootstrap_from_config",
     "config_path",
+    "default_account",
     "default_env_file",
     "install_schedules",
     "is_ready_to_run",
@@ -504,6 +571,7 @@ __all__ = [
     "save_config",
     "save_model_config",
     "status_snapshot",
+    "summarize_result",
     "sync_now",
     "tail_log",
     "uninstall_schedules",
