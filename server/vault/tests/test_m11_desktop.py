@@ -196,6 +196,102 @@ def test_desktop_model_config_only_in_server_mode(app_home: Path, tmp_path: Path
     assert not fresh_env.exists()
 
 
+class _FakeModelProvider:
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+
+    def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
+        return {"model": self.kwargs["model"]}
+
+
+class _FailingModelProvider:
+    def __init__(self, **kwargs: Any) -> None:
+        pass
+
+    def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+
+def test_model_preset_and_connection(app_home: Path, tmp_path: Path) -> None:
+    assert desktop.model_preset("anthropic")["provider"] == "anthropic"
+    assert desktop.model_preset("unknown")["provider"] == "openai"
+
+    server = desktop.save_config(_server_config(env_file=str(tmp_path / "llm.env")))
+    with pytest.raises(desktop.DesktopError, match="接口地址"):
+        desktop.test_model_connection(
+            server, provider="openai", base_url="", api_key="k", model="m",
+            provider_factory=lambda **kw: _FakeModelProvider(**kw),
+        )
+    with pytest.raises(desktop.DesktopError, match="模型名"):
+        desktop.test_model_connection(
+            server, provider="openai", base_url="https://x", api_key="k", model="",
+            provider_factory=lambda **kw: _FakeModelProvider(**kw),
+        )
+
+    ok_result = desktop.test_model_connection(
+        server,
+        provider="openai",
+        base_url="https://x",
+        api_key="k",
+        model="m",
+        provider_factory=lambda **kw: _FakeModelProvider(**kw),
+    )
+    assert ok_result["ok"] is True and "m" in ok_result["message"]
+
+    fail_result = desktop.test_model_connection(
+        server,
+        provider="openai",
+        base_url="https://x",
+        api_key="k",
+        model="m",
+        provider_factory=lambda **kw: _FailingModelProvider(),
+    )
+    assert fail_result["ok"] is False and "boom" in fail_result["message"]
+
+    client = desktop.save_config(_client_config())
+    with pytest.raises(desktop.DesktopError, match="客户端模式"):
+        desktop.test_model_connection(
+            client, provider="openai", base_url="https://x", api_key="k", model="m",
+            provider_factory=lambda **kw: _FakeModelProvider(**kw),
+        )
+
+
+def test_readiness_checks_point_to_next_action(
+    app_home: Path, vault_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(desktop, "detect_softwares", lambda: [])
+    monkeypatch.setattr(
+        desktop.service,
+        "query_task",
+        lambda mode, **kwargs: type(
+            "FakeTask", (), {"to_dict": lambda self: {"ok": True, "message": "已注册"}}
+        )(),
+    )
+
+    client = desktop.save_config(_client_config(local_root=str(vault_root), vault_url=""))
+    checks = desktop.readiness_checks(client)
+    by_id = {item["id"]: item for item in checks}
+    assert by_id["vault"]["level"] == "error"
+    assert by_id["vault"]["action"] == "bootstrap"
+    assert by_id["remote"]["level"] == "warn"
+    assert "model" not in by_id
+
+    vault_root.mkdir(parents=True)
+    snapshot = desktop.status_snapshot(client, query_tasks=False)
+    checks = desktop.readiness_checks(client, snapshot)
+    by_id = {item["id"]: item for item in checks}
+    assert by_id["vault"]["level"] == "ok"
+
+    server = desktop.save_config(_server_config(
+        local_root=str(vault_root), env_file=str(app_home / "missing.env")
+    ))
+    snapshot = desktop.status_snapshot(server, query_tasks=False)
+    checks = desktop.readiness_checks(server, snapshot)
+    by_id = {item["id"]: item for item in checks}
+    assert by_id["model"]["level"] == "warn"
+    assert by_id["model"]["action"] == "model"
+
+
 # ---------------------------------------------------------------------------
 # 计划任务与命令入口
 # ---------------------------------------------------------------------------
@@ -595,7 +691,7 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
             child.cget("text") for child in chooser.winfo_children()
             if hasattr(child, "cget") and "text" in child.keys()
         ]
-        assert "选择运行模式" in chooser_texts
+        assert "选择使用方式" in chooser_texts
 
         # 选择客户端：无模型配置页，有返回模式选择按钮
         app.mode_var.set("client")
@@ -604,6 +700,7 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         assert tab_titles == ["基本配置", "同步与计划", "状态与日志"]
         assert "模型配置" not in tab_titles
         assert app.account_var.get() == default_name
+        assert len(app.ready_frame.winfo_children()) >= 1
         top = app._container.winfo_children()[0]
         top_buttons = [
             child.cget("text") for child in top.winfo_children()
@@ -617,7 +714,7 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
             child.cget("text") for child in chooser2.winfo_children()
             if hasattr(child, "cget") and "text" in child.keys()
         ]
-        assert "选择运行模式" in chooser_texts2
+        assert "选择使用方式" in chooser_texts2
 
         # 选择服务端：出现模型配置页
         app.mode_var.set("server")
@@ -627,6 +724,12 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         assert app.account_var.get() == default_name
         app.notebook.select(2)
         assert app.notebook.tab(app.notebook.select(), "text") == "模型配置"
+        assert app.provider_var.get() == "OpenAI 兼容服务"
+        app.provider_var.set("DeepSeek")
+        app._on_preset_changed()
+        assert app._provider_value() == "openai"
+        assert app.base_url_var.get() == "https://api.deepseek.com/v1"
+        assert app.model_var.get() == "deepseek-chat"
 
         # 失败结果要显示具体原因（不是只显示“完成”或空错误）
         app._finish_task("ok", "立即同步", {"ok": False, "message": "不是 Git 仓库：C:/vault"})

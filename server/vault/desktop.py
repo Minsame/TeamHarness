@@ -27,7 +27,7 @@ import yaml
 from server.vault import service
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.layout import vault_summary
-from server.vault.materialize import materialize
+from server.vault.materialize import detect_softwares, materialize
 from server.vault.paths import app_home
 from server.vault.profile import (
     Profile,
@@ -45,6 +45,52 @@ MODE_LABELS = {MODE_CLIENT: "客户端", MODE_SERVER: "服务端"}
 CONFIG_FILENAME = "desktop.yaml"
 MODEL_ENV_FILENAME = "llm.env"
 LLM_ENV_KEYS = ("LLM_PROVIDER", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL")
+
+MODEL_PRESETS: tuple[dict[str, str], ...] = (
+    {
+        "provider": "openai",
+        "label": "OpenAI 兼容服务",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "hint": "OpenAI 官方、其他 OpenAI 兼容代理或本地 vLLM 可直接改这里的地址和模型名",
+    },
+    {
+        "provider": "openai",
+        "label": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "hint": "DeepSeek 官方兼容接口；模型名以账号可用模型为准",
+    },
+    {
+        "provider": "openai",
+        "label": "Moonshot 月之暗面",
+        "base_url": "https://api.moonshot.cn/v1",
+        "model": "moonshot-v1-8k",
+        "hint": "Moonshot 官方兼容接口；模型名以账号可用模型为准",
+    },
+    {
+        "provider": "openai",
+        "label": "通义千问",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen-plus",
+        "hint": "通义千问兼容模式；模型名以账号可用模型为准",
+    },
+    {
+        "provider": "openai",
+        "label": "本地 vLLM",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "model": "Qwen2.5-7B-Instruct",
+        "hint": "本地 vLLM 服务；模型名必须与已加载模型一致",
+    },
+    {
+        "provider": "anthropic",
+        "label": "Anthropic Claude",
+        "base_url": "https://api.anthropic.com",
+        "model": "claude-sonnet-4-5",
+        "hint": "Anthropic 官方或兼容代理",
+    },
+)
+
 
 
 class DesktopError(ValueError):
@@ -540,6 +586,64 @@ def save_model_config(
     return target
 
 
+def model_preset(provider: str) -> dict[str, str]:
+    value = (provider or "openai").strip().lower()
+    return next((item for item in MODEL_PRESETS if item["provider"] == value), MODEL_PRESETS[0])
+
+
+def model_preset_for_label(label: str) -> dict[str, str]:
+    return next((item for item in MODEL_PRESETS if item["label"] == label), MODEL_PRESETS[0])
+
+
+def test_model_connection(
+    config: DesktopConfig,
+    *,
+    provider: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    timeout_seconds: int = 8,
+    provider_factory: Any | None = None,
+) -> dict[str, Any]:
+    if config.mode != MODE_SERVER:
+        raise DesktopError("客户端模式不配置模型，请切换到服务端模式")
+    preset = model_preset(provider)
+    base_value = (base_url or "").strip()
+    model_value = (model or "").strip()
+    env_file = Path(config.env_file) if config.env_file else default_env_file()
+    existing = _parse_env_file(env_file)
+    api_value = (api_key or "").strip() or existing.get("LLM_API_KEY", "")
+    if not base_value:
+        raise DesktopError("请填写模型接口地址")
+    if not model_value:
+        raise DesktopError("请填写模型名")
+    if not api_value:
+        raise DesktopError("请填写 API 密钥")
+
+    factory = provider_factory
+    if factory is None:
+        from server.distill_personal.llm_provider import create_llm_provider
+
+        factory = create_llm_provider
+    try:
+        provider_obj = factory(
+            provider=preset["provider"],
+            base_url=base_value,
+            api_key=api_value,
+            model=model_value,
+            timeout_seconds=timeout_seconds,
+        )
+        result = provider_obj.chat(
+            [{"role": "user", "content": "ping"}],
+            max_tokens=1,
+            temperature=0.0,
+        )
+        return {"ok": True, "message": f"连接成功：{result.get('model') or model_value}"}
+    except Exception as exc:  # noqa: BLE001 - 界面需要统一展示连接失败原因
+        detail = str(exc).strip() or type(exc).__name__
+        return {"ok": False, "message": f"连接失败：{detail}"}
+
+
 def apply_profile(config: DesktopConfig) -> Profile:
     """把配置里的账号 / vault 路径落到本机 profile 并设为激活账号。"""
     if not config.account:
@@ -724,6 +828,9 @@ def status_snapshot(
                 continue
             tasks[mode] = service.query_task(mode).to_dict()
     ssh_info = ssh_public_key_info()
+    detected = detect_softwares()
+    model_values = read_model_config(cfg)
+    model_ready = all(model_values.get(key) for key in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"))
     return {
         "mode": cfg.mode if cfg else "",
         "mode_label": MODE_LABELS.get(cfg.mode, "") if cfg else "",
@@ -748,7 +855,158 @@ def status_snapshot(
         "conflicts": list_conflicts(root) if root_exists and root is not None else [],
         "log_tail": tail_log(log_lines),
         "windows": service.is_windows(),
+        "detected_softwares": detected,
+        "model": model_values,
+        "model_ready": model_ready,
     }
+
+
+def _schedule_checks(cfg: DesktopConfig, snap: dict[str, Any]) -> list[dict[str, Any]]:
+    desired: list[str] = []
+    if cfg.sync_enabled:
+        desired.append(service.MODE_SYNC)
+    if cfg.mode == MODE_SERVER and cfg.nightly_enabled:
+        desired.append(service.MODE_NIGHTLY)
+    checks: list[dict[str, Any]] = []
+    for mode in desired:
+        task = snap.get("tasks", {}).get(mode) or service.query_task(mode).to_dict()
+        if not task.get("ok"):
+            checks.append({
+                "id": f"task-{mode}",
+                "level": "warn",
+                "title": "自动任务尚未安装",
+                "detail": task.get("message") or "计划任务未注册，登录后不会自动执行。",
+                "action": "install",
+                "action_label": "安装计划任务",
+            })
+        else:
+            checks.append({
+                "id": f"task-{mode}",
+                "level": "ok",
+                "title": "自动任务已注册",
+                "detail": task.get("message") or "计划任务已存在。",
+                "action": "",
+                "action_label": "",
+            })
+    return checks
+
+
+def readiness_checks(
+    config: DesktopConfig | None = None,
+    snapshot: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    cfg = config if config is not None else load_config()
+    if cfg is None:
+        raise DesktopError("尚未完成初始配置")
+    snap = snapshot or status_snapshot(cfg, query_tasks=False)
+    checks: list[dict[str, Any]] = []
+
+    if not snap.get("vault_ready"):
+        checks.append({
+            "id": "vault",
+            "level": "error",
+            "title": "vault 目录还没初始化",
+            "detail": "初始化后才能写入规则、记忆和技能文件。",
+            "action": "bootstrap",
+            "action_label": "初始化 / 拉取仓库",
+        })
+    else:
+        checks.append({
+            "id": "vault",
+            "level": "ok",
+            "title": "vault 目录已就绪",
+            "detail": f"本地保存位置：{snap.get('local_root') or '默认目录'}",
+            "action": "",
+            "action_label": "",
+        })
+
+    if not cfg.vault_url:
+        checks.append({
+            "id": "remote",
+            "level": "warn",
+            "title": "未配置远端仓库",
+            "detail": "当前只在本机保存；需要多台电脑同步时再填写 Git 仓库地址。",
+            "action": "",
+            "action_label": "",
+        })
+    elif is_ssh_url(cfg.vault_url) and not snap.get("ssh_key", {}).get("exists"):
+        checks.append({
+            "id": "ssh",
+            "level": "error",
+            "title": "SSH 公钥未就绪",
+            "detail": "需要复制公钥并添加到代码托管平台账号后才能拉取或推送。",
+            "action": "ssh",
+            "action_label": "查看公钥",
+        })
+    else:
+        checks.append({
+            "id": "remote",
+            "level": "ok",
+            "title": "远端仓库已填写",
+            "detail": "首次连接失败时，检查公钥是否已添加到代码托管平台。",
+            "action": "",
+            "action_label": "",
+        })
+
+    if cfg.mode == MODE_SERVER:
+        missing = [
+            label
+            for key, label in (("LLM_BASE_URL", "接口地址"), ("LLM_API_KEY", "密钥"), ("LLM_MODEL", "模型名"))
+            if not snap.get("model", {}).get(key)
+        ]
+        if missing:
+            checks.append({
+                "id": "model",
+                "level": "warn",
+                "title": "模型尚未配置完整",
+                "detail": f"缺少：{ '、'.join(missing) }；未配置模型时只做确定性整理。",
+                "action": "model",
+                "action_label": "打开模型配置",
+            })
+        else:
+            checks.append({
+                "id": "model",
+                "level": "ok",
+                "title": "模型配置已就绪",
+                "detail": "夜间整理可调用模型完成提炼、合并和画像整理。",
+                "action": "",
+                "action_label": "",
+            })
+
+    checks.extend(_schedule_checks(cfg, snap))
+
+    last_run = snap.get("last_run")
+    if last_run and not last_run.get("ok"):
+        action = "nightly" if last_run.get("mode") == service.MODE_NIGHTLY else "sync"
+        checks.append({
+            "id": "last-run",
+            "level": "error",
+            "title": "最近一次运行失败",
+            "detail": last_run.get("message") or "请查看服务日志中的具体原因。",
+            "action": action,
+            "action_label": "立即重试",
+        })
+
+    if snap.get("conflicts"):
+        checks.append({
+            "id": "conflicts",
+            "level": "warn",
+            "title": "存在冲突留档",
+            "detail": "同步时未能自动合并的文件已保留在冲突留档中。",
+            "action": "conflicts",
+            "action_label": "查看冲突",
+        })
+
+    if snap.get("vault_ready") and not snap.get("detected_softwares"):
+        checks.append({
+            "id": "software",
+            "level": "warn",
+            "title": "未探测到已安装编码工具",
+            "detail": "物化后规则文件会进入支持的编码工具记忆目录。",
+            "action": "materialize",
+            "action_label": "物化到本机",
+        })
+    return checks
 
 
 def is_ready_to_run(config: DesktopConfig) -> bool:
@@ -800,7 +1058,11 @@ __all__ = [
     "load_config",
     "main",
     "materialize_from_config",
+    "model_preset",
+    "model_preset_for_label",
+    "MODEL_PRESETS",
     "nightly_now",
+    "readiness_checks",
     "read_model_config",
     "save_config",
     "save_model_config",

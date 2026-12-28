@@ -7,7 +7,6 @@ import queue
 import threading
 import tkinter as tk
 import traceback
-from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
@@ -78,20 +77,44 @@ class DesktopApp:
         self._clear()
         frame = ttk.Frame(self._container)
         frame.pack(expand=True)
-        ttk.Label(frame, text="选择运行模式", font=("", 16, "bold")).pack(pady=(0, 18))
-        self.mode_var = tk.StringVar(value=self.mode or desktop.MODE_CLIENT)
-        ttk.Radiobutton(
+        ttk.Label(frame, text="选择使用方式", font=("", 16, "bold")).pack(pady=(0, 6))
+        ttk.Label(
             frame,
-            text="客户端（同步 / 物化 / 状态）",
+            text="先选择这台电脑在金库里承担的角色，后续可以随时返回修改。",
+            foreground="#5f6368",
+        ).pack(pady=(0, 18))
+        self.mode_var = tk.StringVar(value=self.mode or desktop.MODE_CLIENT)
+
+        client_frame = ttk.LabelFrame(frame, text="本机使用")
+        client_frame.pack(fill="x", pady=6)
+        ttk.Radiobutton(
+            client_frame,
+            text="我在自己电脑上使用",
             value=desktop.MODE_CLIENT,
             variable=self.mode_var,
-        ).pack(anchor="w", pady=6)
+        ).pack(anchor="w", padx=12, pady=(10, 0))
+        ttk.Label(
+            client_frame,
+            text="只把规则、经验和技能物化到本机编码工具；不配置模型，也不执行夜间整理。",
+            foreground="#5f6368",
+            wraplength=620,
+        ).pack(anchor="w", padx=32, pady=(2, 10))
+
+        server_frame = ttk.LabelFrame(frame, text="常开整理")
+        server_frame.pack(fill="x", pady=6)
         ttk.Radiobutton(
-            frame,
-            text="服务端（同步 + 模型配置 + 夜间整理）",
+            server_frame,
+            text="这台机器常开，负责夜间整理",
             value=desktop.MODE_SERVER,
             variable=self.mode_var,
-        ).pack(anchor="w", pady=6)
+        ).pack(anchor="w", padx=12, pady=(10, 0))
+        ttk.Label(
+            server_frame,
+            text="负责夜间提炼、合并规则和个人画像，并在配置模型接口后回推结果。",
+            foreground="#5f6368",
+            wraplength=620,
+        ).pack(anchor="w", padx=32, pady=(2, 10))
+
         ttk.Button(frame, text="继续", command=self._choose_mode).pack(pady=(22, 0))
 
     def _choose_mode(self) -> None:
@@ -185,11 +208,14 @@ class DesktopApp:
         frame = self._add_tab("基本配置")
         frame.columnconfigure(1, weight=1)
         cfg = self.config or desktop.DesktopConfig()
-        self.account_var = self._field(frame, 0, "账号", cfg.account)
-        self.vault_url_var = self._field(frame, 1, "仓库地址", cfg.vault_url)
-        self.local_root_var = self._field(frame, 2, "本机 vault 路径", cfg.local_root)
+        self.account_var = self._field(frame, 0, "本机档案名", cfg.account)
+        self.vault_url_var = self._field(frame, 1, "Git 仓库地址", cfg.vault_url)
+        self.local_root_var = self._field(frame, 2, "本机保存位置", cfg.local_root)
         self.remote_var = self._field(frame, 3, "Git 远端名", cfg.remote or "origin")
-        self.softwares_var = self._field(frame, 4, "物化软件（逗号分隔，留空自动探测）", ",".join(cfg.softwares))
+        self.softwares_var = self._field(frame, 4, "物化软件（留空自动探测）", ",".join(cfg.softwares))
+        ttk.Label(frame, text="留空仓库地址可先在本机试用；本机保存位置留空则使用默认目录。", foreground="#5f6368").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
         buttons = ttk.Frame(frame)
         buttons.grid(row=5, column=0, columnspan=2, sticky="w", pady=(16, 0))
         self.save_button = self._action_button(buttons, "保存配置", self._on_save)
@@ -230,26 +256,52 @@ class DesktopApp:
     def _build_model_tab(self) -> None:
         frame = self._add_tab("模型配置")
         frame.columnconfigure(1, weight=1)
+        frame.columnconfigure(2, weight=1)
         values = desktop.read_model_config(self.config)
-        ttk.Label(frame, text="提供方").grid(row=0, column=0, sticky="w", pady=5)
-        self.provider_var = tk.StringVar(value=values.get("LLM_PROVIDER") or "openai")
-        ttk.Combobox(
+        preset = desktop.model_preset(values.get("LLM_PROVIDER") or "openai")
+        self.provider_var = tk.StringVar(value=preset["label"])
+        ttk.Label(frame, text="模型供应商").grid(row=0, column=0, sticky="w", pady=5)
+        self.provider_combo = ttk.Combobox(
             frame,
             textvariable=self.provider_var,
-            values=("openai", "anthropic"),
+            values=[item["label"] for item in desktop.MODEL_PRESETS],
             state="readonly",
-            width=20,
-        ).grid(row=0, column=1, sticky="w", pady=5, padx=(10, 0))
-        self.base_url_var = self._field(frame, 1, "LLM_BASE_URL", values.get("LLM_BASE_URL", ""))
-        ttk.Label(frame, text="LLM_API_KEY").grid(row=2, column=0, sticky="w", pady=5)
+            width=26,
+        )
+        self.provider_combo.bind("<<ComboboxSelected>>", lambda _: self._on_preset_changed())
+        self.provider_combo.grid(row=0, column=1, sticky="w", pady=5, padx=(10, 0))
+        self.preset_hint_var = tk.StringVar(value=preset["hint"])
+        ttk.Label(frame, textvariable=self.preset_hint_var, foreground="#5f6368", wraplength=260).grid(
+            row=0, column=2, sticky="w", padx=(12, 0)
+        )
+        self.base_url_var = self._field(frame, 1, "接口地址", values.get("LLM_BASE_URL", ""))
+        ttk.Label(frame, text="API 密钥").grid(row=2, column=0, sticky="w", pady=5)
         self.api_key_var = tk.StringVar(value=values.get("LLM_API_KEY", ""))
         ttk.Entry(frame, textvariable=self.api_key_var, show="*", width=64).grid(
             row=2, column=1, sticky="ew", pady=5, padx=(10, 0)
         )
-        self.model_var = self._field(frame, 3, "LLM_MODEL", values.get("LLM_MODEL", ""))
-        self._action_button(frame, "保存模型配置", self._on_save_model).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(16, 0)
-        )
+        self.model_var = self._field(frame, 3, "模型名", values.get("LLM_MODEL", ""))
+        self.preset_hint_var.set(preset["hint"])
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=4, column=0, columnspan=2, sticky="w", pady=(16, 0))
+        self._action_button(buttons, "保存模型配置", self._on_save_model).pack(side="left")
+        self.test_model_button = self._action_button(buttons, "测试连接", self._on_test_model)
+        self.test_model_button.pack(side="left", padx=(8, 0))
+        ttk.Label(
+            frame,
+            text="未配置模型时，夜间整理只做确定性预筛；测试连接会发起一次最小请求。",
+            foreground="#5f6368",
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+    def _on_preset_changed(self) -> None:
+        preset = desktop.model_preset_for_label(self.provider_var.get())
+        self.preset_hint_var.set(preset["hint"])
+        self.base_url_var.set(preset["base_url"])
+        self.model_var.set(preset["model"])
+
+    def _provider_value(self) -> str:
+        return desktop.model_preset_for_label(self.provider_var.get())["provider"]
 
     def _build_status_tab(self) -> None:
         frame = self._add_tab("状态与日志")
@@ -257,13 +309,54 @@ class DesktopApp:
         top.pack(fill="x")
         ttk.Button(top, text="刷新状态", command=self._refresh_status).pack(side="left")
         ttk.Button(top, text="运行健康审计", command=self._run_audit).pack(side="left", padx=8)
+        self.ready_frame = ttk.Frame(frame)
+        self.ready_frame.pack(fill="x", pady=(10, 0))
         sub = ttk.Notebook(frame)
         sub.pack(fill="both", expand=True, pady=(10, 0))
-        self.overview_box = self._readonly_tab(sub, "概览")
         self.log_box = self._readonly_tab(sub, "服务日志")
         self.conflict_box = self._readonly_tab(sub, "冲突留档")
         self.audit_box = self._readonly_tab(sub, "资产审计")
+        self._conflict_sub = sub
         self._refresh_status()
+
+    def _refresh_readiness(self, snapshot: dict[str, Any]) -> None:
+        for child in self.ready_frame.winfo_children():
+            child.destroy()
+        checks = desktop.readiness_checks(self.config, snapshot)
+        level_colors = {"ok": "#16a34a", "warn": "#d97706", "error": "#dc2626"}
+        level_text = {"ok": "正常", "warn": "注意", "error": "异常"}
+        for check in checks:
+            row = ttk.Frame(self.ready_frame)
+            row.pack(fill="x", pady=3)
+            status = ttk.Label(row, text=level_text[check["level"]], width=6, foreground="#fff")
+            status.pack(side="left", padx=(0, 10))
+            status.configure(background=level_colors[check["level"]])
+            body = ttk.Frame(row)
+            body.pack(side="left", fill="x", expand=True)
+            ttk.Label(body, text=check["title"], font=("", 10, "bold")).pack(anchor="w")
+            ttk.Label(body, text=check["detail"], foreground="#5f6368", wraplength=620).pack(anchor="w")
+            if check.get("action"):
+                self._action_button(row, check["action_label"], lambda action=check["action"]: self._run_readiness_action(action)).pack(
+                    side="right"
+                )
+
+    def _run_readiness_action(self, action: str) -> None:
+        if action == "bootstrap":
+            self._on_bootstrap()
+        elif action == "ssh":
+            self._on_show_ssh_key()
+        elif action == "model":
+            self.notebook.select(2)
+        elif action == "install":
+            self._on_install_schedule()
+        elif action == "sync":
+            self._on_sync()
+        elif action == "nightly":
+            self._on_nightly()
+        elif action == "materialize":
+            self._on_materialize()
+        elif action == "conflicts":
+            self._conflict_sub.select(1)
 
     @staticmethod
     def _readonly_tab(notebook: ttk.Notebook, title: str) -> tk.Text:
@@ -395,7 +488,7 @@ class DesktopApp:
         try:
             target = desktop.save_model_config(
                 cfg,
-                provider=self.provider_var.get(),
+                provider=self._provider_value(),
                 base_url=self.base_url_var.get(),
                 api_key=self.api_key_var.get(),
                 model=self.model_var.get(),
@@ -405,6 +498,21 @@ class DesktopApp:
             messagebox.showerror("模型配置错误", str(exc))
             return
         self._append_result(f"模型配置已保存：{target}")
+
+    def _on_test_model(self) -> None:
+        cfg = self._collect_config()
+        if cfg is None:
+            return
+        self._run_async(
+            "测试模型连接",
+            lambda: desktop.test_model_connection(
+                cfg,
+                provider=self._provider_value(),
+                base_url=self.base_url_var.get(),
+                api_key=self.api_key_var.get(),
+                model=self.model_var.get(),
+            ),
+        )
 
     def _append_result(self, text: str) -> None:
         if not hasattr(self, "result_box"):
@@ -515,41 +623,16 @@ class DesktopApp:
 
     def _refresh_status(self) -> None:
         cfg = None
-        config_error = ""
         try:
             cfg = desktop.load_config()
-        except desktop.DesktopError as exc:
+        except desktop.DesktopError:
             cfg = self.config
-            config_error = str(exc)
         try:
-            snapshot = desktop.status_snapshot(cfg, query_tasks=False)
+            snapshot = desktop.status_snapshot(cfg, query_tasks=True)
         except Exception as exc:  # noqa: BLE001
-            self._set_text(self.overview_box, f"状态读取失败：{type(exc).__name__}: {exc}")
+            self._append_result(f"状态读取失败：{type(exc).__name__}: {exc}")
             return
-        overview = [
-            f"模式：{snapshot.get('mode_label') or '未选择'}",
-            f"账号：{snapshot.get('account') or '（未配置）'}",
-            f"激活账号：{snapshot.get('active_account') or '（无）'}",
-            f"设备：{snapshot.get('device_id') or '（无）'}",
-            f"vault：{snapshot.get('local_root') or '（未配置）'}",
-            f"仓库就绪：{'是' if snapshot.get('vault_ready') else '否'}",
-            f"资产：{snapshot.get('vault_summary', {}).get('harness_total', 0)} 条",
-        ]
-        if desktop.is_ssh_url(str(snapshot.get("vault_url") or "")):
-            ssh = snapshot.get("ssh_key") or {}
-            if ssh.get("exists"):
-                overview.append(f"SSH 公钥：已就绪（{ssh.get('public_key_path', '')}）")
-            else:
-                overview.append("SSH 公钥：未生成（保存配置或点击“SSH 公钥”生成）")
-        if config_error:
-            overview.append(f"配置读取失败：{config_error}")
-        last = snapshot.get("last_run")
-        if last:
-            overview.append(
-                f"最近运行：{last.get('at', '')} {last.get('mode', '')} "
-                f"{'成功' if last.get('ok') else '失败'} {last.get('message', '')}"
-            )
-        self._set_text(self.overview_box, "\n".join(overview))
+        self._refresh_readiness(snapshot)
         self._set_text(self.log_box, snapshot.get("log_tail") or "（暂无日志）")
         conflicts = snapshot.get("conflicts") or []
         if conflicts:
@@ -580,19 +663,13 @@ class DesktopApp:
 
 
 def run_desktop() -> int:
+    root = tk.Tk()
     try:
         config = desktop.load_config()
     except desktop.DesktopError as exc:
-        config = None
-        root = tk.Tk()
-        root.withdraw()
         messagebox.showerror("配置读取失败", str(exc))
-        root.destroy()
-    root = tk.Tk()
-    if config is None:
-        app = DesktopApp(root, config=None)
-    else:
-        app = DesktopApp(root, config=config)
+        config = None
+    DesktopApp(root, config=config)
     root.mainloop()
     return 0
 
