@@ -14,17 +14,27 @@
 - 离线降级（本地 git working copy 读取）
 - recall/read 已删除资产 410 Gone + 替代建议
 - OpenTelemetry 风格 trace_id 透传 + recall_log 写入
+
+服务层 / API 层按需懒加载，避免只引用 bm25（如个人金库 resume）时把
+SQLAlchemy、FastAPI 等重依赖带进轻量打包产物。
 """
 
-from server.recall.service import (
-    RecallItem,
-    RecallListResponse,
-    RecallReadResponse,
-    RecallService,
-    SyncStatusResponse,
-    GoneResponse,
-)
-from server.recall.api import build_router, configure_recall, recall_router
+from __future__ import annotations
+
+from importlib import import_module
+from typing import Any
+
+_LAZY_EXPORTS = {
+    "RecallItem": "server.recall.service",
+    "RecallListResponse": "server.recall.service",
+    "RecallReadResponse": "server.recall.service",
+    "RecallService": "server.recall.service",
+    "SyncStatusResponse": "server.recall.service",
+    "GoneResponse": "server.recall.service",
+    "build_router": "server.recall.api",
+    "configure_recall": "server.recall.api",
+    "recall_router": "server.recall.api",
+}
 
 __all__ = [
     "GoneResponse",
@@ -37,3 +47,16 @@ __all__ = [
     "configure_recall",
     "recall_router",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

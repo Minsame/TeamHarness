@@ -142,6 +142,18 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 - **CLI / MCP**：CLI `harness memory search / entity / timeline / remember / observations / consolidate / profile` 与 `harness graph rebuild / status`；`memory add / list` 支持新元数据与状态输出。MCP 新增 5 个离线工具：`memory_search`（BM25 + 1~2 跳图扩展，支持 kind / project / entity / scope / as_of / depth / limit / include_inactive）、`memory_entity`（实体关系网）、`memory_timeline`（节点 / 边 / 观察时间线）、`memory_remember`（写短期观察）、`memory_profile`（按主题画像，默认排除 candidate），工具总数 6 → 11。
 - **服务钩子**：`service.run_sync` 成功后 `_refresh_graph` 重建图谱；`service.run_nightly` 在 `run_batch + adopt` 之后执行 `consolidate_memories`，再重建图谱并回推；整理失败 `ok=false` 但已落盘变更仍尝试回推，单条观察在模型失败时保持 pending 以便重试。
 
+### 5.3.4 规则事件、效果审计、通用写入与轻量桌面端（M11）
+
+在 M10 图谱基础上补齐「规则被触发 → 是否有效 → 是否孤岛」的反馈闭环，并把服务端夜间整理做成可直接安装的 Windows 桌面程序：
+
+- **通用资产写入（`assets.py`）**：`add_asset(root, kind, body, ...)` 支持 `rule / gotcha / scenario / memory`；全局规则 `harness/rules/Rxxx.md`，项目规则 / 踩坑 / 场景 `projects/<project>/rules|gotchas|scenarios/`，个人档案委托 `memory.add_memory`；自动编号（R/G 3 位、S 4 位、M 3 位），同目录正文相同判重复返回 `created=false`；踩坑强制指定已存在的同项目场景编号并写入 frontmatter `scenario` 与 `related`；场景支持 `trigger_context / expected_behavior`；写后刷新记忆图谱，刷新失败不阻断并返回 `graph_refreshed=false` + `warning`。CLI `harness asset add` 与 MCP `asset_add` 共用此入口。
+- **本地明细 + 跨设备紧凑事件（`rule_events.py`）**：事件类型 `surfaced / applied / success / failed / misleading / not_applicable / corrected / conflict / trigger_miss / scenario_pass / scenario_fail`。本机 `.harness-cache/usage/events.jsonl` 可含 `note / task_id` 与对话相关明细；跨设备 `usage/<device_id>.jsonl` 只保留 `eid / ts / asset_id / event / project / source`（不含备注 / 任务号 / 原文），随 `harness sync` 提交；`device_id` 优先与当前 vault 匹配的 profile，否则生成稳定的 `local-<hex>`。读取时合并本地与 `usage/*.jsonl`，按 `eid` 去重、坏行容错、按时间升序，支持 `asset_id / event / source / since / limit` 过滤；`record_surfaced` 批量去重。`context / inject`、CLI `memory search` 与 MCP `get_context / memory_search` 在返回索引 / 命中时记录实际暴露资产；纯库函数调用默认不记事件，避免内部构造产生副作用。
+- **证据摘要持久化**：元数据层 `asset_meta`、`memory`、`memory_consolidate` 全链路支持 `evidence_notes`（列表字段，合并取并集）；整理个人档案时把 `"<obs_id>: <观察摘要>"` 写入 `evidence_notes`，防止 `evidence` 只剩无法回查的 ID。
+- **只读健康审计（`rule_health.py`）**：`audit_vault(root, ...)` 结合扫描、事件与图谱边输出 `ok / review / orphan / stale`，原因覆盖 `structural_orphan`（无标签 / 别名 / 关联且无非 tagged_with / applies_to 边）、`unused_orphan`（超过 `orphan_days` 无任何事件，低频不直接判死）、`effect_failing`（尝试 ≥2 且失败数 > 成功数、占比 > 阈值）、`trigger_miss`、`effect_misleading`（误导 / 纠正）、`conflict_reported`、`missing_scenario`（踩坑未关联场景）、`evidence_ids_only`（有 `evidence` 但无 `evidence_notes`）、`possible_duplicate`（同 kind + 同小写标题）、`expired / valid_to_soon / review_overdue`；`deprecated` 跳过。审计只给复核 / 合并 / 归档建议，不自动改删；事件短 ID 带项目时优先归到 `projects/<project>` 同名资产。CLI `harness audit`、MCP `rule_audit` 输出结构化或文本报告。
+- **规则触发与反馈工具**：CLI `harness rule feedback <id> <event>` 与 MCP `rule_feedback` 写入 `applied / success / failed / misleading / ...` 事件，支持 `note`（本地明细保留，最长 240 字，汇总脱敏）与 `task_id`；`--source` 区分 `model / cli / mcp` 等来源，便于统计。
+- **通用规则提炼 Skill**：`layout.py` 新增 `harness/skills/rule-curation.md` 模板（首次骨架写入、不覆盖用户修改），说明开场读 context、vault 规则 / 档案位置、提炼时机、kind / category 选择、先查重、证据摘要、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本；`materialize` 的 `harness/*/*.md` glob 自动把它带到各编码软件记忆目录。
+- **轻量 Windows 桌面程序（`desktop.py` / `desktop_ui.py`）**：单程序双模式，配置存 `%APPDATA%\harness\desktop.yaml`（`HARNESS_HOME` 可覆盖）。客户端模式只做账号 / vault / 物化目标、bootstrap、立即同步、物化、状态 / 日志 / 冲突 / 审计，保存时剥离 `env_file / nightly` 配置，`save_model_config` / `nightly_now` 明确拒绝；服务端模式额外管理 `nightly_at`（默认 03:00）、模型配置（`LLM_PROVIDER / LLM_BASE_URL / LLM_API_KEY / LLM_MODEL` 写入 `llm.env`，界面不回显密钥、留空沿用已有密钥）与登录 sync + 每日 nightly 任务。立即操作统一走 `service.run_once`（写 `service.log` 与 `last-run.json`）；GUI 用 tkinter，首次启动选择模式，主页顶部有「返回模式选择」与右上角问号说明，多类信息用 Notebook 标签页（基本配置 / 同步与计划 / 模型配置（仅服务端）/ 状态与日志，后者再分概览 / 服务日志 / 冲突留档 / 资产审计）。打包配置 `deploy/vault_desktop.spec`（PyInstaller one-folder，`console=False`，约 35 MB）；打包后的 `personal-vault.exe --run-service ...` 由计划任务无窗口调用，入口对 stdout/stderr 为 None 做兜底，失败不弹窗卡死。
+
 ### 5.4 续接、注入与上下文（M4 / M9 / M10）
 
 - `harness resume`：项目续接简报——本体背景摘录、最近决策（`docs/decisions.md`）、未完成 TODO（`docs/todo.md`）、按分类分组的统一资产索引（个人档案与规则同级）；`--since` 支持 `7d / 2w / YYYY-MM-DD`；只有显式 `--query` 才用 BM25 排序（标题 / 别名 / 标签 / 正文），否则按「本项目优先 → 个人档案 → 规则/踩坑/场景 → ID」稳定排序；M10 起只输出当前有效资产（排除 `deprecated` / 过期 / 未生效），索引行按需显示 `状态：推断 0.86；范围：coding；有效期至：…`。
@@ -206,8 +218,9 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 ### 8.2 客户端形态
 
 - CLI：`harness`（`pyproject.toml` `[project.scripts] harness = "server.vault.cli:main"`）。
-- MCP：`python -m server.mcp_server`，11 个工具：`get_context` 与 `memory_search / memory_entity / memory_timeline / memory_remember / memory_profile` 本地读写（不访问网络），其余 5 个为旧团队链路工具。环境变量：`HARNESS_VAULT_ROOT`（可选）、`HARNESS_MEMORY_DB`（可选图谱库路径）；旧工具还需 `TEAMHARNESS_SERVER_URL / TEAMHARNESS_API_KEY / TEAMHARNESS_REPO_ROOT` 等。DSH overlay 见 `deploy/dsh-teamharness.cordis.yml`。
-- 桌面端：`deploy/desktop_entry.py`（托盘 + 内嵌 FastAPI + 可选自动接入），打包配置 `deploy/desktop.spec`；单机 All-in-One 入口 `deploy/all_in_one_entry.py`。
+- MCP：`python -m server.mcp_server`，14 个工具：`get_context`、`memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`、`asset_add / rule_feedback / rule_audit` 本地读写（不访问网络），其余 5 个为旧团队链路工具。环境变量：`HARNESS_VAULT_ROOT`（可选）、`HARNESS_MEMORY_DB`（可选图谱库路径）；旧工具还需 `TEAMHARNESS_SERVER_URL / TEAMHARNESS_API_KEY / TEAMHARNESS_REPO_ROOT` 等。DSH overlay 见 `deploy/dsh-teamharness.cordis.yml`。
+- 个人金库桌面端：`server/vault/desktop.py`（控制器）+ `server/vault/desktop_ui.py`（tkinter，首次启动选客户端 / 服务端），打包入口 `deploy/vault_desktop_entry.py` 与 spec `deploy/vault_desktop.spec`，产物 `dist/personal-vault/personal-vault.exe`（约 35 MB，无控制台窗口，按目录分发）。`--run-service run ...` 复用 `server.vault.service`，`--headless-status` 输出 JSON 快照。客户端无模型配置、只同步 / 物化 / 状态审计；服务端才配置 `llm.env` 并注册 nightly 计划任务。
+- 旧通用桌面端：`deploy/desktop_entry.py`（托盘 + 内嵌 FastAPI + 可选自动接入），打包配置 `deploy/desktop.spec`；单机 All-in-One 入口 `deploy/all_in_one_entry.py`；与个人金库桌面端并存，互不替代。
 
 ## 9. 旧团队链路现状（保留代码，默认停用）
 
@@ -224,6 +237,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 - **API Key 加固**（设备绑定 / 有效期 / scope / 失败限流）与**按项目上传开关**（`projects/<p>/sync.yaml: upload: false`，只挡出站、入站拉取照常）已落地。遗留：`/v1/auth/apikey` 签发/轮换端点尚未加 admin 守卫，部署时该端点应只在 tailnet 内可达。
 - **对话采集器按 8MB 分卷**：当前为「本机采集 + Git 间歇同步」，尚无 REST 会话上传通道，分卷约束是未来上传器的要求；现有日志经全量排查未发现 token / 会话正文 / 绝对路径落日志，未新增未使用的脱敏工具。
 - 服务端备份的 3-2-1 与恢复演练属于部署运营项，代码不代劳。
+- **Gitee 个人 vault 远端**：本机 SSH 公钥尚未加入 Gitee 账号前无法完成真实跨设备同步；本地裸仓库与打包 exe 的同步 / 夜间链路已验证通过，待公钥生效后只需 `harness bootstrap --vault-url git@gitee.com:minsame/th_-rep.git` 即可。
 
 ## 11. 代码索引
 
@@ -238,6 +252,8 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 | 夜间批 / 合入 | `server/vault/nightly.py`、`cli.py`（`analyze` / `adopt`） |
 | 续接 / 上下文 / 注入 | `server/vault/resume.py`、`context.py` |
 | 记忆图谱侧车 / 夜间整理 | `server/vault/memory_graph.py`、`memory_consolidate.py` |
+| 规则事件 / 健康审计 / 通用资产写入 | `server/vault/rule_events.py`、`rule_health.py`、`assets.py` |
+| 个人金库桌面程序 / 打包 | `server/vault/desktop.py`、`desktop_ui.py`、`deploy/vault_desktop_entry.py`、`deploy/vault_desktop.spec` |
 | 项目档案 | `server/vault/dossier.py` |
 | 旧布局迁移 | `server/vault/migrate.py` |
 | MCP 工具 | `server/mcp_server/tools.py`、`server.py` |
@@ -253,6 +269,8 @@ uv run --frozen pytest -q tests/deploy
 uv run --frozen pytest -q
 ```
 
-- `server/vault/tests/`：路径/身份/骨架、物化、bootstrap、同步（本地裸仓库，不依赖网络）、夜间批、续接、上下文、档案、迁移、CLI、M10 记忆图谱 / 整理 / CLI / service 集成（`test_memory_graph.py`、`test_memory_consolidate.py`、`test_m10_cli.py`、`test_m10_resume.py`、`test_m10_service.py`）。
-- `server/mcp_server/tests/`：工具定义数量（11）、`get_context` 本地读取与预算模式、5 个记忆工具离线全链路 / 校验 / 损坏自愈、异常转 `error`。
+- `server/vault/tests/`：路径/身份/骨架、物化、bootstrap、同步（本地裸仓库，不依赖网络）、夜间批、续接、上下文、档案、迁移、CLI、M10 记忆图谱 / 整理 / CLI / service 集成（`test_memory_graph.py`、`test_memory_consolidate.py`、`test_m10_cli.py`、`test_m10_resume.py`、`test_m10_service.py`）；M11 规则事件 / 健康审计 / 通用资产写入（`test_m11_assets_events.py`）与桌面控制器 / GUI 冒烟 / 本地裸仓库 bootstrap→写入→sync×2→materialize×2 链路（`test_m11_desktop.py`）。
+- `server/mcp_server/tests/`：工具定义数量（14）、`get_context` 本地读取与预算模式、5 个记忆工具离线全链路 / 校验 / 损坏自愈、M11 新增 `asset_add / rule_feedback / rule_audit` 与自动 `surfaced` 记录、CLI 子进程全链路（`test_m11_tools.py`）、异常转 `error`。
+- 打包冒烟：`uv run --extra tray pyinstaller deploy/vault_desktop.spec --noconfirm --clean` 产物在隔离 `HARNESS_HOME` 下跑通 `--headless-status`、真实本地裸仓库上 `--run-service run --mode sync` 两次（含新增规则提交推送）并落 `service.log` / `last-run.json`。
+- 桌面 GUI 冒烟：tkinter 可创建窗口时验证首次模式选择、客户端标签（无模型配置）与服务端标签（含模型配置）、顶部「返回模式选择」入口与标签选中切换；无显示环境自动跳过。
 - `tests/deploy/`：nginx location ↔ FastAPI 路由一致性、旧团队链路 404 与默认不注册、CORS 白名单、compose 必填密钥与回环绑定、`.env.example` 完整性。

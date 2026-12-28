@@ -133,7 +133,9 @@ def test_summary_counts(vault_root: Path) -> None:
     summary = vault_summary(vault_root)
 
     assert summary["harness"]["rules"] == 1
-    assert summary["harness_total"] == 1
+    # 骨架自带一份通用规则提炼 Skill，也计入 harness 资产总数
+    assert summary["harness"]["skills"] == 1
+    assert summary["harness_total"] == 2
     assert summary["projects"] == ["demo"]
     # 规则总数含顶层与项目内，踩坑/场景只按项目统计
     assert summary["rules_total"] == 2

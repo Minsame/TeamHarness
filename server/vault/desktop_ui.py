@@ -1,0 +1,485 @@
+"""个人金库轻量桌面界面（tkinter，标准库，无控制台依赖）。"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+from typing import Any, Callable
+
+from server.vault import desktop, rule_health, service
+
+
+class _Tooltip:
+    def __init__(self, widget: tk.Widget, text: str) -> None:
+        self.widget = widget
+        self.text = text
+        self.tip: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._show)
+        widget.bind("<Leave>", self._hide)
+
+    def _show(self, _event: Any = None) -> None:
+        if self.tip is not None:
+            return
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + 24
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x}+{y}")
+        label = tk.Label(
+            self.tip,
+            text=self.text,
+            justify="left",
+            background="#fffbe6",
+            relief="solid",
+            borderwidth=1,
+            padx=8,
+            pady=6,
+            wraplength=360,
+        )
+        label.pack()
+
+    def _hide(self, _event: Any = None) -> None:
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
+
+
+class DesktopApp:
+    def __init__(self, root: tk.Tk, config: desktop.DesktopConfig | None = None) -> None:
+        self.root = root
+        self.config = config
+        self.mode = config.mode if config else ""
+        self.root.title("个人金库")
+        self.root.geometry("920x680")
+        self.root.minsize(760, 560)
+        self._busy = False
+        self._container = ttk.Frame(self.root, padding=12)
+        self._container.pack(fill="both", expand=True)
+        if config is None:
+            self._show_mode_chooser()
+        else:
+            self._show_main()
+
+    def _clear(self) -> None:
+        for child in self._container.winfo_children():
+            child.destroy()
+
+    # ------------------------------------------------------------------
+    # 首次启动 / 切换模式
+    # ------------------------------------------------------------------
+    def _show_mode_chooser(self) -> None:
+        self._clear()
+        frame = ttk.Frame(self._container)
+        frame.pack(expand=True)
+        ttk.Label(frame, text="选择运行模式", font=("", 16, "bold")).pack(pady=(0, 18))
+        self.mode_var = tk.StringVar(value=self.mode or desktop.MODE_CLIENT)
+        ttk.Radiobutton(
+            frame,
+            text="客户端（同步 / 物化 / 状态）",
+            value=desktop.MODE_CLIENT,
+            variable=self.mode_var,
+        ).pack(anchor="w", pady=6)
+        ttk.Radiobutton(
+            frame,
+            text="服务端（同步 + 模型配置 + 夜间整理）",
+            value=desktop.MODE_SERVER,
+            variable=self.mode_var,
+        ).pack(anchor="w", pady=6)
+        ttk.Button(frame, text="继续", command=self._choose_mode).pack(pady=(22, 0))
+
+    def _choose_mode(self) -> None:
+        mode = self.mode_var.get()
+        if mode not in desktop.MODES:
+            return
+        base = self.config or desktop.DesktopConfig()
+        base.mode = mode
+        if mode == desktop.MODE_SERVER:
+            if not base.nightly_at:
+                base.nightly_at = service.DEFAULT_NIGHTLY_AT
+            if not base.env_file:
+                base.env_file = str(desktop.default_env_file())
+        self.config = base
+        self.mode = mode
+        self._show_main()
+
+    def _back_to_modes(self) -> None:
+        self._collect_config(silent=True)
+        self.mode = ""
+        self._show_mode_chooser()
+
+    # ------------------------------------------------------------------
+    # 主界面
+    # ------------------------------------------------------------------
+    def _show_main(self) -> None:
+        self._clear()
+        cfg = self.config or desktop.DesktopConfig(mode=self.mode)
+        self.config = cfg
+        self.mode = cfg.mode
+        top = ttk.Frame(self._container)
+        top.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            top,
+            text=f"个人金库 · {desktop.MODE_LABELS.get(cfg.mode, '')}模式",
+            font=("", 14, "bold"),
+        ).pack(side="left")
+        ttk.Button(top, text="返回模式选择", command=self._back_to_modes).pack(side="right")
+        help_label = tk.Label(top, text="?", foreground="#1f5fbf", cursor="question_arrow")
+        help_label.pack(side="right", padx=8)
+        _Tooltip(
+            help_label,
+            "客户端只负责同步、物化到本机 coding 工具和查看状态；"
+            "服务端还负责模型配置与每日夜间整理。配置保存在本机用户目录。",
+        )
+
+        self.notebook = ttk.Notebook(self._container)
+        self.notebook.pack(fill="both", expand=True)
+
+        self._build_config_tab()
+        self._build_schedule_tab()
+        if cfg.mode == desktop.MODE_SERVER:
+            self._build_model_tab()
+        self._build_status_tab()
+
+        self.result_box = tk.Text(self._container, height=7, wrap="word")
+        self.result_box.pack(fill="x", pady=(8, 0))
+        self.result_box.insert("1.0", "就绪")
+        self.result_box.configure(state="disabled")
+
+    def _add_tab(self, title: str) -> ttk.Frame:
+        frame = ttk.Frame(self.notebook, padding=12)
+        self.notebook.add(frame, text=title)
+        return frame
+
+    def _field(self, parent: ttk.Frame, row: int, label: str, value: str) -> tk.StringVar:
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=5)
+        var = tk.StringVar(value=value)
+        ttk.Entry(parent, textvariable=var, width=64).grid(row=row, column=1, sticky="ew", pady=5, padx=(10, 0))
+        return var
+
+    def _build_config_tab(self) -> None:
+        frame = self._add_tab("基本配置")
+        frame.columnconfigure(1, weight=1)
+        cfg = self.config or desktop.DesktopConfig()
+        self.account_var = self._field(frame, 0, "账号", cfg.account)
+        self.vault_url_var = self._field(frame, 1, "仓库地址", cfg.vault_url)
+        self.local_root_var = self._field(frame, 2, "本机 vault 路径", cfg.local_root)
+        self.remote_var = self._field(frame, 3, "Git 远端名", cfg.remote or "origin")
+        self.softwares_var = self._field(frame, 4, "物化软件（逗号分隔，留空自动探测）", ",".join(cfg.softwares))
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=5, column=0, columnspan=2, sticky="w", pady=(16, 0))
+        self.save_button = ttk.Button(buttons, text="保存配置", command=self._on_save)
+        self.save_button.pack(side="left")
+        self.bootstrap_button = ttk.Button(buttons, text="初始化 / 拉取仓库", command=self._on_bootstrap)
+        self.bootstrap_button.pack(side="left", padx=8)
+        self.materialize_button = ttk.Button(buttons, text="物化到本机", command=self._on_materialize)
+        self.materialize_button.pack(side="left")
+
+    def _build_schedule_tab(self) -> None:
+        frame = self._add_tab("同步与计划")
+        cfg = self.config or desktop.DesktopConfig()
+        self.sync_enabled_var = tk.BooleanVar(value=cfg.sync_enabled)
+        ttk.Checkbutton(frame, text="登录时自动同步", variable=self.sync_enabled_var).pack(anchor="w", pady=4)
+        self.nightly_enabled_var: tk.BooleanVar | None = None
+        self.nightly_at_var: tk.StringVar | None = None
+        if cfg.mode == desktop.MODE_SERVER:
+            row = ttk.Frame(frame)
+            row.pack(anchor="w", pady=4)
+            self.nightly_enabled_var = tk.BooleanVar(value=cfg.nightly_enabled)
+            ttk.Checkbutton(row, text="每日夜间整理", variable=self.nightly_enabled_var).pack(side="left")
+            ttk.Label(row, text="时间").pack(side="left", padx=(16, 6))
+            self.nightly_at_var = tk.StringVar(value=cfg.nightly_at or service.DEFAULT_NIGHTLY_AT)
+            ttk.Entry(row, textvariable=self.nightly_at_var, width=8).pack(side="left")
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="w", pady=(16, 0))
+        ttk.Button(buttons, text="保存配置", command=self._on_save).pack(side="left")
+        ttk.Button(buttons, text="立即同步", command=self._on_sync).pack(side="left", padx=8)
+        ttk.Button(buttons, text="安装计划任务", command=self._on_install_schedule).pack(side="left")
+        ttk.Button(buttons, text="卸载计划任务", command=self._on_uninstall_schedule).pack(side="left", padx=8)
+        if cfg.mode == desktop.MODE_SERVER:
+            ttk.Button(buttons, text="立即夜间整理", command=self._on_nightly).pack(side="left")
+
+    def _build_model_tab(self) -> None:
+        frame = self._add_tab("模型配置")
+        frame.columnconfigure(1, weight=1)
+        values = desktop.read_model_config(self.config)
+        ttk.Label(frame, text="提供方").grid(row=0, column=0, sticky="w", pady=5)
+        self.provider_var = tk.StringVar(value=values.get("LLM_PROVIDER") or "openai")
+        ttk.Combobox(
+            frame,
+            textvariable=self.provider_var,
+            values=("openai", "anthropic"),
+            state="readonly",
+            width=20,
+        ).grid(row=0, column=1, sticky="w", pady=5, padx=(10, 0))
+        self.base_url_var = self._field(frame, 1, "LLM_BASE_URL", values.get("LLM_BASE_URL", ""))
+        ttk.Label(frame, text="LLM_API_KEY").grid(row=2, column=0, sticky="w", pady=5)
+        self.api_key_var = tk.StringVar(value=values.get("LLM_API_KEY", ""))
+        ttk.Entry(frame, textvariable=self.api_key_var, show="*", width=64).grid(
+            row=2, column=1, sticky="ew", pady=5, padx=(10, 0)
+        )
+        self.model_var = self._field(frame, 3, "LLM_MODEL", values.get("LLM_MODEL", ""))
+        ttk.Button(frame, text="保存模型配置", command=self._on_save_model).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(16, 0)
+        )
+
+    def _build_status_tab(self) -> None:
+        frame = self._add_tab("状态与日志")
+        top = ttk.Frame(frame)
+        top.pack(fill="x")
+        ttk.Button(top, text="刷新状态", command=self._refresh_status).pack(side="left")
+        ttk.Button(top, text="运行健康审计", command=self._run_audit).pack(side="left", padx=8)
+        sub = ttk.Notebook(frame)
+        sub.pack(fill="both", expand=True, pady=(10, 0))
+        self.overview_box = self._readonly_tab(sub, "概览")
+        self.log_box = self._readonly_tab(sub, "服务日志")
+        self.conflict_box = self._readonly_tab(sub, "冲突留档")
+        self.audit_box = self._readonly_tab(sub, "资产审计")
+        self._refresh_status()
+
+    @staticmethod
+    def _readonly_tab(notebook: ttk.Notebook, title: str) -> tk.Text:
+        frame = ttk.Frame(notebook, padding=6)
+        notebook.add(frame, text=title)
+        box = tk.Text(frame, wrap="word")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=box.yview)
+        box.configure(yscrollcommand=scroll.set, state="disabled")
+        box.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        return box
+
+    @staticmethod
+    def _set_text(box: tk.Text, text: str) -> None:
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.insert("1.0", text)
+        box.configure(state="disabled")
+
+    def _collect_config(self, *, silent: bool = False) -> desktop.DesktopConfig | None:
+        cfg = self.config or desktop.DesktopConfig(mode=self.mode)
+        if hasattr(self, "account_var"):
+            cfg.account = self.account_var.get().strip()
+            cfg.vault_url = self.vault_url_var.get().strip()
+            cfg.local_root = self.local_root_var.get().strip()
+            cfg.remote = self.remote_var.get().strip() or "origin"
+            cfg.softwares = [
+                item.strip() for item in self.softwares_var.get().split(",") if item.strip()
+            ]
+        if hasattr(self, "sync_enabled_var"):
+            cfg.sync_enabled = bool(self.sync_enabled_var.get())
+        if cfg.mode == desktop.MODE_SERVER:
+            if self.nightly_enabled_var is not None:
+                cfg.nightly_enabled = bool(self.nightly_enabled_var.get())
+            if self.nightly_at_var is not None:
+                cfg.nightly_at = self.nightly_at_var.get().strip() or service.DEFAULT_NIGHTLY_AT
+            if not cfg.env_file:
+                cfg.env_file = str(desktop.default_env_file())
+        self.config = cfg
+        if silent:
+            return cfg
+        return cfg
+
+    def _save_config_internal(self) -> desktop.DesktopConfig | None:
+        cfg = self._collect_config()
+        if cfg is None:
+            return None
+        try:
+            saved = desktop.save_config(cfg)
+        except desktop.DesktopError as exc:
+            messagebox.showerror("配置错误", str(exc))
+            return None
+        self.config = saved
+        self._append_result(f"配置已保存：{desktop.config_path()}")
+        return saved
+
+    def _on_save(self) -> None:
+        self._save_config_internal()
+
+    def _on_save_model(self) -> None:
+        cfg = self._save_config_internal()
+        if cfg is None:
+            return
+        try:
+            target = desktop.save_model_config(
+                cfg,
+                provider=self.provider_var.get(),
+                base_url=self.base_url_var.get(),
+                api_key=self.api_key_var.get(),
+                model=self.model_var.get(),
+            )
+            desktop.save_config(cfg)
+        except desktop.DesktopError as exc:
+            messagebox.showerror("模型配置错误", str(exc))
+            return
+        self._append_result(f"模型配置已保存：{target}")
+
+    def _append_result(self, text: str) -> None:
+        if not hasattr(self, "result_box"):
+            return
+        self.result_box.configure(state="normal")
+        self.result_box.insert("end", ("\n" if self.result_box.get("1.0", "end").strip() else "") + text)
+        self.result_box.see("end")
+        self.result_box.configure(state="disabled")
+
+    def _run_async(self, label: str, fn: Callable[[], Any]) -> None:
+        if self._busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行")
+            return
+        self._busy = True
+        self._append_result(f"{label}：执行中…")
+        results: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+        def worker() -> None:
+            try:
+                results.put(("ok", fn()))
+            except Exception as exc:  # noqa: BLE001 - 界面要把错误显示出来
+                results.put(("err", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        def poll() -> None:
+            try:
+                kind, payload = results.get_nowait()
+            except queue.Empty:
+                self.root.after(100, poll)
+                return
+            self._busy = False
+            if kind == "ok":
+                self._append_result(f"{label}：完成\n{self._format_result(payload)}")
+            else:
+                self._append_result(f"{label}：失败\n{payload}")
+                messagebox.showerror(label, str(payload))
+
+        self.root.after(100, poll)
+
+    @staticmethod
+    def _format_result(payload: Any) -> str:
+        if isinstance(payload, str):
+            return payload
+        try:
+            return json.dumps(payload, ensure_ascii=False, indent=2)
+        except TypeError:
+            return str(payload)
+
+    def _on_bootstrap(self) -> None:
+        cfg = self._save_config_internal()
+        if cfg is None:
+            return
+        self._run_async(
+            "初始化 / 拉取仓库",
+            lambda: desktop.bootstrap_from_config(cfg),
+        )
+        self._after_task_refresh()
+
+    def _on_materialize(self) -> None:
+        cfg = self._save_config_internal()
+        if cfg is None:
+            return
+        self._run_async("物化到本机", lambda: desktop.materialize_from_config(cfg))
+
+    def _on_sync(self) -> None:
+        cfg = self._save_config_internal()
+        if cfg is None:
+            return
+        self._run_async("立即同步", lambda: desktop.sync_now(cfg))
+        self._after_task_refresh()
+
+    def _on_install_schedule(self) -> None:
+        cfg = self._save_config_internal()
+        if cfg is None:
+            return
+        self._run_async("安装计划任务", lambda: desktop.install_schedules(cfg))
+        self._after_task_refresh()
+
+    def _on_uninstall_schedule(self) -> None:
+        self._run_async("卸载计划任务", lambda: desktop.uninstall_schedules())
+        self._after_task_refresh()
+
+    def _on_nightly(self) -> None:
+        cfg = self._save_config_internal()
+        if cfg is None:
+            return
+        self._run_async("立即夜间整理", lambda: desktop.nightly_now(cfg))
+
+    def _after_task_refresh(self) -> None:
+        self.root.after(1200, self._refresh_status)
+
+    def _refresh_status(self) -> None:
+        cfg = None
+        try:
+            cfg = desktop.load_config()
+        except desktop.DesktopError:
+            cfg = self.config
+        try:
+            snapshot = desktop.status_snapshot(cfg, query_tasks=False)
+        except Exception as exc:  # noqa: BLE001
+            self._set_text(self.overview_box, f"状态读取失败：{exc}")
+            return
+        overview = [
+            f"模式：{snapshot.get('mode_label') or '未选择'}",
+            f"账号：{snapshot.get('account') or '（未配置）'}",
+            f"激活账号：{snapshot.get('active_account') or '（无）'}",
+            f"设备：{snapshot.get('device_id') or '（无）'}",
+            f"vault：{snapshot.get('local_root') or '（未配置）'}",
+            f"仓库就绪：{'是' if snapshot.get('vault_ready') else '否'}",
+            f"资产：{snapshot.get('vault_summary', {}).get('harness_total', 0)} 条",
+        ]
+        last = snapshot.get("last_run")
+        if last:
+            overview.append(
+                f"最近运行：{last.get('at', '')} {last.get('mode', '')} "
+                f"{'成功' if last.get('ok') else '失败'} {last.get('message', '')}"
+            )
+        self._set_text(self.overview_box, "\n".join(overview))
+        self._set_text(self.log_box, snapshot.get("log_tail") or "（暂无日志）")
+        conflicts = snapshot.get("conflicts") or []
+        if conflicts:
+            lines = []
+            for item in conflicts:
+                lines.append(f"{item['name']}：{item['path']}")
+                for name in item.get("files") or []:
+                    lines.append(f"  - {name}")
+            self._set_text(self.conflict_box, "\n".join(lines))
+        else:
+            self._set_text(self.conflict_box, "（暂无冲突留档）")
+
+    def _run_audit(self) -> None:
+        cfg = self._collect_config()
+        if cfg is None:
+            return
+        root = desktop.vault_root_of(cfg)
+        if not root.is_dir():
+            messagebox.showerror("审计失败", f"vault 目录不存在：{root}")
+            return
+        try:
+            report = rule_health.audit_vault(root)
+            text = rule_health.render_audit_report(report, limit=100)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("审计失败", str(exc))
+            return
+        self._set_text(self.audit_box, text)
+
+
+def run_desktop() -> int:
+    try:
+        config = desktop.load_config()
+    except desktop.DesktopError as exc:
+        config = None
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("配置读取失败", str(exc))
+        root.destroy()
+    root = tk.Tk()
+    if config is None:
+        app = DesktopApp(root, config=None)
+    else:
+        app = DesktopApp(root, config=config)
+    root.mainloop()
+    return 0
+
+
+__all__ = ["DesktopApp", "run_desktop"]

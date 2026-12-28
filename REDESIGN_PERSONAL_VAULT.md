@@ -356,6 +356,7 @@ M2 的验收额外加一条：**远端整份留档且本地零丢失**。两侧�
 | M8 个人档案层 | 完成 | 新增 `memory.py`（个人档案 `harness/memory/M0xx.md`，偏好 / 个人信息 / 近期关注）与 `test_memory.py` 23 条；命令 `harness memory add / list`；接入 `scan_local` / nightly（`nightly-v2`）/ resume / context / inject / adopt / 同步回推 |
 | M9 个人本体层与统一索引 | 完成 | 新增 `asset_meta.py`（规则与个人档案统一 frontmatter 解析 / 并集合并）；`memory.py` 新增 `term` 常用语 / `entity` 描述对象与 `aliases / related`；resume / context / inject 改为统一资产索引（按分类分组、个人档案与同分类规则相邻、别名参与 BM25），`context` 升 `vault-context-v2`；夜间批保留并取并集元数据（`nightly-v3`）；新增 `test_ontology.py` 26 条 |
 | M10 个人记忆图谱 | 完成 | 新增 `memory_graph.py`（SQLite 侧车：节点/边/观察/情节、可重建、损坏隔离自愈、混合检索与图扩展、实体/画像/时间线、扫描+BM25 回退）与 `memory_consolidate.py`（观察整理、置信度门槛、supersede 失效、关系边、needs_review、无模型确定性模式）；`asset_meta / memory / resume` 扩展事实元数据与注入过滤；`service` 在 sync/nightly 后刷新图谱并整理观察；CLI `memory search/entity/timeline/remember/observations/consolidate/profile` 与 `graph rebuild/status`；MCP 新增 5 个离线记忆工具（总 11） |
+| M11 反馈闭环、通用写入与轻量桌面端 | 完成（Gitee 真实远端待公钥） | 新增 `rule_events.py`（本地明细 + 按设备紧凑汇总事件，自动 recorded surfaced）、`rule_health.py`（只读健康审计）、`assets.py`（rule/gotcha/scenario/memory 通用写入 + 自动编号 + 图刷新）、`desktop.py / desktop_ui.py`（客户端 / 服务端双模式 tkinter 桌面程序）与 PyInstaller spec（约 35 MB）；`evidence_notes` 证据摘要持久化；`harness asset add / rule feedback / audit`、MCP 新增 3 工具（总 14）；`layout.py` 内置通用提炼 Skill `rule-curation.md` 并随物化下发 |
 
 全量回归（M3 交付时）：**2779 passed / 3 failed / 16 skipped**，三个红与 M0 基线完全一致（`test_llm_provider` 两条、`test_dashboard_visual` 一条），无新增失败。`server/vault` 自身 81 条全绿。
 
@@ -396,6 +397,19 @@ M10 个人记忆图谱（`memory_graph.py` / `memory_consolidate.py` / `asset_me
 - **服务与同步**：`run_sync` 成功后自动重建图谱（失败只记 `detail.graph` 不阻断同步）；`run_nightly` 在 `adopt` 后整理观察、刷新图谱并回推，整理异常使 `ok=false` 但已落盘变更仍回推；`.harness-cache/` 与 `distilled/*/` 经 `.git/info/exclude` 本地排除（保留 `distilled/manifest.json` 可随同步下发），SQLite 侧车与整理审计不会进 Git 导致二次同步脏提交。
 - **工具与跨设备**：CLI `memory search / entity / timeline / remember / observations / consolidate / profile`、`graph rebuild / status` 与 5 个 MCP 工具（总 11）全离线；测试覆盖每链路至少两轮（含 CLI 行为与 MCP 离线调用）、损坏库自愈、图谱不可用回退、模型失败保留观察、跨设备 A→B→A 同步后图谱与检索一致，并另做真实 CLI 子进程冒烟。
 - **测试判定说明**：`scan_local` 对非 UTF-8 文件按既有约定跳过（不崩溃、不影响其余资产）；`resume` 对损坏 YAML frontmatter 按无元数据兜底；日期边界以 `date.today()` 相对计算，`valid_to == today` 仍有效、`valid_from == today` 已生效。
+
+M11 全量回归：**3171 passed / 1 failed / 4 skipped**，唯一红仍是 M0 基线就有的 `test_dashboard_data_field_order_stable`（DashboardData 多出 `convergence` 字段致字段顺序错位），无新增失败。`server/vault/tests` + `server/mcp_server/tests` 合计 **440 passed**（较 M10 的 412 新增 28 条：`test_m11_assets_events.py` 11、`test_m11_tools.py` 8、`test_m11_desktop.py` 9；既有 `test_layout / test_ontology / test_materialize / test_mcp_server` 按新行为同步调整）。
+
+M11 反馈闭环、通用写入与轻量桌面端（`rule_events.py` / `rule_health.py` / `assets.py` / `desktop.py` / `desktop_ui.py` / `asset_meta.py` / `memory.py` / `memory_consolidate.py` / `context.py` / `cli.py` / `layout.py` / `service.py` / `mcp_server/tools.py`）行为边界：
+
+- **事件分两级存储**：本机明细 `.harness-cache/usage/events.jsonl` 可保留备注 / 任务号（最长 240 字）；跨设备汇总 `usage/<device_id>.jsonl` 只写 `eid / ts / asset_id / event / project / source` 脱敏字段，随 sync 提交；读取合并本地与 `usage/*.jsonl` 按 `eid` 去重、坏行跳过、时间升序，支持按资产 / 事件 / 来源 / 时间 / 条数过滤；短 ID 事件带项目时优先归到 `projects/<project>` 同名资产，避免误算到全局同名规则。`surfaced` 仅在 `context / inject / memory search` 与 MCP `get_context / memory_search` 返回时自动记录，纯库函数默认静默。
+- **审计只建议不自动改删**：`audit_vault` 输出 `ok / review / orphan / stale` 及原因、指标；结构孤岛、超期未用、失败占比高、漏触发、误导 / 纠正、冲突、踩坑缺场景、证据只有 ID 无摘要、重名、过期 / 待复核分别给出复核 / 合并 / 归档建议；`deprecated` 不审计。阈值可配，低频未用不直接判死。
+- **证据摘要持久化**：`evidence_notes` 作为列表字段进入元数据并集与个人档案读写，`memory consolidate` 在有模型创建 / 更新和无模型确定性更新时都写入 `"<obs_id>: <摘要>"`，旧资产有 `evidence` 无摘要会被审计提示补全。
+- **通用资产写入**：`add_asset` 自动编号、正文重复不新建、踩坑强制绑定已存在同项目场景；写入后刷新图谱，刷新失败返回 `graph_refreshed=false` 与 warning 而不丢已写文件；场景支持触发上下文 / 期望行为；项目名做了路径穿越校验。
+- **Skill 与工具**：`harness/skills/rule-curation.md` 随骨架创建（不覆盖修改）并进入物化清单；CLI 新增 `asset add / rule feedback / audit` 与 `memory add --evidence-notes`；MCP 工具 11 → 14（`asset_add / rule_feedback / rule_audit`），`get_context` 与 `memory_search` 自动记录 `surfaced`。
+- **桌面双模式**：客户端保存配置时剥离 `env_file / nightly`，禁止保存模型配置与夜间整理；服务端额外校验夜间时间、写入 `llm.env`（API Key 留空沿用已有，界面不回显密钥）并允许夜间整理。两种模式的立即操作都走 `service.run_once`，与计划任务共享日志与 `last-run.json`；计划任务客户端只装登录 sync，服务端装 sync + nightly。
+- **打包验证**：PyInstaller one-folder 产物 `dist/personal-vault/personal-vault.exe` 约 35 MB；`console=False` 下入口对 stdout/stderr 为 None 兜底；构建排除重依赖后通过 `server.recall` 包懒加载（只引 bm25 时不再带出 FastAPI / SQLAlchemy），避免「开发机能跑、打包缺模块」。打包 exe 实测 `--headless-status`、真实本地裸仓库上两次 `--run-service run --mode sync`（含新增规则提交并推送、写 `service.log` / `last-run.json`）通过；GUI 冒烟验证首次模式选择、返回入口、客户端无模型页 / 服务端有模型页与标签切换。
+- **遗留**：Gitee 个人 vault 远端仍因本机 SSH 公钥未在账号生效而无法做真实跨设备验证；其余链路已用本地裸仓库和真实打包 exe 验证。桌面端目前仅支持 Windows 计划任务，非 Windows 需自行用 cron 调用 `harness service run`。
 
 M9 个人本体层与统一索引（`asset_meta.py` / `memory.py` / `resume.py` / `context.py` / `nightly.py`）：`server/vault` 313 条 + `server/mcp_server` 54 条 = **367 条全绿**，其中新增 `test_ontology.py` 26 条、`test_memory.py` 23 条。
 

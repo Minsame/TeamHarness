@@ -109,6 +109,7 @@ def vault_context(
     since: str = "",
     query: str = "",
     top_k: int = DEFAULT_TOP_K,
+    surface_source: str = "",
 ) -> dict[str, Any]:
     """装配完整上下文载荷（离线）。
 
@@ -160,6 +161,20 @@ def vault_context(
         },
     }
     payload["markdown"] = render_context(payload, resume_brief=resume_brief)
+    if surface_source:
+        from server.vault import rule_events
+
+        surfaced_ids = [
+            str(item.get("qualified_id") or item.get("asset_id") or "")
+            for group in unified_index
+            for item in group.get("items") or []
+        ]
+        rule_events.record_surfaced(
+            base,
+            surfaced_ids,
+            project=selected,
+            source=surface_source,
+        )
     return payload
 
 
@@ -217,6 +232,7 @@ def build_injection(
     query: str = "",
     top_k: int = DEFAULT_INJECTION_TOP_K,
     budget_chars: int = DEFAULT_INJECTION_BUDGET,
+    surface_source: str = "",
 ) -> str:
     """生成每轮注入文本（离线、确定性、受字数预算约束）。
 
@@ -272,16 +288,19 @@ def build_injection(
         else:
             add("- （暂无）")
 
-    index_lines = [
-        render_index_line(ref.to_dict(), show_group=True)
-        for ref in ordered_refs([*brief.memories, *brief.rules])
+    index_refs = ordered_refs([*brief.memories, *brief.rules])
+    index_lines: list[tuple[str, str]] = [
+        (render_index_line(ref.to_dict(), show_group=True), ref.qualified_id)
+        for ref in index_refs
     ]
+    surfaced_ids: list[str] = []
     if index_lines:
         if add("## 资产索引（规则与个人档案同级，按分类；需要正文时按路径读取）"):
             shown = 0
-            for line in index_lines:
+            for line, ref_id in index_lines:
                 if not add(line):
                     break
+                surfaced_ids.append(ref_id)
                 shown += 1
             remaining = len(index_lines) - shown
             if remaining > 0:
@@ -292,6 +311,15 @@ def build_injection(
     else:
         add("## 资产索引（规则与个人档案同级，按分类）")
         add("- （暂无资产）")
+    if surface_source and surfaced_ids:
+        from server.vault import rule_events
+
+        rule_events.record_surfaced(
+            base,
+            surfaced_ids,
+            project=selected,
+            source=surface_source,
+        )
     return "\n".join(kept).rstrip() + "\n"
 
 
@@ -303,6 +331,7 @@ def write_injection(
     query: str = "",
     top_k: int = DEFAULT_INJECTION_TOP_K,
     budget_chars: int = DEFAULT_INJECTION_BUDGET,
+    surface_source: str = "",
 ) -> Path:
     """把注入文本写到 `<vault>/.harness-cache/injection.md` 并返回路径。
 
@@ -317,6 +346,7 @@ def write_injection(
         query=query,
         top_k=top_k,
         budget_chars=budget_chars,
+        surface_source=surface_source,
     )
     target = base / INJECTION_CACHE_RELPATH
     target.parent.mkdir(parents=True, exist_ok=True)

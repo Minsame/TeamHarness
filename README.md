@@ -49,7 +49,10 @@ harness status
 | `harness context` | 完整上下文（本体背景 + 续接简报 + 统一资产索引，离线） |
 | `harness inject` | 输出每轮注入文本（受字数预算约束）；`--write` 写到 `.harness-cache/injection.md` |
 | `harness dossier <项目>` | 生成项目档案草稿到 `distilled/`，`--apply` 才落地到 `projects/<项目>/docs/` |
-| `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --scope / --status confirmed\|inferred\|candidate\|deprecated / --confidence / --valid-from / --valid-to / --evidence / --supersedes / --json`；内容完全重复时不新建（已失效条目除外） |
+| `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --scope / --status confirmed\|inferred\|candidate\|deprecated / --confidence / --valid-from / --valid-to / --evidence / --evidence-notes / --supersedes / --json`；内容完全重复时不新建（已失效条目除外） |
+| `harness asset add <rule\|gotcha\|scenario\|memory> <正文>` | 模型通用写入入口：自动编号并刷新图谱；`--project` 写项目资产，踩坑必须带已存在的 `--scenario`；`--title / --category / --tags / --aliases / --related / --evidence / --evidence-notes / --status / --confidence / --valid-from / --valid-to / --json` |
+| `harness rule feedback <资产ID> <事件>` | 记录规则触发 / 生效 / 失败 / 误判 / 冲突 / 漏触发等事件：`--project / --task-id / --note / --source / --json`；本地明细含备注，跨设备汇总只同步脱敏摘要 |
+| `harness audit` | 规则库健康审计（只读，不改删）：孤岛、效果异常、漏触发、误导、冲突、踩坑缺场景、证据无摘要、重复标题、过期 / 待复核；`--kind / --status ok\|review\|orphan\|stale / --stale-days / --review-days / --orphan-days / --limit / --json` |
 | `harness memory list` | 列出个人档案（含状态 / 范围 / 标签 / 别名 / 关联），`--category` 过滤，`--json` 输出结构化结果 |
 | `harness memory search [查询]` | 混合检索当前有效资产（BM25 + 1~2 跳图谱扩展）：`--kind / --project / --entity / --scope / --as-of / --depth / --limit / --include-inactive / --json` |
 | `harness memory entity <名称>` | 查实体（ID / 标题 / 别名）的信息与关系网：`--depth / --limit / --as-of / --include-inactive / --json` |
@@ -107,7 +110,26 @@ harness graph status --json
 - **短期观察**：`memory remember` / MCP `memory_remember` 写入本机侧车，默认 TTL 14 天，分类沿用 `preference / profile / context / term / entity`；不进 Git、不跨设备同步，未整理的观察过期后不再进入整理批次。
 - **夜间整理**：`harness service run --mode nightly` 在拉取 → 夜间批 → `adopt` 之后执行 `consolidate_memories`：有模型时把 pending 观察按 schema 整理为创建 / 更新 / 替代 / 关系 / 丢弃；置信度 ≥ 0.75 才落盘为 `harness/memory/M0xx.md`（`status=inferred`），低置信、缺证据、schema 异常等进入 `needs_review` 并保留观察；无模型时只做确定性去重（无匹配观察保持 pending，不误标待确认）。冲突时旧条目标 `deprecated` + `valid_to` + `superseded_by`，新条目写 `supersedes`；推断关系边只写图谱，不改规则正文。整理报告落 `distilled/memory-consolidate/{last,pending}.json`（本机审计，不进 Git）。
 - **同步联动**：`sync` 成功后自动重建图谱，`nightly` 在整理后再重建并回推；`.harness-cache/` 与 `distilled/*/` 由 `.git/info/exclude` 本地排除，但 `distilled/manifest.json` 仍随同步下发（`distilled/` 整体在默认 `.gitignore` 中不入库）。
-- **MCP 工具**：`server/mcp_server` 现暴露 11 个工具：原有 `get_context` 与 5 个停用的团队工具，加上 5 个离线记忆工具 `memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`（均只读写本机 vault / 侧车，不访问网络）。
+- **MCP 工具**：`server/mcp_server` 现暴露 14 个工具：原有 `get_context` 与 5 个停用的团队工具，加上 5 个离线记忆工具 `memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`，以及 M11 新增的 `asset_add / rule_feedback / rule_audit`（均只读写本机 vault / 侧车，不访问网络）。`get_context` 与 `memory_search` 命中资产时会自动记录 `surfaced` 事件。
+
+### 规则触发 / 效果记录、审计与提炼 Skill（M11）
+
+```bash
+# 写入规则 / 踩坑 / 场景 / 个人档案（自动编号；踩坑必须关联场景）
+harness asset add rule "发版前必须跑全量回归" --title "发版回归" --tags release,testing
+harness asset add scenario "部署缺依赖时进程直接退出" --project demo --trigger-context "执行部署脚本" --expected-behavior "先检查依赖"
+harness asset add gotcha "忘记检查依赖导致脚本静默退出" --project demo --scenario S0001
+
+# 规则触发与效果反馈
+harness rule feedback R001 applied --task-id task-1
+harness rule feedback R001 success --note "帮模型避开了回退"
+harness audit                       # 人读审计报告；--json 给结构化结果
+```
+
+- **事件模型（`rule_events.py`）**：事件类型 `surfaced / applied / success / failed / misleading / not_applicable / corrected / conflict / trigger_miss / scenario_pass / scenario_fail`。本机明细写 `.harness-cache/usage/events.jsonl`（可带对话备注与任务号）；跨设备汇总写 `usage/<device_id>.jsonl`（只含事件 ID、时间、资产、事件、项目、来源，不含原文 / 备注，随 `harness sync` 提交）。`context / inject`、CLI `memory search` 与 MCP `get_context / memory_search` 会自动记录 `surfaced`，其余事件由模型或人通过 `rule feedback` / `rule_feedback` 写入。
+- **只读审计（`rule_health.py`）**：按 `ok / review / orphan / stale` 分类给出复核、合并、归档建议，不自动修改或删除资产。覆盖结构孤岛、长期未使用、失败占比过高、漏触发、误导 / 纠正、冲突上报、踩坑缺场景关联、证据只有 ID 没有摘要、重复标题、过期 / 即将过期、复核过旧；已 `deprecated` 的条目跳过。事件里只写短 ID（如 `R001`）且带 `--project demo` 时，优先归到 `demo/R001`，不会误算到全局同名规则。
+- **证据摘要持久化**：frontmatter 新增 `evidence_notes`（与 `evidence` 对应），`memory remember` / `memory consolidate` 落盘个人档案时自动写入 `"<观察ID>: <观察摘要>"`，避免以后 `evidence` 只剩找不到的 ID。
+- **通用规则提炼 Skill**：`harness/skills/rule-curation.md`（模板内置于 `layout.py`，`ensure_layout` 首次创建、不覆盖用户修改，随 `materialize` 物化到各编码软件）说明何时提炼、如何选 kind / category、先查重、证据摘要、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本等约定，供没有专用开发插件的通用编码模型直接使用。
 
 ### 后台同步服务（Windows）
 
@@ -125,6 +147,25 @@ harness service uninstall --mode sync                                     # 删�
 - 结果写入 `%APPDATA%\harness\logs\service.log` 与 `%APPDATA%\harness\service\last-run.json`（`HARNESS_HOME` 可覆盖）。
 - `--mode sync`：本机提交 → 拉取裁决 → 推送 → 成功后重建本机记忆图谱；`--mode nightly`：拉取 → 夜间批 → 合入清单 → 整理短期观察为个人记忆 → 重建图谱 → 回推，`--env-file` 读入模型配置；整理失败会让本次结果 `ok=false` 并在消息与详情中说明原因，但已落盘变更仍会回推。
 - 本地没有配置远端时不报错：同步任务如实记录原因，夜间批照常分析并跳过回推。
+
+### 轻量 Windows 桌面程序（M11，客户端 / 服务端双模式）
+
+不想敲命令时可用同一个桌面程序管理个人金库，客户端与服务器装同一份程序，只在首次启动选择模式：
+
+```powershell
+# 源码运行
+uv run --frozen python -m server.vault.desktop
+
+# 打包（PyInstaller，按目录分发，无控制台窗口）
+uv run --extra tray pyinstaller deploy/vault_desktop.spec --noconfirm --clean
+# 产物：dist/personal-vault/personal-vault.exe（约 35 MB 目录，zip 后更小）
+```
+
+- **客户端模式**：只配置账号 / vault 仓库地址 / 本机目录 / 物化软件；**不提供模型配置与夜间整理**（保存时自动剥离），只做 bootstrap、立即同步、物化、计划任务（仅登录后 sync）、查看服务日志 / 冲突留档 / 资产审计。
+- **服务端模式**：额外提供夜间整理开关 / 时间（默认 `03:00`）与模型配置（OpenAI 兼容 / Anthropic，写入 `%APPDATA%\harness\llm.env`，界面不回显完整密钥，留空保存沿用已有密钥），注册登录 sync + 每日 nightly 两个计划任务。
+- 配置文件 `%APPDATA%\harness\desktop.yaml`（`HARNESS_HOME` 可覆盖）；界面按「基本配置 / 同步与计划 / 模型配置（仅服务端）/ 状态与日志」标签分区，顶部有「返回模式选择」和右上角问号说明。
+- 立即同步 / 立即夜间整理与计划任务走同一个 `service.run_once` 入口，同样写 `logs/service.log` 与 `service/last-run.json`；打包后的 exe 由计划任务以 `personal-vault.exe --run-service run ...` 无窗口运行。
+- 只支持 Windows 计划任务；其他系统仍可用 CLI `harness service` 之外的命令手动 sync / nightly，或自行配置 cron 调用 `harness service run`。
 
 ### 旧仓库迁移
 

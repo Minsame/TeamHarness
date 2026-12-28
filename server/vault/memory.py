@@ -24,6 +24,7 @@ confidence: 0.86
 scope: [coding]         # 适用范围
 valid_from: 2026-12-27
 evidence: [OBS-001]     # 证据来源
+evidence_notes: ["OBS-001: 对话里明确要求发版前跑回归"]  # 证据摘要
 supersedes: [M003]      # 被本条替代的旧条目
 updated_at: 2026-12-27
 source: manual
@@ -119,6 +120,7 @@ class MemoryItem:
     valid_from: str = ""
     valid_to: str = ""
     evidence: list[str] = field(default_factory=list)
+    evidence_notes: list[str] = field(default_factory=list)
     supersedes: list[str] = field(default_factory=list)
     superseded_by: str = ""
 
@@ -142,6 +144,7 @@ class MemoryItem:
             "valid_from": self.valid_from,
             "valid_to": self.valid_to,
             "evidence": list(self.evidence),
+            "evidence_notes": list(self.evidence_notes),
             "supersedes": list(self.supersedes),
             "superseded_by": self.superseded_by,
         }
@@ -224,6 +227,7 @@ def parse_memory(text: str, *, asset_id: str = "", rel_path: str = "") -> Memory
         valid_from=str(meta.get("valid_from") or ""),
         valid_to=str(meta.get("valid_to") or ""),
         evidence=string_list(meta.get("evidence")),
+        evidence_notes=string_list(meta.get("evidence_notes")),
         supersedes=string_list(meta.get("supersedes")),
         superseded_by=str(meta.get("superseded_by") or ""),
     )
@@ -245,6 +249,7 @@ def render_memory(
     valid_from: str = "",
     valid_to: str = "",
     evidence: Sequence[str] = (),
+    evidence_notes: Sequence[str] = (),
     supersedes: Sequence[str] = (),
 ) -> str:
     """生成新条目的完整文件内容（frontmatter + 正文）。"""
@@ -271,6 +276,9 @@ def render_memory(
     evidence_items = string_list(list(evidence))
     if evidence_items:
         meta["evidence"] = evidence_items
+    evidence_note_items = string_list(list(evidence_notes))
+    if evidence_note_items:
+        meta["evidence_notes"] = evidence_note_items
     supersedes_items = string_list(list(supersedes))
     if supersedes_items:
         meta["supersedes"] = supersedes_items
@@ -335,6 +343,7 @@ def add_memory(
     valid_from: str = "",
     valid_to: str = "",
     evidence: Sequence[str] = (),
+    evidence_notes: Sequence[str] = (),
     supersedes: Sequence[str] = (),
 ) -> tuple[MemoryItem, Path, bool]:
     """写入一条个人档案，返回 (条目, 路径, 是否新建)。
@@ -381,6 +390,7 @@ def add_memory(
         valid_from=valid_from,
         valid_to=valid_to,
         evidence=evidence,
+        evidence_notes=evidence_notes,
         supersedes=supersedes,
     )
     folder.mkdir(parents=True, exist_ok=True)
@@ -405,6 +415,7 @@ def update_memory_fields(
     valid_from: str | None = None,
     valid_to: str | None = None,
     evidence_add: Sequence[str] = (),
+    evidence_notes_add: Sequence[str] = (),
     supersedes_add: Sequence[str] = (),
     tags_add: Sequence[str] = (),
     aliases_add: Sequence[str] = (),
@@ -464,6 +475,7 @@ def update_memory_fields(
 
     for key, additions in (
         ("evidence", evidence_add),
+        ("evidence_notes", evidence_notes_add),
         ("supersedes", supersedes_add),
         ("tags", tags_add),
         ("aliases", aliases_add),

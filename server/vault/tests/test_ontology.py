@@ -97,6 +97,7 @@ def test_meta_fields_falls_back_to_first_h1() -> None:
         "valid_from": "",
         "valid_to": "",
         "evidence": [],
+        "evidence_notes": [],
         "supersedes": [],
     }
 

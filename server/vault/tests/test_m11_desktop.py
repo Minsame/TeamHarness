@@ -1,0 +1,499 @@
+"""M11 轻量桌面程序（控制器 / 打包入口 / 最小 GUI 冒烟）测试。
+
+覆盖：
+- 客户端 / 服务端配置读写与非法配置；
+- 客户端禁止模型配置、服务端模型 env 读写（含保留已有密钥）；
+- 计划任务安装 / 卸载按模式差异；
+- frozen 计划任务命令与 `--run-service` / `--headless-status` 入口；
+- 本地裸仓库上的真实 bootstrap → 写入资产 → sync ×2 → materialize ×2 链路；
+- 冲突留档、日志、状态快照；
+- tkinter GUI 最小构造（有显示时）：返回入口、标签分区、客户端无模型页。
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from server.vault import desktop, service
+from server.vault.assets import add_asset
+from server.vault.layout import CURATION_SKILL_RELPATH
+from server.vault.materialize import ACTION_COPIED, ACTION_SKIPPED, TARGET_SUBDIR
+from server.vault.tests.conftest import make_clone, seed_commit
+
+
+class _FakeSchtasks:
+    def __init__(self, returncode: int = 0) -> None:
+        self.returncode = returncode
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args, **kwargs) -> Any:  # noqa: ANN001
+        self.calls.append(list(args))
+        return subprocess.CompletedProcess(args, self.returncode, "", "")
+
+
+def _client_config(**overrides: Any) -> desktop.DesktopConfig:
+    values: dict[str, Any] = {
+        "mode": "client",
+        "account": "alice",
+        "vault_url": "git@example.com:vault.git",
+        "local_root": str(Path("C:/vault/alice").resolve()),
+        "remote": "origin",
+        "sync_enabled": True,
+        "nightly_enabled": True,
+        "nightly_at": "04:00",
+        "env_file": "C:/secret/llm.env",
+        "softwares": ["trae"],
+    }
+    values.update(overrides)
+    return desktop.DesktopConfig(**values)
+
+
+def _server_config(**overrides: Any) -> desktop.DesktopConfig:
+    values: dict[str, Any] = {
+        "mode": "server",
+        "account": "alice",
+        "vault_url": "git@example.com:vault.git",
+        "local_root": str(Path("C:/vault/alice").resolve()),
+        "remote": "origin",
+        "sync_enabled": True,
+        "nightly_enabled": True,
+        "nightly_at": "4:05",
+        "env_file": "",
+        "softwares": [],
+    }
+    values.update(overrides)
+    return desktop.DesktopConfig(**values)
+
+
+# ---------------------------------------------------------------------------
+# 配置读写
+# ---------------------------------------------------------------------------
+
+
+def test_desktop_config_roundtrip_and_client_strips_model_fields(app_home: Path) -> None:
+    assert desktop.load_config() is None
+
+    saved = desktop.save_config(_client_config())
+    assert saved.mode == "client"
+    assert saved.nightly_enabled is False
+    assert saved.nightly_at == ""
+    assert saved.env_file == ""
+    raw = desktop.config_path().read_text(encoding="utf-8")
+    assert "env_file" not in raw and "nightly_at" not in raw and "LLM_" not in raw
+
+    loaded = desktop.load_config()
+    assert loaded is not None
+    assert loaded.account == "alice"
+    assert loaded.vault_url == "git@example.com:vault.git"
+    assert loaded.softwares == ["trae"]
+    assert loaded.sync_enabled is True
+    assert desktop.read_model_config(loaded) == {
+        "LLM_PROVIDER": "",
+        "LLM_BASE_URL": "",
+        "LLM_API_KEY": "",
+        "LLM_MODEL": "",
+    }
+
+    server = desktop.save_config(_server_config())
+    assert server.mode == "server"
+    assert server.nightly_at == "04:05"
+    assert Path(server.env_file) == desktop.default_env_file()
+    loaded_server = desktop.load_config()
+    assert loaded_server is not None
+    assert loaded_server.nightly_enabled is True
+    assert loaded_server.nightly_at == "04:05"
+    assert loaded_server.env_file == str(desktop.default_env_file())
+
+
+def test_desktop_config_validation_and_corruption(app_home: Path) -> None:
+    for bad in (
+        _client_config(mode=""),
+        _client_config(mode="proxy"),
+        _client_config(account="  "),
+        _server_config(nightly_at="25:00"),
+        _server_config(nightly_at="bad"),
+    ):
+        with pytest.raises(desktop.DesktopError):
+            desktop.save_config(bad)
+
+    path = desktop.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("- not-a-dict\n", encoding="utf-8")
+    with pytest.raises(desktop.DesktopError, match="格式不正确"):
+        desktop.load_config()
+    path.write_text("mode: strange\naccount: alice\n", encoding="utf-8")
+    with pytest.raises(desktop.DesktopError, match="合法 mode"):
+        desktop.load_config()
+    path.write_text("mode: server\naccount: alice\nnightly_at: 99:99\n", encoding="utf-8")
+    with pytest.raises(desktop.DesktopError, match="不合法"):
+        desktop.load_config()
+    path.write_text("mode: [broken\n", encoding="utf-8")
+    with pytest.raises(desktop.DesktopError, match="读取失败"):
+        desktop.load_config()
+
+
+# ---------------------------------------------------------------------------
+# 模型配置
+# ---------------------------------------------------------------------------
+
+
+def test_desktop_model_config_only_in_server_mode(app_home: Path, tmp_path: Path) -> None:
+    client = desktop.save_config(_client_config())
+    with pytest.raises(desktop.DesktopError, match="客户端模式不配置模型"):
+        desktop.save_model_config(client, base_url="https://x", api_key="k", model="m")
+    with pytest.raises(desktop.DesktopError, match="客户端模式不提供夜间整理"):
+        desktop.nightly_now(client)
+
+    env_file = tmp_path / "llm.env"
+    server = desktop.save_config(_server_config(env_file=str(env_file)))
+    target = desktop.save_model_config(
+        server,
+        provider="openai",
+        base_url="https://api.example.com/v1",
+        api_key="sk-secret",
+        model="gpt-4o-mini",
+    )
+    assert target == env_file
+    values = desktop.read_model_config(server)
+    assert values == {
+        "LLM_PROVIDER": "openai",
+        "LLM_BASE_URL": "https://api.example.com/v1",
+        "LLM_API_KEY": "sk-secret",
+        "LLM_MODEL": "gpt-4o-mini",
+    }
+
+    # 第二次留空 api_key 沿用已有密钥，provider 支持 anthropic
+    desktop.save_model_config(
+        server,
+        provider="Anthropic",
+        base_url="https://api.anthropic.com",
+        api_key="",
+        model="claude-sonnet-4",
+    )
+    values2 = desktop.read_model_config(server)
+    assert values2["LLM_PROVIDER"] == "anthropic"
+    assert values2["LLM_API_KEY"] == "sk-secret"
+    assert values2["LLM_MODEL"] == "claude-sonnet-4"
+    assert "sk-secret" in env_file.read_text(encoding="utf-8")
+
+    # 异常：非法 provider / 缺 base_url / 缺 model / 首次缺 key
+    with pytest.raises(desktop.DesktopError, match="未知模型提供方"):
+        desktop.save_model_config(server, provider="gemini", base_url="x", api_key="k", model="m")
+    with pytest.raises(desktop.DesktopError, match="LLM_BASE_URL"):
+        desktop.save_model_config(server, base_url="", api_key="k", model="m")
+    with pytest.raises(desktop.DesktopError, match="LLM_MODEL"):
+        desktop.save_model_config(server, base_url="x", api_key="k", model="")
+    fresh_env = tmp_path / "fresh.env"
+    fresh = desktop.save_config(_server_config(env_file=str(fresh_env)))
+    with pytest.raises(desktop.DesktopError, match="LLM_API_KEY"):
+        desktop.save_model_config(fresh, base_url="x", api_key="", model="m")
+    assert not fresh_env.exists()
+
+
+# ---------------------------------------------------------------------------
+# 计划任务与命令入口
+# ---------------------------------------------------------------------------
+
+
+def test_desktop_install_schedules_mode_differences(
+    app_home: Path, vault_root: Path, tmp_path: Path
+) -> None:
+    vault_root.mkdir(parents=True, exist_ok=True)
+    env_file = tmp_path / "llm.env"
+    env_file.write_text("LLM_BASE_URL=https://x\n", encoding="utf-8")
+
+    client = desktop.save_config(_client_config(local_root=str(vault_root)))
+    runner_client = _FakeSchtasks()
+    result_client = desktop.install_schedules(client, runner=runner_client)
+    assert result_client["ok"] is True
+    assert [item["task_name"] for item in result_client["tasks"]] == [service.SYNC_TASK_NAME]
+    assert len(runner_client.calls) == 1
+    assert "/Create" in runner_client.calls[0]
+
+    server = desktop.save_config(
+        _server_config(local_root=str(vault_root), env_file=str(env_file), nightly_at="03:30")
+    )
+    runner_server = _FakeSchtasks()
+    result_server = desktop.install_schedules(server, runner=runner_server)
+    assert result_server["ok"] is True
+    assert [item["task_name"] for item in result_server["tasks"]] == [
+        service.SYNC_TASK_NAME, service.NIGHTLY_TASK_NAME
+    ]
+    assert len(runner_server.calls) == 2
+    nightly_args = runner_server.calls[1]
+    assert "03:30" in nightly_args
+    assert any("--env-file" in str(arg) for arg in nightly_args)
+
+    # 关闭同步 / 夜间开关时少装对应任务
+    quiet = desktop.save_config(_server_config(
+        local_root=str(vault_root), env_file=str(env_file), sync_enabled=False, nightly_enabled=False
+    ))
+    runner_quiet = _FakeSchtasks()
+    result_quiet = desktop.install_schedules(quiet, runner=runner_quiet)
+    assert result_quiet["tasks"] == []
+    assert result_quiet["ok"] is False
+    assert runner_quiet.calls == []
+
+    # 卸载两个任务
+    runner_rm = _FakeSchtasks()
+    removed = desktop.uninstall_schedules(runner=runner_rm)
+    assert removed["ok"] is True
+    assert len(runner_rm.calls) == 2
+    assert all("/Delete" in call for call in runner_rm.calls)
+
+
+def test_desktop_frozen_task_command_and_run_service_dispatch(
+    app_home: Path, vault_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", r"C:\Apps\personal-vault\personal-vault.exe")
+
+    argv = service.build_task_command(
+        service.MODE_SYNC,
+        account="alice",
+        local_root=str(vault_root),
+    )
+    assert argv[:3] == [sys.executable, "--run-service", "run"]
+    assert argv[3:5] == ["--mode", "sync"]
+    assert "--account" in argv and "--delay" in argv
+
+    argv_nightly = service.build_task_command(
+        service.MODE_NIGHTLY,
+        account="alice",
+        local_root=str(vault_root),
+        env_file=str(app_home / "llm.env"),
+    )
+    assert argv_nightly[:5] == [sys.executable, "--run-service", "run", "--mode", "nightly"]
+    assert "--env-file" in argv_nightly
+
+    captured: list[list[str]] = []
+
+    def fake_service_main(args=None):  # noqa: ANN001
+        captured.append(list(args or []))
+        return 0
+
+    monkeypatch.setattr(service, "main", fake_service_main)
+    assert desktop.main(["--run-service", "run", "--mode", "sync", "--account", "alice"]) == 0
+    assert captured == [["run", "--mode", "sync", "--account", "alice"]]
+
+
+def test_desktop_headless_status_and_conflicts_logs(
+    app_home: Path, vault_root: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault_root.mkdir(parents=True, exist_ok=True)
+    desktop.save_config(_client_config(
+        local_root=str(vault_root), vault_url="git@example.com:vault.git", softwares=["trae"]
+    ))
+
+    # 无控制台（stdout/stderr 为 None）时入口不应因 print 崩溃
+    real_stdout, real_stderr = sys.stdout, sys.stderr
+    try:
+        sys.stdout = None
+        sys.stderr = None
+        assert desktop.main(["--headless-status"]) == 0
+        assert sys.stdout is not None and hasattr(sys.stdout, "write")
+        assert sys.stderr is not None and hasattr(sys.stderr, "write")
+    finally:
+        sys.stdout, sys.stderr = real_stdout, real_stderr
+    capsys.readouterr()
+
+    # 状态快照不查真实 schtasks
+    monkeypatch.setattr(desktop, "load_config", desktop.load_config)
+    assert desktop.main(["--headless-status"]) == 0
+    snapshot = json.loads(capsys.readouterr().out)
+    assert snapshot["mode"] == "client"
+    assert snapshot["mode_label"] == "客户端"
+    assert snapshot["vault_ready"] is True
+    assert snapshot["tasks"] == {}
+
+    # 冲突留档 + 服务日志
+    conflict_dir = vault_root / "sync-conflicts" / "20261228-010203" / "harness" / "rules"
+    conflict_dir.mkdir(parents=True)
+    (conflict_dir / "R001.md").write_text("本机版本\n", encoding="utf-8")
+    older = vault_root / "sync-conflicts" / "20261227-010203"
+    older.mkdir(parents=True)
+    (older / "a.md").write_text("旧冲突\n", encoding="utf-8")
+    conflicts = desktop.list_conflicts(vault_root)
+    assert [item["name"] for item in conflicts] == ["20261228-010203", "20261227-010203"]
+    assert conflicts[0]["files"] == ["harness/rules/R001.md"]
+    assert desktop.list_conflicts(vault_root / "missing") == []
+
+    log_file = service.log_path()
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text("\n".join(f"line {i}" for i in range(1, 101)) + "\n", encoding="utf-8")
+    assert desktop.tail_log(5).splitlines() == [f"line {i}" for i in range(96, 101)]
+    assert desktop.tail_log(0).splitlines()[-1] == "line 100"
+    monkeypatch.setattr(service, "log_path", lambda: app_home / "missing.log")
+    assert desktop.tail_log() == ""
+
+    snapshot2 = desktop.status_snapshot(desktop.load_config(), query_tasks=False, log_lines=3)
+    assert [item["name"] for item in snapshot2["conflicts"]] == [
+        "20261228-010203", "20261227-010203"
+    ]
+    assert snapshot2["vault_ready"] is True
+
+
+def test_desktop_is_ready_and_vault_root_helpers(app_home: Path, vault_root: Path) -> None:
+    vault_root.mkdir(parents=True, exist_ok=True)
+    cfg = desktop.save_config(_client_config(local_root=str(vault_root)))
+    assert desktop.is_ready_to_run(cfg) is True
+    assert desktop.vault_root_of(cfg) == vault_root
+    desktop.materialize_from_config(cfg, softwares=[])
+    missing = desktop.DesktopConfig(mode="client", account="alice", local_root=str(vault_root / "missing"))
+    with pytest.raises(desktop.DesktopError, match="vault 目录不存在"):
+        desktop.materialize_from_config(missing, softwares=[])
+    with pytest.raises(desktop.DesktopError, match="账号名不能为空"):
+        desktop.apply_profile(desktop.DesktopConfig(mode="client", account=""))
+
+
+# ---------------------------------------------------------------------------
+# 真实本地仓库链路
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not (Path("git.exe").exists() or __import__("shutil").which("git")), reason="需要 git")
+def test_desktop_bootstrap_asset_sync_and_materialize_flow(
+    app_home: Path,
+    remote_repo: Path,
+    vault_root: Path,
+    fake_memory_root: Path,
+    tmp_path: Path,
+) -> None:
+    # 远端先有一个初始提交，避免空仓库克隆的边界差异
+    seed_repo = make_clone(remote_repo, tmp_path / "seed", name="seed")
+    seed_commit(
+        seed_repo,
+        {"harness/memory/M000.md": "---\ntitle: 初始档案\ncategory: profile\n---\n初始档案\n"},
+        message="seed",
+    )
+    from server.vault import git_ops
+
+    assert git_ops.push(seed_repo, set_upstream=True) is True
+
+    config = desktop.save_config(_client_config(
+        account="alice",
+        vault_url=str(remote_repo),
+        local_root=str(vault_root),
+        softwares=["trae"],
+    ))
+
+    boot = desktop.bootstrap_from_config(config)
+    assert boot["ok"] is True, boot
+    assert (vault_root / CURATION_SKILL_RELPATH).is_file()
+    assert (vault_root / "harness/memory/M000.md").is_file()
+    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "rule-curation.md").is_file()
+
+    # 写入资产两次（规则 + 档案），同步两次都能推送到远端
+    first = add_asset(vault_root, "rule", "发版前必须跑全量回归", tags=["release"])
+    second = add_asset(
+        vault_root, "memory", "用户偏好列表汇报", category="preference", tags=["沟通"]
+    )
+    assert first["qualified_id"] == "R001"
+    assert second["qualified_id"] == "M001"
+
+    sync1 = desktop.sync_now(config)
+    assert sync1["ok"] is True, sync1
+    head_after_1 = git_ops.head_sha(remote_repo)
+    assert head_after_1
+    sync2 = desktop.sync_now(config)
+    assert sync2["ok"] is True, sync2
+    assert git_ops.head_sha(remote_repo) == head_after_1
+
+    # 物化两次：第一次写入新资产，第二次全部跳过
+    mat1 = desktop.materialize_from_config(config)
+    assert not mat1["errors"], mat1["errors"]
+    counts1 = mat1["counts"]
+    assert counts1[ACTION_COPIED] >= 2
+    rule_target = fake_memory_root / TARGET_SUBDIR / "rules" / "R001.md"
+    assert rule_target.is_file()
+    assert "全量回归" in rule_target.read_text(encoding="utf-8")
+    mat2 = desktop.materialize_from_config(config)
+    assert not mat2["errors"], mat2["errors"]
+    assert mat2["counts"][ACTION_SKIPPED] == sum(mat1["counts"].values())
+    assert mat2["counts"][ACTION_COPIED] == 0
+
+    # 状态快照能读出资产及最近运行记录（同步会写 last-run）
+    snap = desktop.status_snapshot(config, query_tasks=False)
+    assert snap["vault_ready"] is True
+    assert snap["mode"] == "client"
+    assert snap["vault_summary"]["rules_total"] >= 1
+    assert snap["last_run"] is not None
+    assert snap["last_run"]["mode"] == "sync"
+
+    # 服务端模式才允许夜间整理：这里未配置模型时只跑确定性整理也不应崩
+    server_cfg = desktop.save_config(_server_config(
+        account="alice",
+        vault_url=str(remote_repo),
+        local_root=str(vault_root),
+        env_file=str(tmp_path / "no-model.env"),
+        softwares=["trae"],
+    ))
+    result = desktop.nightly_now(server_cfg, use_llm=False, force=True)
+    assert result["mode"] == "nightly"
+    assert "message" in result
+
+
+# ---------------------------------------------------------------------------
+# GUI 最小冒烟
+# ---------------------------------------------------------------------------
+
+
+def test_desktop_gui_tabs_back_entry_and_mode_switch(app_home: Path) -> None:
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except Exception as exc:  # noqa: BLE001 - 无显示环境跳过
+        pytest.skip(f"当前环境无法创建 Tk 窗口：{exc}")
+    root.withdraw()
+    from server.vault.desktop_ui import DesktopApp
+
+    try:
+        # 首次启动：模式选择页
+        app = DesktopApp(root, config=None)
+        assert app.mode == ""
+        chooser = app._container.winfo_children()[0]
+        chooser_texts = [
+            child.cget("text") for child in chooser.winfo_children()
+            if hasattr(child, "cget") and "text" in child.keys()
+        ]
+        assert "选择运行模式" in chooser_texts
+
+        # 选择客户端：无模型配置页，有返回模式选择按钮
+        app.mode_var.set("client")
+        app._choose_mode()
+        tab_titles = [app.notebook.tab(i, "text") for i in range(app.notebook.index("end"))]
+        assert tab_titles == ["基本配置", "同步与计划", "状态与日志"]
+        assert "模型配置" not in tab_titles
+        top = app._container.winfo_children()[0]
+        top_buttons = [
+            child.cget("text") for child in top.winfo_children()
+            if hasattr(child, "cget") and child.winfo_class() == "TButton"
+        ]
+        assert "返回模式选择" in top_buttons
+
+        app._back_to_modes()
+        chooser2 = app._container.winfo_children()[0]
+        chooser_texts2 = [
+            child.cget("text") for child in chooser2.winfo_children()
+            if hasattr(child, "cget") and "text" in child.keys()
+        ]
+        assert "选择运行模式" in chooser_texts2
+
+        # 选择服务端：出现模型配置页
+        app.mode_var.set("server")
+        app._choose_mode()
+        server_titles = [app.notebook.tab(i, "text") for i in range(app.notebook.index("end"))]
+        assert server_titles == ["基本配置", "同步与计划", "模型配置", "状态与日志"]
+        assert app.account_var.get() == ""
+        app.notebook.select(2)
+        assert app.notebook.tab(app.notebook.select(), "text") == "模型配置"
+    finally:
+        root.destroy()

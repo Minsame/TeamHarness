@@ -1,6 +1,6 @@
 """MCP 工具注册。
 
-11 个工具：
+14 个工具：
 - ask_peer：向 peer AI 提问（按 peer_id 或 tag 路由）
 - search_team_assets：搜索团队资产
 - list_peers：列出已知 peer
@@ -9,6 +9,8 @@
 - get_context：读取本机个人金库的上下文（离线，不访问网络）
 - memory_search / memory_entity / memory_timeline / memory_remember / memory_profile：
   本机记忆图谱的检索、关系网、时间线、短期观察写入与个人画像（离线，不访问网络）
+- asset_add / rule_feedback / rule_audit：
+  正式写入规则 / 踩坑 / 场景 / 个人档案、记录使用效果反馈、查看资产健康度审计
 
 前 5 个走 TransportBridge（团队链路，默认关闭）；本机 vault / 记忆图谱工具
 只读写本机侧车，不依赖 bridge，因此断网也能用。
@@ -159,6 +161,106 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "asset_add",
+        "description": (
+            "正式写入一条本机个人金库资产（规则 rule / 踩坑 gotcha / 场景 scenario / 个人档案 memory）。"
+            "自动分配 ID、校验 frontmatter、按目录去重并刷新记忆图谱；踩坑必须提供已存在的场景编号 scenario。"
+            "写长期规则 / 踩坑 / 场景前先用 memory_search 查重，不确定的信息先用 memory_remember 记短期观察。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["rule", "gotcha", "scenario", "memory"],
+                    "description": "资产类型",
+                },
+                "body": {"type": "string", "description": "资产正文（可独立理解的陈述 / 复现步骤 / 场景说明）"},
+                "project": {"type": "string", "description": "所属项目；项目规则 / 踩坑 / 场景必填，全局规则可省略"},
+                "title": {"type": "string", "description": "标题（可选，缺省取正文前 40 字）"},
+                "category": {"type": "string", "description": "分类（可选，与个人档案 / 规则共用分类组）"},
+                "tags": {"type": "string", "description": "标签，逗号分隔（可选）"},
+                "aliases": {"type": "string", "description": "别名 / 常用说法，逗号分隔（可选）"},
+                "related": {"type": "string", "description": "关联的其他资产 ID，逗号分隔（可选）"},
+                "status": {
+                    "type": "string",
+                    "enum": ["confirmed", "inferred", "candidate", "deprecated"],
+                    "default": "confirmed",
+                },
+                "confidence": {"type": "number", "description": "置信度 0~1（可选）"},
+                "scope": {"type": "string", "description": "适用范围，逗号分隔（可选）"},
+                "valid_from": {"type": "string", "description": "生效日期 YYYY-MM-DD（可选）"},
+                "valid_to": {"type": "string", "description": "失效日期 YYYY-MM-DD（可选）"},
+                "evidence": {"type": "string", "description": "证据来源 ID，逗号分隔（可选）"},
+                "evidence_notes": {"type": "string", "description": "证据摘要，逗号分隔（可选）"},
+                "supersedes": {"type": "string", "description": "被本条替代的资产 ID，逗号分隔（可选）"},
+                "source": {"type": "string", "description": "来源标记", "default": "mcp"},
+                "asset_id": {"type": "string", "description": "显式指定资产 ID（可选）"},
+                "scenario": {"type": "string", "description": "踩坑对应的场景编号（如 S0001，踩坑必填）"},
+                "trigger_context": {"type": "string", "description": "场景触发上下文（可选）"},
+                "expected_behavior": {"type": "string", "description": "场景期望行为（可选）"},
+            },
+            "required": ["kind", "body"],
+        },
+    },
+    {
+        "name": "rule_feedback",
+        "description": (
+            "记录规则 / 档案被应用后的效果反馈（applied / success / failed / misleading / "
+            "not_applicable / corrected / conflict / trigger_miss / scenario_pass / scenario_fail）。"
+            "在遵循或验证某条规则后调用，便于审计孤岛与效果异常；不要写对话原文或密钥。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "string", "description": "资产 ID（如 R001 或 demo/R001）"},
+                "event": {
+                    "type": "string",
+                    "enum": [
+                        "applied",
+                        "success",
+                        "failed",
+                        "misleading",
+                        "not_applicable",
+                        "corrected",
+                        "conflict",
+                        "trigger_miss",
+                        "scenario_pass",
+                        "scenario_fail",
+                    ],
+                    "description": "反馈事件类型",
+                },
+                "project": {"type": "string", "description": "项目名（可选）"},
+                "task_id": {"type": "string", "description": "任务标识（可选）"},
+                "note": {"type": "string", "description": "简短备注（可选，不要写对话原文或密钥）"},
+                "source": {"type": "string", "description": "来源标记", "default": "mcp"},
+            },
+            "required": ["asset_id", "event"],
+        },
+    },
+    {
+        "name": "rule_audit",
+        "description": (
+            "审计本机金库资产健康度：结构孤岛、长期未被参考的使用孤岛、效果异常/被纠正/冲突、"
+            "踩坑缺场景、证据只剩 ID 无摘要、重复标题、有效期临近或长期未复核。"
+            "只给复核 / 合并 / 归档建议，不自动删除或修改资产。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "description": "只看某类资产，逗号分隔：rule,gotcha,scenario,memory（可选）"},
+                "status": {
+                    "type": "string",
+                    "enum": ["ok", "review", "orphan", "stale"],
+                    "description": "只看某个健康状态（可选）",
+                },
+                "stale_days": {"type": "integer", "description": "有效期临近阈值（天）", "default": 30},
+                "review_days": {"type": "integer", "description": "长期未更新阈值（天）", "default": 180},
+                "orphan_days": {"type": "integer", "description": "使用孤岛阈值（天）", "default": 30},
+            },
+        },
+    },
+    {
         "name": "ask_peer",
         "description": (
             "当你需要向其他成员的 AI 提问、讨论或共享资产时调用。"
@@ -256,6 +358,7 @@ def _execute_get_context(arguments: dict[str, Any]) -> dict[str, Any]:
                 query=query,
                 top_k=top_k,
                 budget_chars=budget_chars,
+                surface_source="mcp.get_context",
             )
             return {"result": {"markdown": text, "chars": len(text)}}
         payload = vault_context(
@@ -264,6 +367,7 @@ def _execute_get_context(arguments: dict[str, Any]) -> dict[str, Any]:
             since=since,
             query=query,
             top_k=top_k,
+            surface_source="mcp.get_context",
         )
     except Exception as exc:  # noqa: BLE001 - 离线读取失败要返回可读原因
         return {"error": str(exc)}
@@ -276,6 +380,13 @@ _MEMORY_TOOL_NAMES = (
     "memory_timeline",
     "memory_remember",
     "memory_profile",
+)
+
+_LOCAL_TOOL_NAMES = (
+    *_MEMORY_TOOL_NAMES,
+    "asset_add",
+    "rule_feedback",
+    "rule_audit",
 )
 
 
@@ -291,7 +402,7 @@ def _int_argument(arguments: dict[str, Any], key: str, default: int) -> int:
 
 def _execute_memory_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """离线记忆图谱工具：只读写本机 vault 与 .harness-cache 侧车。"""
-    from server.vault import memory, memory_graph
+    from server.vault import assets, memory, memory_graph, rule_events, rule_health
     from server.vault.asset_meta import string_list
     from server.vault.context import resolve_vault_root
 
@@ -320,6 +431,16 @@ def _execute_memory_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str,
                 include_inactive=bool(arguments.get("include_inactive", False)),
                 limit=_int_argument(arguments, "limit", 10),
                 depth=_int_argument(arguments, "depth", 1),
+            )
+            rule_events.record_surfaced(
+                root,
+                [
+                    str(item.get("id") or "")
+                    for item in payload.get("hits") or []
+                    if str(item.get("kind") or "") in rule_events.ASSET_EVENT_KINDS
+                ],
+                project=str(arguments.get("project", "") or ""),
+                source="mcp.memory_search",
             )
             return {"result": payload}
         if tool_name == "memory_entity":
@@ -377,6 +498,77 @@ def _execute_memory_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str,
                 limit=_int_argument(arguments, "limit", 30),
             )
             return {"result": payload}
+        if tool_name == "asset_add":
+            kind = str(arguments.get("kind", "") or "").strip().lower()
+            body = str(arguments.get("body", "") or "").strip()
+            if not kind:
+                return {"error": "必须提供 kind"}
+            if not body:
+                return {"error": "必须提供 body"}
+            payload = assets.add_asset(
+                root,
+                kind,
+                body,
+                project=str(arguments.get("project", "") or ""),
+                title=str(arguments.get("title", "") or ""),
+                category=str(arguments.get("category", "") or ""),
+                tags=string_list(arguments.get("tags")),
+                aliases=string_list(arguments.get("aliases")),
+                related=string_list(arguments.get("related")),
+                status=str(arguments.get("status", "") or "confirmed"),
+                confidence=arguments.get("confidence"),
+                scope=string_list(arguments.get("scope")),
+                valid_from=str(arguments.get("valid_from", "") or ""),
+                valid_to=str(arguments.get("valid_to", "") or ""),
+                evidence=string_list(arguments.get("evidence")),
+                evidence_notes=string_list(arguments.get("evidence_notes")),
+                supersedes=string_list(arguments.get("supersedes")),
+                source=str(arguments.get("source", "") or "mcp"),
+                asset_id=str(arguments.get("asset_id", "") or ""),
+                scenario=str(arguments.get("scenario", "") or ""),
+                trigger_context=str(arguments.get("trigger_context", "") or ""),
+                expected_behavior=str(arguments.get("expected_behavior", "") or ""),
+            )
+            return {"result": payload}
+        if tool_name == "rule_feedback":
+            asset_id = str(arguments.get("asset_id", "") or "").strip()
+            event = str(arguments.get("event", "") or "").strip().lower()
+            if not asset_id:
+                return {"error": "必须提供 asset_id"}
+            if event not in rule_events.FEEDBACK_EVENTS:
+                return {
+                    "error": (
+                        f"未知反馈事件：{event!r}，可选：{' / '.join(rule_events.FEEDBACK_EVENTS)}"
+                    )
+                }
+            payload = rule_events.record_event(
+                root,
+                asset_id,
+                event,
+                project=str(arguments.get("project", "") or ""),
+                task_id=str(arguments.get("task_id", "") or ""),
+                note=str(arguments.get("note", "") or ""),
+                source=str(arguments.get("source", "") or "mcp"),
+            )
+            return {"result": payload}
+        if tool_name == "rule_audit":
+            report = rule_health.audit_vault(
+                root,
+                stale_days=_int_argument(arguments, "stale_days", 30),
+                review_days=_int_argument(arguments, "review_days", 180),
+                orphan_days=_int_argument(arguments, "orphan_days", 30),
+            )
+            items = report.get("assets") or []
+            kind_filter = arguments.get("kind")
+            if kind_filter:
+                wanted = set(string_list(kind_filter))
+                items = [item for item in items if item.get("kind") in wanted]
+            status_filter = str(arguments.get("status", "") or "").strip()
+            if status_filter:
+                items = [item for item in items if item.get("health") == status_filter]
+            report["assets"] = items
+            report["counts"] = {**report.get("counts", {}), "filtered_total": len(items)}
+            return {"result": report}
     except Exception as exc:  # noqa: BLE001 - 工具异常统一转成可读 error
         return {"error": str(exc)}
     return {"error": f"unknown tool: {tool_name}"}
@@ -405,7 +597,7 @@ def execute_tool(
     try:
         if tool_name == "get_context":
             return _execute_get_context(arguments)
-        if tool_name in _MEMORY_TOOL_NAMES:
+        if tool_name in _LOCAL_TOOL_NAMES:
             return _execute_memory_tool(tool_name, arguments)
         if tool_name == "ask_peer":
             peer_id = str(arguments.get("peer_id", ""))

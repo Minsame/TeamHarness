@@ -12,6 +12,7 @@
 - scope: 适用范围列表（如 coding、communication、project:demo）
 - valid_from / valid_to: 事实有效期（YYYY-MM-DD）
 - evidence: 证据来源（观察 ID、文件、对话片段等）
+- evidence_notes: 证据摘要（换机 / 观察过期后仍能看懂当初为什么这么记）
 - supersedes: 被本条替代的资产 ID
 
 其余字段（id / type / owner / version / updated_at / source 等）原样保留。
@@ -31,7 +32,7 @@ _HEADING_RE = re.compile(r"^#\s+(.+)$", re.M)
 # 参与「并集合并」的基础列表字段（始终输出，保持旧文件结构稳定）
 LIST_FIELDS: tuple[str, ...] = ("tags", "aliases", "related")
 # M10 扩展的列表字段（有值时才输出，避免给旧资产制造无意义 diff）
-EXT_LIST_FIELDS: tuple[str, ...] = ("scope", "evidence", "supersedes")
+EXT_LIST_FIELDS: tuple[str, ...] = ("scope", "evidence", "evidence_notes", "supersedes")
 # 所有由统一元数据层管理的字段；来源里的这些键不再原样透传
 MANAGED_FIELDS: tuple[str, ...] = (
     "title",
@@ -43,6 +44,7 @@ MANAGED_FIELDS: tuple[str, ...] = (
     "valid_from",
     "valid_to",
     "evidence",
+    "evidence_notes",
     "supersedes",
 )
 # 统一元数据字段的固定输出顺序
@@ -126,6 +128,7 @@ def meta_fields(text: str) -> dict[str, Any]:
         "valid_from": _text_of(meta.get("valid_from")),
         "valid_to": _text_of(meta.get("valid_to")),
         "evidence": string_list(meta.get("evidence")),
+        "evidence_notes": string_list(meta.get("evidence_notes")),
         "supersedes": string_list(meta.get("supersedes")),
     }
 

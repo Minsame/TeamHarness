@@ -349,6 +349,33 @@ def _apply_relations(
         )
 
 
+def _format_evidence_note(obs: dict[str, Any], *, max_chars: int = 180) -> str:
+    text = " ".join(str(obs.get("text") or "").split())
+    if not text:
+        return ""
+    return f"{obs.get('id', '')}: {text[:max_chars]}"
+
+
+def _evidence_notes(
+    evidence_ids: Sequence[str],
+    obs_by_id: dict[str, dict[str, Any]],
+    *,
+    limit: int = 5,
+) -> list[str]:
+    """把观察 ID 对应的简短摘要持久化到档案，避免过期 / 换机后证据悬空。"""
+    notes: list[str] = []
+    for obs_id in evidence_ids:
+        obs = obs_by_id.get(obs_id)
+        if not obs:
+            continue
+        note = _format_evidence_note(obs)
+        if note and note not in notes:
+            notes.append(note)
+        if len(notes) >= limit:
+            break
+    return notes
+
+
 def _create_or_update_memory(
     root: Path,
     *,
@@ -371,6 +398,7 @@ def _create_or_update_memory(
     aliases = string_list(item.get("aliases"))
     related = string_list(item.get("related"))
     scope = string_list(item.get("scope"))
+    evidence_notes = _evidence_notes(evidence_ids, obs_by_id)
 
     if action == "supersede":
         if not target_id or not target_id.startswith(memory.MEMORY_PREFIX):
@@ -412,6 +440,7 @@ def _create_or_update_memory(
                 confidence=max(float(target.confidence or 0.0), confidence),
                 scope=_merge_scope(target.scope, scope),
                 evidence_add=evidence_ids,
+                evidence_notes_add=evidence_notes,
                 tags_add=tags,
                 aliases_add=aliases,
                 related_add=related,
@@ -446,6 +475,7 @@ def _create_or_update_memory(
             confidence=max(float(similar.confidence or 0.0), confidence),
             scope=_merge_scope(similar.scope, scope),
             evidence_add=evidence_ids,
+            evidence_notes_add=evidence_notes,
             tags_add=tags,
             aliases_add=aliases,
             related_add=related,
@@ -484,6 +514,7 @@ def _create_or_update_memory(
         scope=scope,
         valid_from=date_text,
         evidence=evidence_ids,
+        evidence_notes=evidence_notes,
         supersedes=[target_id] if action == "supersede" and target_id else (),
     )
     if not created:
@@ -493,6 +524,7 @@ def _create_or_update_memory(
             confidence=max(float(created_item.confidence or 0.0), confidence),
             scope=_merge_scope(created_item.scope, scope),
             evidence_add=evidence_ids,
+            evidence_notes_add=evidence_notes,
             tags_add=tags,
             aliases_add=aliases,
             related_add=related,
@@ -563,10 +595,12 @@ def _deterministic_no_llm(
             remaining.append(obs["id"])
             continue
         if write:
+            note = _format_evidence_note(obs)
             updated = memory.update_memory_fields(
                 root,
                 matched.asset_id,
                 evidence_add=[obs["id"]],
+                evidence_notes_add=[note] if note else [],
                 updated_at=consumed_at[:10],
             )
             _consume(

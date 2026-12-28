@@ -457,7 +457,10 @@ def build_task_command(
     if delay_seconds is None:
         delay_seconds = DEFAULT_SYNC_DELAY_SECONDS if mode == MODE_SYNC else 0
 
-    argv = [python_exe or _service_python(), "-m", "server.vault.service", "run"]
+    if getattr(sys, "frozen", False):
+        argv = [str(sys.executable), "--run-service", "run"]
+    else:
+        argv = [python_exe or _service_python(), "-m", "server.vault.service", "run"]
     argv += ["--mode", mode]
     if account:
         argv += ["--account", account]

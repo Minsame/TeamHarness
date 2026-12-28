@@ -32,9 +32,11 @@ def test_first_run_copies_files(vault_root: Path, fake_memory_root: Path) -> Non
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
     assert report.ok
-    assert report.counts()[ACTION_COPIED] == 2
+    assert report.counts()[ACTION_COPIED] == 3
     assert (fake_memory_root / TARGET_SUBDIR / "rules" / "rule-lint.md").is_file()
     assert (fake_memory_root / TARGET_SUBDIR / "memory" / "mem-stack.md").is_file()
+    # 骨架子带规则提炼 Skill，随 harness 一起物化
+    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "rule-curation.md").is_file()
 
 
 def test_second_run_skips_identical(vault_root: Path, fake_memory_root: Path) -> None:
@@ -43,7 +45,7 @@ def test_second_run_skips_identical(vault_root: Path, fake_memory_root: Path) ->
     materialize(vault_root, account="alice", softwares=["trae"])
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
-    assert report.counts()[ACTION_SKIPPED] == 2
+    assert report.counts()[ACTION_SKIPPED] == 3
     assert report.counts()[ACTION_COPIED] == 0
 
 
@@ -113,13 +115,14 @@ def test_dry_run_writes_nothing(vault_root: Path, fake_memory_root: Path) -> Non
     report = materialize(vault_root, account="alice", softwares=["trae"], dry_run=True)
 
     assert report.dry_run is True
-    assert report.counts()[ACTION_COPIED] == 2  # 动作照常判定
+    assert report.counts()[ACTION_COPIED] == 3  # 动作照常判定
     assert not fake_memory_root.exists()
 
 
 def test_empty_vault_is_note_not_error(vault_root: Path, fake_memory_root: Path) -> None:
     """空仓库只给提示，不算失败（刚 init 的仓库就是这个状态）。"""
-    ensure_layout(vault_root, account="alice")
+    for section in ("rules", "memory", "skills", "tools", "prompts"):
+        (vault_root / "harness" / section).mkdir(parents=True, exist_ok=True)
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
     assert report.ok

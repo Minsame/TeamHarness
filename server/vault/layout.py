@@ -48,6 +48,9 @@ GITIGNORE_FILENAME = ".gitignore"
 # harness 目录的说明文件（空目录 git 不跟踪，用 README 保住结构语义）
 HARNESS_README_PATH = "harness/README.md"
 
+# 通用规则提炼 Skill：随 vault 同步并由物化阶段复制到 coding 工具记忆目录
+CURATION_SKILL_RELPATH = "harness/skills/rule-curation.md"
+
 # ---------------------------------------------------------------------------
 # 默认文件内容
 # ---------------------------------------------------------------------------
@@ -108,6 +111,60 @@ HARNESS_README = """# harness/
 - 踩坑入库时必须同时写一条 `scenarios/S0xxx`：`trigger_context` 填复现步骤，
   `expected_behavior` 填禁令。没有可回测的场景，踩坑就只是段散文。
 - 这里的内容是**源**，各 coding 软件目录里的副本由物化阶段生成，不要反向往这里改。
+"""
+
+CURATION_SKILL_TEMPLATE = """---
+name: rule-curation
+description: 读取个人金库规则/档案、在对话中提炼规则与踩坑、写入 vault 并记录使用效果。
+---
+
+# 个人金库规则提炼 Skill
+
+## 触发与读取位置
+
+- 开场或做需要历史约定的任务前：先调用 `get_context`（MCP）或执行 `harness context`，读取 `MEMORY.md`、项目续接简报和统一资产索引。
+- 资产源头只在本机 vault：
+  - 规则：`harness/rules/Rxxx.md`，项目规则：`projects/<项目>/rules/Rxxx.md`
+  - 踩坑：`projects/<项目>/gotchas/Gxxx.md`，场景：`projects/<项目>/scenarios/Sxxxx.md`
+  - 个人档案（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象）：`harness/memory/Mxxx.md`
+- 需要正文时按索引里的 `rel_path` 读取 vault 源文件；各 coding 工具记忆目录里的副本是物化产物，不要改副本。
+- 需要按主题找信息时用 `memory_search` / `memory_profile` / `memory_entity` / `memory_timeline`；按主题和分类都能同时找到规则与个人档案。
+
+## 什么时候提炼
+
+出现以下信号时，考虑沉淀为长期资产，而不是只回复当前问题：
+
+1. 用户明确纠正了你的做法，或说“以后都这样 / 不要再这样”。
+2. 同一做法在任务中被重复验证有效，或反复踩同一个坑。
+3. 用户透露稳定的偏好、背景信息、常用说法、术语或描述对象。
+4. 做完一个可复用的流程，值得写成场景或规则。
+
+不确定是否稳定、证据不足或属于一次性上下文：先用 `memory_remember` / `harness memory remember` 写短期观察（只进本机侧车，不进 Git），等夜间整理。
+
+## 写什么、写到哪
+
+- 用户偏好 / 个人信息 / 常用语 / 描述对象 → `memory`（`asset_add` kind=`memory`）；分类用 `preference / profile / context / term / entity`。
+- 跨项目可复用的方法约束 → `rule`（全局规则，不填 project）；只对某个项目成立的约束 → `rule` + `project`。
+- 具体踩坑 → 先确保同项目有场景 `scenario`（写清触发上下文与期望行为），再写 `gotcha` 并传 `scenario` 编号；没有场景的踩坑不要入库。
+- 可独立回测的行为场景 → `scenario` + `project`。
+
+## 写入前检查
+
+1. 先 `memory_search` 查重；已有同义条目时补充关联或证据，不重复造一条。
+2. 正文写成可独立理解的一句话或短段落，不写“用户刚才说”；标题短，别名补常见说法，关联填 `related` 资产 ID。
+3. 给出 `evidence`（来源 ID）时同时写 `evidence_notes`（简短证据摘要，最多几条），避免观察过期或换机后证据悬空。
+4. 优先使用工具写入，不手写 frontmatter：
+   - MCP：`asset_add`
+   - CLI：`harness asset add <rule|gotcha|scenario|memory> "<正文>" ...`
+5. 冲突或替代旧条目时用 `supersedes` 并在正文说明新口径；不要静默删除旧资产。
+
+## 使用与效果反馈
+
+- 遵循某条规则开始动作时可记 `applied`；做完后按结果记 `success` / `failed` / `not_applicable`。
+- 发现规则误导你、与其它规则冲突、应该触发却没触发：分别记 `misleading` / `conflict` / `trigger_miss` 并附一句简短备注（不写对话原文和密钥）。
+- 场景回测结果记 `scenario_pass` / `scenario_fail`。
+- 工具：MCP `rule_feedback` 或 `harness rule feedback <ID> <event> --note "..."`。
+- 定期用 `rule_audit` / `harness audit` 查看孤岛、效果异常、缺场景、重复与过时提醒；审计只给建议，不自动删除。
 """
 
 DEFAULT_GITATTRIBUTES = """# 全仓库统一 LF，防止 Windows 机器的 CRLF 把每一行都变成变更
@@ -230,6 +287,7 @@ def ensure_layout(root: Path | str, *, account: str) -> LayoutResult:
     _write_if_missing(base / IDENTITY_FILENAME, DEFAULT_IDENTITY, result=result)
     _write_if_missing(base / INDEX_FILENAME, DEFAULT_INDEX, result=result)
     _write_if_missing(base / HARNESS_README_PATH, HARNESS_README, result=result)
+    _write_if_missing(base / CURATION_SKILL_RELPATH, CURATION_SKILL_TEMPLATE, result=result)
     _write_if_missing(base / GITATTRIBUTES_FILENAME, DEFAULT_GITATTRIBUTES, result=result)
     _write_if_missing(base / GITIGNORE_FILENAME, DEFAULT_GITIGNORE, result=result)
     _write_if_missing(

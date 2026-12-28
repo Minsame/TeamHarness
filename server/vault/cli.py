@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from server.vault import memory, memory_consolidate, memory_graph, service
+from server.vault import assets, memory, memory_consolidate, memory_graph, rule_events, rule_health, service
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -461,6 +461,7 @@ def _cmd_context(args: argparse.Namespace) -> int:
             since=args.since,
             query=args.query,
             top_k=args.top_k,
+            surface_source="cli.context",
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -487,6 +488,7 @@ def _cmd_inject(args: argparse.Namespace) -> int:
                 query=args.query,
                 top_k=args.top_k,
                 budget_chars=args.budget,
+                surface_source="cli.inject",
             )
             text = path.read_text(encoding="utf-8")
             payload = {"path": str(path), "chars": len(text)}
@@ -498,6 +500,7 @@ def _cmd_inject(args: argparse.Namespace) -> int:
                 query=args.query,
                 top_k=args.top_k,
                 budget_chars=args.budget,
+                surface_source="cli.inject",
             )
             payload = {"path": "", "chars": len(text), "injection": text}
     except ValueError as exc:
@@ -720,6 +723,7 @@ def _cmd_memory_add(args: argparse.Namespace) -> int:
             valid_from=getattr(args, "valid_from", ""),
             valid_to=getattr(args, "valid_to", ""),
             evidence=_split_csv(getattr(args, "evidence", "")),
+            evidence_notes=_split_csv(getattr(args, "evidence_notes", "")),
             supersedes=_split_csv(getattr(args, "supersedes", "")),
         )
     except memory.MemoryError as exc:
@@ -900,6 +904,17 @@ def _cmd_memory_search(args: argparse.Namespace) -> int:
         include_inactive=args.include_inactive,
         limit=args.limit,
         depth=args.depth,
+    )
+    hits = result.get("hits") or []
+    rule_events.record_surfaced(
+        root,
+        [
+            str(item.get("id") or "")
+            for item in hits
+            if str(item.get("kind") or "") in rule_events.ASSET_EVENT_KINDS
+        ],
+        project=args.project,
+        source="cli.memory_search",
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1109,6 +1124,117 @@ def _cmd_memory_profile(args: argparse.Namespace) -> int:
         print("相关规则：")
         for item in related_rules:
             _print_graph_hit(item)
+    return 0
+
+
+def _cmd_asset_add(args: argparse.Namespace) -> int:
+    """通用正式写入入口：规则 / 踩坑 / 场景 / 个人档案。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        result = assets.add_asset(
+            root,
+            args.kind,
+            args.body,
+            project=args.project,
+            title=args.title,
+            category=args.category,
+            tags=_split_csv(args.tags),
+            aliases=_split_csv(args.aliases),
+            related=_split_csv(args.related),
+            status=args.status,
+            confidence=args.confidence,
+            scope=_split_csv(args.scope),
+            valid_from=args.valid_from,
+            valid_to=args.valid_to,
+            evidence=_split_csv(args.evidence),
+            evidence_notes=_split_csv(args.evidence_notes),
+            supersedes=_split_csv(args.supersedes),
+            source=args.source,
+            asset_id=args.asset_id,
+            scenario=args.scenario,
+            trigger_context=args.trigger_context,
+            expected_behavior=args.expected_behavior,
+        )
+    except assets.AssetWriteError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if result["created"]:
+        print(
+            f"已写入资产：{result['qualified_id']} {result['title']}"
+            f"（{result['kind']}，{result['path']}）"
+        )
+    else:
+        print(f"已存在相同的资产：{result['qualified_id']} {result['title']}")
+    if result.get("warning"):
+        print(f"警告：记忆图谱刷新失败（下次查询会自动重建）：{result['warning']}", file=sys.stderr)
+    return 0
+
+
+def _cmd_rule_feedback(args: argparse.Namespace) -> int:
+    """记录规则 / 档案的应用与效果反馈。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        event = rule_events.record_event(
+            root,
+            args.asset_id,
+            args.event,
+            project=args.project,
+            task_id=args.task_id,
+            note=args.note,
+            source=args.source or "cli",
+        )
+    except rule_events.RuleEventError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(event, ensure_ascii=False, indent=2))
+        return 0
+    print(f"已记录反馈：{event['asset_id']} {event['event']}（{event['ts']}）")
+    if event.get("note"):
+        print(f"  备注：{event['note']}")
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    """审计资产健康度（孤岛 / 效果异常 / 过时 / 重复 / 证据）。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        report = rule_health.audit_vault(
+            root,
+            stale_days=args.stale_days,
+            review_days=args.review_days,
+            orphan_days=args.orphan_days,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    items = report.get("assets") or []
+    if args.kind:
+        wanted = set(_split_csv(args.kind))
+        items = [item for item in items if item.get("kind") in wanted]
+    if args.status:
+        items = [item for item in items if item.get("health") == args.status]
+    if args.json:
+        payload = dict(report)
+        payload["assets"] = items
+        payload["counts"] = {
+            **report.get("counts", {}),
+            "filtered_total": len(items),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    view = dict(report)
+    view["assets"] = items
+    print(rule_health.render_audit_report(view, limit=args.limit))
     return 0
 
 
@@ -1363,6 +1489,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mem_add.add_argument("--valid-from", default="", help="生效日期 YYYY-MM-DD（可选）")
     p_mem_add.add_argument("--valid-to", default="", help="失效日期 YYYY-MM-DD（可选）")
     p_mem_add.add_argument("--evidence", default="", help="证据来源 ID，逗号分隔（可选）")
+    p_mem_add.add_argument("--evidence-notes", default="", help="证据摘要，逗号分隔（可选）")
     p_mem_add.add_argument("--supersedes", default="", help="被本条替代的资产 ID，逗号分隔")
     p_mem_add.add_argument("--source", default="manual", help="来源标记，缺省 manual")
     p_mem_add.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
@@ -1470,6 +1597,71 @@ def build_parser() -> argparse.ArgumentParser:
     p_graph_status.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_graph_status.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_graph_status.set_defaults(func=_cmd_graph_status)
+
+    p_asset = sub.add_parser("asset", help="正式写入规则 / 踩坑 / 场景 / 个人档案（自动编号、去重、刷新图谱）")
+    asset_sub = p_asset.add_subparsers(dest="asset_command", required=True)
+    p_asset_add = asset_sub.add_parser("add", help="写入一条资产")
+    p_asset_add.add_argument("kind", choices=list(assets.ASSET_WRITE_KINDS), help="资产类型")
+    p_asset_add.add_argument("body", help="资产正文（一句可独立理解的陈述 / 复现步骤 / 场景说明）")
+    p_asset_add.add_argument("--project", default="", help="所属项目（项目规则 / 踩坑 / 场景必填）")
+    p_asset_add.add_argument("--title", default="", help="标题，缺省取正文前 40 字")
+    p_asset_add.add_argument("--category", default="", help="分类（与个人档案 / 规则共用分类组）")
+    p_asset_add.add_argument("--tags", default="", help="标签，逗号分隔")
+    p_asset_add.add_argument("--aliases", default="", help="别名 / 常用说法，逗号分隔")
+    p_asset_add.add_argument("--related", default="", help="关联的其他资产 ID，逗号分隔")
+    p_asset_add.add_argument(
+        "--status",
+        choices=["confirmed", "inferred", "candidate", "deprecated"],
+        default="confirmed",
+        help="事实状态，缺省 confirmed",
+    )
+    p_asset_add.add_argument("--confidence", type=float, default=None, help="置信度 0~1（可选）")
+    p_asset_add.add_argument("--scope", default="", help="适用范围，逗号分隔（可选）")
+    p_asset_add.add_argument("--valid-from", default="", help="生效日期 YYYY-MM-DD")
+    p_asset_add.add_argument("--valid-to", default="", help="失效日期 YYYY-MM-DD")
+    p_asset_add.add_argument("--evidence", default="", help="证据来源 ID，逗号分隔")
+    p_asset_add.add_argument("--evidence-notes", default="", help="证据摘要，逗号分隔")
+    p_asset_add.add_argument("--supersedes", default="", help="被本条替代的资产 ID，逗号分隔")
+    p_asset_add.add_argument("--source", default="manual", help="来源标记，缺省 manual")
+    p_asset_add.add_argument("--asset-id", default="", help="显式指定资产 ID（可选）")
+    p_asset_add.add_argument("--scenario", default="", help="踩坑对应的场景编号（如 S0001，踩坑必填）")
+    p_asset_add.add_argument("--trigger-context", default="", help="场景触发上下文（场景类型可选）")
+    p_asset_add.add_argument("--expected-behavior", default="", help="场景期望行为（场景类型可选）")
+    p_asset_add.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_asset_add.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_asset_add.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_asset_add.set_defaults(func=_cmd_asset_add)
+
+    p_rule = sub.add_parser("rule", help="规则使用反馈")
+    rule_sub = p_rule.add_subparsers(dest="rule_command", required=True)
+    p_rule_fb = rule_sub.add_parser("feedback", help="记录规则 / 档案被应用、成功或失败等反馈")
+    p_rule_fb.add_argument("asset_id", help="资产 ID（如 R001 或 demo/R001）")
+    p_rule_fb.add_argument("event", choices=list(rule_events.FEEDBACK_EVENTS), help="反馈事件类型")
+    p_rule_fb.add_argument("--project", default="", help="项目名（可选）")
+    p_rule_fb.add_argument("--task-id", default="", help="任务标识（可选）")
+    p_rule_fb.add_argument("--note", default="", help="简短备注，不要写对话原文或密钥")
+    p_rule_fb.add_argument("--source", default="cli", help="来源标记，缺省 cli")
+    p_rule_fb.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_rule_fb.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_rule_fb.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_rule_fb.set_defaults(func=_cmd_rule_feedback)
+
+    p_audit = sub.add_parser("audit", help="审计资产健康度（孤岛 / 效果异常 / 过时 / 重复 / 证据）")
+    p_audit.add_argument("--kind", default="", help="只看某类资产，逗号分隔：rule,gotcha,scenario,memory")
+    p_audit.add_argument(
+        "--status",
+        choices=list(rule_health.HEALTH_VALUES),
+        default="",
+        help="只看某个健康状态",
+    )
+    p_audit.add_argument("--stale-days", type=int, default=30, help="有效期临近阈值（天）")
+    p_audit.add_argument("--review-days", type=int, default=180, help="长期未更新阈值（天）")
+    p_audit.add_argument("--orphan-days", type=int, default=30, help="使用孤岛阈值（天）")
+    p_audit.add_argument("--limit", type=int, default=50, help="文本输出条数上限")
+    p_audit.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_audit.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_audit.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_audit.set_defaults(func=_cmd_audit)
 
     p_migrate = sub.add_parser(
         "migrate",
