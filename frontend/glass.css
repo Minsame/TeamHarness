@@ -1,0 +1,185 @@
+/* ============================================================================
+   liquid-glass.css —— 分层玻璃样式（L0 ~ L3 渐进增强）
+   ----------------------------------------------------------------------------
+   用法：
+     1) 根元素写 data-glass="0|1|2|3"，默认 2（推荐先 2，低端设备降到 1 或 0）
+     2) 玻璃元素加 class="glass"；需要独立"玻璃组"时用 .glass-panel > .glass-chip
+     3) 只改 :root 里的 --glass-* 变量，不要在业务样式里写 blur 数值
+   原则：
+     · 一层栈里只允许一个 backdrop-filter（"一个滤镜原则"）
+     · L0 无滤镜，视觉仍成立；滤镜只做增强，不做成立条件
+   ========================================================================== */
+
+:root {
+  --glass-tint: 255 255 255;      /* 玻璃底色 RGB 分量 */
+  --glass-alpha: 0.42;            /* 中心不透明度 */
+  --glass-blur: 12px;             /* 模糊半径：12 已足够，别超过 16 */
+  --glass-sat: 1.55;              /* 透出色彩的饱和度，玻璃"通透感"主要靠它 */
+  --glass-radius: 22px;
+  --glass-hi: rgb(255 255 255 / 0.62);   /* 顶部高光 */
+  --glass-shadow: 0 10px 30px -12px rgb(15 23 42 / 0.35);
+  --glass-grain: 0.16;            /* 噪点强度，0 = 关闭 */
+}
+
+/* ---------------------------------------------------------------------------
+   L0：零滤镜基底。半透明渐变 + 内高光 + 外投影 = 70% 的玻璃观感，成本约等于 0
+   ------------------------------------------------------------------------- */
+.glass {
+  position: relative;
+  border-radius: var(--glass-radius);
+  isolation: isolate;
+  background:
+    linear-gradient(
+      180deg,
+      rgb(var(--glass-tint) / calc(var(--glass-alpha) + 0.12)) 0%,
+      rgb(var(--glass-tint) / calc(var(--glass-alpha) - 0.08)) 100%
+    );
+  box-shadow:
+    inset 0 1px 0 var(--glass-hi),               /* 上沿亮线 */
+    inset 0 -1px 0 rgb(255 255 255 / 0.16),      /* 下沿回弹光 */
+    inset 1px 0 0 rgb(255 255 255 / 0.20),       /* 左沿 */
+    inset -1px 0 0 rgb(255 255 255 / 0.12),      /* 右沿 */
+    var(--glass-shadow);                          /* 悬浮投影 */
+}
+
+/* 斜面高光（bezel shine）：左上亮、右下淡，纯绘制，不产生滤镜成本 */
+.glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    135deg,
+    rgb(255 255 255 / 0.9) 0%,
+    rgb(255 255 255 / 0.22) 26%,
+    transparent 48%,
+    rgb(255 255 255 / 0.18) 72%,
+    rgb(255 255 255 / 0.75) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+/* 磨砂颗粒：SVG 噪点被光栅化一次后缓存，滚动时不再重算。禁止对它做动画 */
+.glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  opacity: var(--glass-grain);
+  mix-blend-mode: overlay;
+  pointer-events: none;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='160' height='160' filter='url(%23n)' opacity='0.55'/></svg>");
+  background-size: 160px 160px;
+}
+
+/* ---------------------------------------------------------------------------
+   L1：预模糊背景。把背景单独做成一层并只模糊一次，面板保持纯绘制。
+   静态页面（仪表盘、落地页、设置面板）用这一档即可，观感接近 L2，成本≈0。
+   ------------------------------------------------------------------------- */
+.glass-backdrop {
+  position: absolute;
+  inset: -24px;             /* 外扩，避免模糊后露出边缘 */
+  z-index: 0;
+  filter: blur(20px) saturate(1.25);
+  transform: scale(1.06);
+  pointer-events: none;
+}
+
+/* ---------------------------------------------------------------------------
+   L2：单层 backdrop-filter。只在"玻璃下面是会动的内容"时才需要，
+   例如滚动列表上的浮动工具条、视频上的控件。
+   ------------------------------------------------------------------------- */
+[data-glass="2"] .glass,
+[data-glass="3"] .glass {
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  /* 有滤镜时底色要更淡，让背后的模糊透出来 */
+  background:
+    linear-gradient(
+      180deg,
+      rgb(var(--glass-tint) / calc(var(--glass-alpha) - 0.06)) 0%,
+      rgb(var(--glass-tint) / calc(var(--glass-alpha) - 0.22)) 100%
+    );
+}
+
+/* 一个滤镜原则：同一叠层内的子玻璃不再挂滤镜，靠叠色区分层次 */
+.glass-panel .glass-chip {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgb(255 255 255 / 0.26);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.5),
+    0 4px 12px -6px rgb(15 23 42 / 0.28);
+}
+
+/* ---------------------------------------------------------------------------
+   L3：边缘折射带。只给首屏主视觉的 1~2 个元素加，模拟玻璃边缘"折进去"的厚度。
+   代价：多一个小面积的 backdrop-filter（面积限定在 8~12px 环带内）。
+   ------------------------------------------------------------------------- */
+.glass--refract { position: relative; }
+.glass--refract > .glass__bevel {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(3px) saturate(1.85);
+  backdrop-filter: blur(3px) saturate(1.85);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  padding: 9px;                 /* 环带宽度 */
+}
+
+/* ---------------------------------------------------------------------------
+   降级与自适应
+   ------------------------------------------------------------------------- */
+
+/* 不支持滤镜：退回不透明底，保证文字对比度 */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass,
+  [data-glass="2"] .glass,
+  [data-glass="3"] .glass {
+    background: linear-gradient(
+      180deg,
+      rgb(var(--glass-tint) / 0.82) 0%,
+      rgb(var(--glass-tint) / 0.72) 100%
+    );
+  }
+  .glass--refract > .glass__bevel { display: none; }
+}
+
+@media (max-width: 720px) {
+  :root {
+    --glass-blur: 10px;
+    --glass-alpha: 0.5;
+    --glass-grain: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --glass-blur: 8px; }
+}
+
+/* 手动降级钩子：JS 探测到掉帧时给 <html> 加 .glass-lite */
+.glass-lite .glass,
+.glass-lite [data-glass="2"] .glass,
+.glass-lite [data-glass="3"] .glass {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: linear-gradient(
+    180deg,
+    rgb(var(--glass-tint) / 0.76) 0%,
+    rgb(var(--glass-tint) / 0.64) 100%
+  );
+}
+.glass-lite .glass--refract > .glass__bevel { display: none; }

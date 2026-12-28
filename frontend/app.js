@@ -134,6 +134,19 @@ const app = createApp({
         // ---------------- 菜单 ----------------
         const activeMenu = ref("my");
 
+        const pageMetaMap = {
+            my: { title: "我的规则库", subtitle: "管理个人规则、记忆、技能与提示词资产" },
+            shared: { title: "共享库", subtitle: "浏览团队公开与受限共享的资产" },
+            "share-mgmt": { title: "共享管理", subtitle: "批量调整个人资产的共享范围" },
+            graph: { title: "资产图谱", subtitle: "按多跳关联展开资产之间的关系网络" },
+            acl: { title: "ACL 授权", subtitle: "为受限资产配置细粒度的访问权限" },
+            dashboard: { title: "治理看板", subtitle: "查看资产分布与共享治理概览" },
+            comm: { title: "影子通信", subtitle: "查看 Peer 在线状态、对话与对账记录" },
+            team: { title: "团队管理", subtitle: "维护组织架构与团队成员" },
+            members: { title: "成员管理", subtitle: "管理成员角色、标签与账号状态" },
+        };
+        const pageMeta = computed(() => pageMetaMap[activeMenu.value] || pageMetaMap.my);
+
         function handleMenuSelect(index) {
             // 离开 comm 页面时停止心跳
             if (activeMenu.value === "comm" && index !== "comm") {
@@ -1047,7 +1060,7 @@ const app = createApp({
         return {
             loggedIn, currentMember, currentRole, loginLoading, loginForm,
             showIssueDialog, issueLoading, issueForm,
-            activeMenu, handleMenuSelect,
+            activeMenu, handleMenuSelect, pageMeta,
             myAssets, myLoading, myFilter, myPage, loadMyAssets,
             sharedAssets, sharedLoading, sharedFilter, sharedPage, loadSharedAssets,
             shareMgmtAssets, shareMgmtLoading, shareMgmtFilter, shareMgmtSelection,
