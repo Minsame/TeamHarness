@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from server.vault import assets, memory, memory_consolidate, memory_graph, rule_events, rule_health, service
+from server.vault import assets, memory, memory_consolidate, memory_graph, rule_events, rule_health, seeds, service
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -1175,6 +1175,33 @@ def _cmd_asset_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_seed_import(args: argparse.Namespace) -> int:
+    """把种子资产包幂等导入 vault。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        result = seeds.import_seed_pack(root, pack=args.pack)
+    except seeds.SeedImportError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"种子包 {result['pack']}：共 {result['total']} 条，"
+            f"新增 {result['created']}，跳过 {result['skipped']}，失败 {result['failed']}"
+        )
+        for item in result["items"]:
+            if item["status"] == "created":
+                print(f"  + {item['asset_id']} {item['title']}（seed {item['seed_id']}）")
+        for error in result["errors"]:
+            print(f"  ! {error['seed_id']}: {error['error']}", file=sys.stderr)
+        for warning in result["warnings"]:
+            print(f"  警告：{warning}", file=sys.stderr)
+    return 0 if result["failed"] == 0 else 1
+
+
 def _parse_json_arg(value: str, *, name: str) -> Any:
     """解析 CLI 的 JSON 字符串参数；空串返回 None。"""
     text = str(value or "").strip()
@@ -1670,6 +1697,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_graph_status.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_graph_status.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_graph_status.set_defaults(func=_cmd_graph_status)
+
+    p_seed = sub.add_parser("seed", help="导入内置种子规则包（幂等）")
+    seed_sub = p_seed.add_subparsers(dest="seed_command", required=True)
+    p_seed_import = seed_sub.add_parser("import", help="导入指定种子包到当前 vault")
+    p_seed_import.add_argument("--pack", default=seeds.DEFAULT_PACK, help="种子包名，缺省 baseline")
+    p_seed_import.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_seed_import.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_seed_import.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_seed_import.set_defaults(func=_cmd_seed_import)
 
     p_asset = sub.add_parser("asset", help="正式写入规则 / 踩坑 / 场景 / 个人档案（自动编号、去重、刷新图谱）")
     asset_sub = p_asset.add_subparsers(dest="asset_command", required=True)

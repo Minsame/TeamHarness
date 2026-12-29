@@ -53,6 +53,7 @@ harness status
 | `harness asset add <rule\|gotcha\|scenario\|memory> <正文>` | 模型通用写入入口：自动编号并刷新图谱；`--project` 写项目资产，踩坑必须带已存在的 `--scenario`；`--title / --category / --tags / --aliases / --related / --evidence / --evidence-notes / --status / --confidence / --valid-from / --valid-to / --json` |
 | `harness rule feedback <资产ID> <事件>` | 记录规则触发 / 生效 / 失败 / 误判 / 冲突 / 漏触发等事件：`--project / --task-id / --note / --source / --json`；本地明细含备注，跨设备汇总只同步脱敏摘要 |
 | `harness rule submit <正文>` | 开发端预升维提交候选：`--kind rule\|gotcha --project <项目> [--title] [--scope] [--scope-hypothesis] [--evidence-notes] [--trigger-context] [--expected-behavior] [--scenario] [--confidence] [--self-check <JSON>] [--behavior-test <JSON>] [--trigger-event] [--json]`；先过 `trigger` 环节，写入 `status=candidate`，默认仅本机可见，服务端夜间验收后自动晋级 / 收紧 / 驳回 |
+| `harness seed import` | 幂等导入内置初始规则种子包（默认 `baseline`，33 条）：按 `seed_id` 跳过已导入规则，ID 被占用时自动顺延，不覆盖已有资产；`--pack / --account / --local-root / --json` |
 | `harness audit` | 规则库健康审计（只读，不改删）：孤岛、效果异常、漏触发、误导、冲突、踩坑缺场景、证据无摘要、重复标题、过期 / 待复核；`--kind / --status ok\|review\|orphan\|stale / --stale-days / --review-days / --orphan-days / --limit / --json` |
 | `harness memory list` | 列出个人档案（含状态 / 范围 / 标签 / 别名 / 关联），`--category` 过滤，`--json` 输出结构化结果 |
 | `harness memory search [查询]` | 混合检索当前有效资产（BM25 + 1~2 跳图谱扩展）：`--kind / --project / --entity / --scope / --as-of / --depth / --limit / --include-inactive / --json` |
@@ -142,6 +143,12 @@ harness audit                       # 人读审计报告；--json 给结构化�
 - **开发端子 agent 行为对照**：`rule-curation.md` 约定在同一轮派生两个全新独立上下文的子 agent，使用 `.teamharness/prompts/subagent-behavior.md` 的无引导提示词，只给同一场景让 agent 自行查代码与资料作答；A 组不注入候选规则/金库上下文，B 组仅按正常方式让候选规则可见，再盲评 `helpful / neutral / misleading` 并随 `behavior_test` 提交。提示词不写规则原文、期望结论或测试目的；本地证据格式见 `pre_distill._normalize_behavior_test`。
 - **服务端验收（`validation.py`）**：夜间批在 `distill → adopt` 后自动验收候选。正文与已有有效条目完全重复的直接驳回；启用 `use_local_evidence`（默认 true）时优先使用本地证据——自检高置信且范围合适/低误导/项目级 + 本地对照全 `helpful` 直接晋级（零模型调用），本地对照出现 `misleading` 直接驳回，`neutral` 保持候选待复核；缺少本地证据或需服务端复核时按模型判定 `confirm / narrow / reject`，`narrow` 按 `suggested_scope` 收紧 `scope` 并保留候选待下一轮；只有高置信（≥ 0.75）且非高误导风险的 `confirm` 才跑服务端行为对照，且本地对照已通过时不再重复调用；无模型且无可用本地证据时候选保持 `candidate` 并标 `review_status=unverified`。报告写到 `distilled/validation/<时间戳>.json`，结果摘要进入夜间结果 `detail.validation` 与消息。
 - **自动处置**：通过行为对照 → `confirmed`（`approved`）；收紧范围 → 候选保留（`scope_narrowed`）；越界或误导 → `deprecated`（`rejected` / `rejected_behavior`）；每轮最多 2 次验收，未定论保留候选（`needs_review`）。不做 DSH 专属适配，自定义编码端通过 Skill + Tool 接入同一套触发与提交入口。
+
+### 初始规则种子包（M13）
+
+- **内置种子**：`server/vault/seed_assets/baseline/rules/` 共 33 条清洗后的通用经验规则，一条一个 Markdown（含 `seed_id / title / category / tags / aliases / scope / status / confidence / evidence_notes / source / updated_at`），默认 `status: inferred`、`source: import:legacy-baseline@ac35a6c`，旧编号保留在 `aliases` 便于追溯。
+- **幂等导入**：`harness seed import` 通过 `server/vault/seeds.py` 调用 `assets.add_asset` 写入当前 vault；已有相同 `seed_id` 的规则直接跳过，目标编号 `Rxxx` 被占用时由 `next_asset_id` 自动顺延，不覆盖手工规则；返回 `created / skipped / failed / items / errors / warnings`，`--json` 可给脚本消费。
+- **适用场景**：新建 vault 初始化个人规则库，或把清洗后的通用经验批量导入现有 vault；种子内容与代码分离，后续升级种子包只改数据文件。
 
 ### 后台同步服务（Windows）
 
