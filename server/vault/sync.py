@@ -235,6 +235,18 @@ def build_plan(
         return plan
 
     plan.local_sha = git_ops.head_sha(base)
+    local_branch = git_ops.current_branch(base) or "main"
+    if branch:
+        plan.branch = branch
+    else:
+        # 客户端本地分支名可能是 master/任意名，但远端主基线是 main：
+        # 必须按远端 main/master 比对与合并，否则远端明明有 main 也会被当成空仓库。
+        chosen = ""
+        for candidate in ("main", "master"):
+            if git_ops.rev_parse(base, _remote_ref(remote, candidate)):
+                chosen = candidate
+                break
+        plan.branch = chosen or local_branch
     plan.remote_sha = git_ops.rev_parse(base, _remote_ref(remote, plan.branch))
     plan.dirty = git_ops.worktree_changes(base)
 
@@ -276,6 +288,9 @@ def build_plan(
 
     plan.local_changes = git_ops.changed_status(base, plan.base_sha, plan.local_sha)
     plan.remote_changes = git_ops.changed_status(base, plan.base_sha, plan.remote_sha)
+    # 远端可能只有不改变树的提交（例如服务端空合并提交），此时仍需让客户端快进
+    if not plan.local_changes and not plan.remote_changes and plan.base_sha == plan.local_sha:
+        plan.remote_changes = {"*": "M"}
     plan.overlapping = sorted(set(plan.local_changes) & set(plan.remote_changes))
     plan.can_proceed = True
     plan.reason = "预演完成"
@@ -344,6 +359,8 @@ def _refresh_plan_diffs(base: Path, plan: SyncPlan) -> None:
 
     plan.local_changes = git_ops.changed_status(base, plan.base_sha, plan.local_sha)
     plan.remote_changes = git_ops.changed_status(base, plan.base_sha, plan.remote_sha)
+    if not plan.local_changes and not plan.remote_changes and plan.base_sha == plan.local_sha:
+        plan.remote_changes = {"*": "M"}
     plan.overlapping = sorted(set(plan.local_changes) & set(plan.remote_changes))
 
 
@@ -408,10 +425,10 @@ def sync(
         result.message = plan.reason
         return result
 
-    branch_name = plan.branch or "main"
+    local_branch = git_ops.current_branch(base) or "main"
     target_remote = push_remote or remote
-    target_branch = push_branch or branch_name
-    custom_target = target_branch != branch_name
+    target_branch = push_branch or local_branch
+    custom_target = target_branch != local_branch
     result.push_remote = target_remote
     result.push_branch = target_branch
 
@@ -463,7 +480,7 @@ def sync(
         git_ops.fetch(base, remote=target_remote, error_out=[])
     if not dry_run and custom_target:
         target_sha = git_ops.rev_parse(base, f"refs/remotes/{target_remote}/{target_branch}")
-        if target_sha and target_sha == git_ops.head_sha(base):
+        if target_sha and target_sha == git_ops.head_sha(base) and not plan.remote_changes:
             result.ok = True
             result.pushed = False
             result.message = "请求分支已是最新，无需重复推送"
@@ -494,10 +511,9 @@ def sync(
         pushed, push_err = _push_with_error(
             base,
             remote=target_remote,
-            branch=branch_name,
+            branch=local_branch,
             target_branch=target_branch,
             set_upstream=not custom_target,
-            force=custom_target,
         )
         result.pushed = pushed
         result.steps.append(
@@ -560,8 +576,8 @@ def sync(
         )
         if push_enabled:
             pushed, push_err = _push_with_error(
-                base, remote=target_remote, branch=branch_name,
-                target_branch=target_branch, force=custom_target,
+                base, remote=target_remote, branch=local_branch,
+                target_branch=target_branch,
             )
             result.pushed = pushed
             result.steps.append(
@@ -595,8 +611,8 @@ def sync(
             result.message = "仅本地领先，未推送"
             return result
         pushed, push_err = _push_with_error(
-            base, remote=target_remote, branch=branch_name,
-            target_branch=target_branch, force=custom_target,
+            base, remote=target_remote, branch=local_branch,
+            target_branch=target_branch,
         )
         result.pushed = pushed
         result.steps.append(
@@ -705,8 +721,8 @@ def sync(
 
     if push_enabled:
         pushed, push_err = _push_with_error(
-            base, remote=target_remote, branch=branch_name,
-            target_branch=target_branch, force=custom_target,
+            base, remote=target_remote, branch=local_branch,
+            target_branch=target_branch,
         )
         result.pushed = pushed
         result.steps.append(

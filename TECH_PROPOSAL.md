@@ -102,6 +102,7 @@ distilled/projects/<项目>/dossier/、distilled/backup/<ts>/
 - 远端删、本地改：保留本地并生成 `<路径>.remote-deleted` 记号。
 - 历史合并用 `-s ours`（内容全取本地），合并后重算三点关系；合并提交可推送。
 - 失败/冲突/摘要输出都在 `harness sync --json` 的结构化结果里；`sync-conflicts/`、`.teamharness/sync.log`、`.harness-cache/` 与 `distilled/*/` 通过 `.git/info/exclude` 本地排除，不进提交（保留 `distilled/manifest.json` 可随同步传给另一台机器）；同步成功后自动重建本机记忆图谱（失败只记入 `detail.graph`，不阻断同步）。
+- 远端基线优先取 `origin/main`（其次 `origin/master`；显式 `--branch` 参数优先），不要求本地分支同名；合并/快进基于该基线，推送只更新 `requests/<device_id>` 或 Fork 请求分支且禁止强制推送。远端只有空提交（服务端空合并）时也按远端领先处理并快进；请求分支已含本地提交不跳过基线更新。
 
 ### 5.3 夜间批与合入（M3）
 

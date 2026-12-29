@@ -171,6 +171,7 @@ harness service uninstall --mode sync                                     # 删�
 - 结果写入 `%APPDATA%\harness\logs\service.log` 与 `%APPDATA%\harness\service\last-run.json`（`HARNESS_HOME` 可覆盖）。
 - `--mode sync`：本机提交 → 拉取裁决 → 推送 → 成功后重建本机记忆图谱；`--mode nightly`：拉取 → 夜间批 → 合入清单 → 候选验收与自动处置 → 整理短期观察为个人记忆 → 重建图谱 → 回推，`--env-file` 读入模型配置；整理失败会让本次结果 `ok=false` 并在消息与详情中说明原因，但已落盘变更仍会回推。
 - 本地没有配置远端时不报错：同步任务如实记录原因，夜间批照常分析并跳过回推。
+- **同步基线与请求分支**：同步基线优先取远端 `main`（没有则 `master`），本地分支名不同也按远端主分支合并/快进；本地改动推送到 `requests/<device_id>`（或 Fork 同名分支），不对请求分支做强制推送。远端只增加空提交（服务端空合并）时也会快进本地，请求分支已等于本地旧提交不会阻止拉取远端主分支更新。
 
 ### 轻量 Windows 桌面程序（M11，客户端 / 服务端双模式）
 

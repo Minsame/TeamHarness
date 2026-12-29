@@ -213,3 +213,68 @@ def test_desktop_config_contribution_roundtrip(tmp_path: Path, app_home: Path) -
         ))
     legacy = desktop.DesktopConfig(mode=desktop.MODE_CLIENT, account="alice")
     assert legacy.to_dict()["contribution_mode"] == contribution.MODE_DIRECT
+
+
+@requires_git
+def test_sync_uses_remote_main_when_local_branch_differs_and_never_force_pushes(
+    remote_repo: Path, tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_origin(remote_repo, tmp_path, {"README.md": "v1\n"})
+    machine = make_clone(remote_repo, tmp_path / "machine", name="dev-a")
+    # 复现旧客户端本地分支叫 master、远端主分支叫 main 的情况
+    git_ops.run_git(["branch", "-m", "main", "master"], cwd=machine, check=True)
+    assert main(["login", "alice", "--local-root", str(machine)]) == 0
+
+    # 远端 main 在客户端本地提交之后又被服务端推进
+    server = make_clone(remote_repo, tmp_path / "server", name="server")
+    seed_commit(server, {"README.md": "v2\n"}, message="server update")
+    assert git_ops.push(server, branch="main")
+    server_main = git_ops.rev_parse(remote_repo, "refs/heads/main")
+
+    _write(machine / "harness" / "rules" / "R001.md", "---\ntitle: 新规则\n---\n正文\n")
+    push_calls: list[dict[str, object]] = []
+    real_push = git_ops.push
+
+    def spy_push(*args, **kwargs):  # noqa: ANN002, ANN003
+        push_calls.append(dict(kwargs))
+        return real_push(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "push", spy_push)
+    result = service.run_sync("alice")
+    assert result.ok is True, result.detail
+    plan = result.detail["sync"]["plan"]
+    assert plan["branch"] == "main"
+    assert plan["remote_sha"] == server_main
+    assert git_ops.rev_parse(remote_repo, "refs/heads/main") == server_main
+    branch = result.detail["contribution"]["request_branch"]
+    assert git_ops.rev_parse(remote_repo, f"refs/heads/{branch}") == git_ops.head_sha(machine)
+    # 远端 main 的更新已合入本机，同时本地改动保留；请求分支基于 main 推进
+    assert (machine / "README.md").read_text(encoding="utf-8") == "v2\n"
+    assert (machine / "harness" / "rules" / "R001.md").is_file()
+    ancestors = git_ops.run_git(
+        ["merge-base", "--is-ancestor", server_main, git_ops.head_sha(machine)], cwd=machine
+    )
+    assert ancestors.returncode == 0
+    assert all(not call.get("force") for call in push_calls)
+
+
+@requires_git
+def test_sync_fast_forwards_remote_tree_empty_commit(
+    remote_repo: Path, tmp_path: Path, app_home: Path
+) -> None:
+    _seed_origin(remote_repo, tmp_path, {"README.md": "v1\n"})
+    machine = make_clone(remote_repo, tmp_path / "machine", name="dev-a")
+    assert main(["login", "alice", "--local-root", str(machine)]) == 0
+    device_id = load_profile("alice").device_id
+    req_branch = contribution.request_branch(device_id)
+    assert git_ops.push(machine, branch="main", target_branch=req_branch)
+    server = make_clone(remote_repo, tmp_path / "server", name="server")
+    git_ops.run_git(["commit", "--allow-empty", "-m", "server empty merge"], cwd=server, check=True)
+    assert git_ops.push(server, branch="main")
+    server_main = git_ops.rev_parse(remote_repo, "refs/heads/main")
+
+    result = service.run_sync("alice")
+    assert result.ok is True, result.detail
+    assert result.detail["sync"]["fast_forwarded"] is True
+    assert git_ops.head_sha(machine) == server_main
+    assert git_ops.rev_parse(remote_repo, "refs/heads/main") == server_main
