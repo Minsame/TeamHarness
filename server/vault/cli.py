@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from server.vault import assets, contribution, memory, memory_consolidate, memory_graph, rule_events, rule_health, seeds, service
+from server.vault import assets, contribution, memory, memory_consolidate, memory_graph, projects, rule_events, rule_health, seeds, service, skills
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -611,6 +611,70 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
     if not args.dry_run:
         print(f"草稿已写出：{result.out_dir}")
         print(f"下一步：harness dossier {result.project} --apply 落地到 projects/{result.project}/docs/")
+    return 0
+
+
+def _cmd_project(args: argparse.Namespace) -> int:
+    """项目登记与查询：初始化项目目录并写入 INDEX.md。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    if args.project_command == "list":
+        names = projects.list_projects(root)
+        if args.json:
+            print(json.dumps({"ok": True, "projects": names}, ensure_ascii=False, indent=2))
+        elif names:
+            for name in names:
+                print(name)
+        else:
+            print("还没有项目；用 harness project init <项目名> 建立第一个项目")
+        return 0
+    try:
+        result = projects.init_project(root, args.name)
+    except (projects.ProjectError, OSError) as exc:
+        print(f"项目初始化失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    state = "已登记" if result["registered"] else "此前已登记"
+    print(f"项目已就绪：{result['project']}（{state}；目录 {result['path']}）")
+    if result["created_dirs"]:
+        print("新建目录：" + "、".join(result["created_dirs"]))
+    if result["created_files"]:
+        print("新建文档：" + "、".join(result["created_files"]))
+    print(f"下一步：harness resume --project {result['project']}")
+    return 0
+
+
+def _cmd_skill(args: argparse.Namespace) -> int:
+    """列出金库技能，或把某个技能安装到开发软件的技能目录。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    if args.skill_command == "list":
+        items = [item.to_dict() for item in skills.list_skills(root)]
+        if args.json:
+            print(json.dumps({"ok": True, "skills": items}, ensure_ascii=False, indent=2))
+        elif not items:
+            print("金库还没有技能（harness/skills/ 为空）")
+        else:
+            for item in items:
+                desc = f" - {item['description']}" if item["description"] else ""
+                print(f"{item['name']} [{item['kind']}]{desc}")
+        return 0
+    try:
+        result = skills.install_skill(root, args.name, args.target, force=args.force)
+    except (skills.SkillError, OSError) as exc:
+        print(f"技能安装失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"技能 {result['name']} 已就绪：{result['target']}"
+        f"（写入 {result['copied']}，跳过 {result['skipped']}）"
+    )
     return 0
 
 
@@ -1498,6 +1562,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="查看当前账号、仓库与软件探测结果")
     p_status.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_status.set_defaults(func=_cmd_status)
+
+    p_project = sub.add_parser("project", help="项目登记与项目目录初始化")
+    proj = p_project.add_subparsers(dest="project_command", required=True)
+    p_proj_init = proj.add_parser("init", help="建立 projects/<项目>/ 目录、基础文档并登记到 INDEX.md")
+    p_proj_init.add_argument("name", help="项目名（作为 projects/ 下的目录名）")
+    p_proj_init.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_proj_init.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_proj_init.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_proj_init.set_defaults(func=_cmd_project)
+    p_proj_list = proj.add_parser("list", help="列出已有项目")
+    p_proj_list.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_proj_list.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_proj_list.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_proj_list.set_defaults(func=_cmd_project)
+
+    p_skill = sub.add_parser("skill", help="查看并安装金库技能到开发软件技能目录")
+    skill = p_skill.add_subparsers(dest="skill_command", required=True)
+    p_skill_list = skill.add_parser("list", help="列出金库里的技能包")
+    p_skill_list.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_skill_list.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_skill_list.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_skill_list.set_defaults(func=_cmd_skill)
+    p_skill_install = skill.add_parser("install", help="把指定技能安装到 <target>/<技能名>/")
+    p_skill_install.add_argument("name", help="技能名（harness skill list 中的名称）")
+    p_skill_install.add_argument("--target", required=True, help="开发软件的技能目录（会创建 <target>/<name>/）")
+    p_skill_install.add_argument("--force", action="store_true", help="目标已有不同内容时允许覆盖")
+    p_skill_install.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_skill_install.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_skill_install.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_skill_install.set_defaults(func=_cmd_skill)
 
     p_mat = sub.add_parser("materialize", help="把 harness 重新物化到本机记忆目录")
     p_mat.add_argument("--account", default="", help="账号名，缺省用当前激活账号")

@@ -102,6 +102,7 @@ class DesktopApp:
         self.wizard_fork_url_var = tk.StringVar(value=base.fork_url)
         self.wizard_contributor_var = tk.StringVar(value=base.contributor_account)
         self.wizard_status_var = tk.StringVar(value="")
+        self.wizard_auto_schedule_var = tk.BooleanVar(value=True)
 
     def _show_onboarding(self) -> None:
         self._clear()
@@ -231,9 +232,10 @@ class DesktopApp:
             ("本机保存位置", cfg.local_root or desktop.default_local_root(cfg.account)),
             ("贡献方式", contribution.MODE_LABELS.get(cfg.contribution_mode, cfg.contribution_mode)),
             ("初始化", "已完成" if self._wizard_bootstrapped else "稍后处理"),
+            ("自动任务", "完成时安装" if self.wizard_auto_schedule_var.get() else "暂不安装"),
         )
         if cfg.contribution_mode == contribution.MODE_FORK:
-            rows = (*rows[:5], ("Fork 信息", cfg.fork_url or cfg.contributor_account or ""), rows[5])
+            rows = (*rows[:5], ("Fork 信息", cfg.fork_url or cfg.contributor_account or ""), *rows[5:])
         summary = ttk.Frame(body)
         summary.pack(fill="x")
         for row, (label, value) in enumerate(rows):
@@ -241,6 +243,18 @@ class DesktopApp:
             ttk.Label(summary, text=value, wraplength=620, justify="left").grid(
                 row=row, column=1, sticky="w", pady=4
             )
+        ttk.Checkbutton(
+            body,
+            text="安装自动任务（登录后后台同步；服务端模式另含每日夜间整理）",
+            variable=self.wizard_auto_schedule_var,
+        ).pack(anchor="w", pady=(14, 0))
+        ttk.Label(
+            body,
+            text="自动任务由系统计划任务无窗口运行，不需要一直打开本窗口；之后也可在“同步与计划”里安装或卸载。",
+            foreground="#5f6368",
+            wraplength=760,
+            justify="left",
+        ).pack(anchor="w", pady=(4, 0))
         buttons = ttk.Frame(body)
         buttons.pack(fill="x", pady=(18, 0))
         ttk.Button(buttons, text="上一步", command=self._wizard_prev).pack(side="left")
@@ -379,7 +393,26 @@ class DesktopApp:
         self._main_config = copy.deepcopy(cfg)
         self._wizard_from_main = False
         self._show_main()
-        self._append_result("首次引导已完成")
+        schedule_note = ""
+        if self.wizard_auto_schedule_var.get():
+            try:
+                installed = desktop.install_schedules(cfg)
+                if installed.get("ok"):
+                    names = "、".join(
+                        str(item.get("task_name") or "")
+                        for item in installed.get("tasks", [])
+                        if item.get("task_name")
+                    )
+                    schedule_note = f"；自动任务已安装（{names}）" if names else "；自动任务已安装"
+                else:
+                    schedule_note = "；自动任务未全部安装，可在“同步与计划”重试"
+                    messagebox.showwarning("自动任务", schedule_note.strip("；"))
+            except Exception as exc:  # noqa: BLE001 - 任务安装失败不应阻断完成引导
+                schedule_note = f"；自动任务安装失败：{exc}"
+                messagebox.showwarning(
+                    "自动任务", f"自动任务安装失败：{exc}\n可在“同步与计划”里重新安装"
+                )
+        self._append_result("首次引导已完成" + schedule_note)
 
     def _wizard_skip(self) -> None:
         if self._wizard_from_main:

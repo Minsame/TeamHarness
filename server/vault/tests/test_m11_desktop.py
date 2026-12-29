@@ -759,7 +759,18 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         assert find_button(app._container, "下一步") is not None
         find_button(app._container, "下一步").invoke()
         assert "首次使用引导 · 第 4 步，共 4 步" in collect_texts(app._container)
+        assert any("安装自动任务" in text for text in collect_texts(app._container))
+        installed_schedules: list[object] = []
+        monkeypatch.setattr(
+            desktop,
+            "install_schedules",
+            lambda cfg: (
+                installed_schedules.append(cfg),
+                {"ok": True, "tasks": [{"task_name": "Harness-Vault-Sync"}]},
+            )[1],
+        )
         find_button(app._container, "完成并进入主界面").invoke()
+        assert installed_schedules and installed_schedules[0].account == "alice"
         assert app.config.onboarding_completed is True
         loaded = desktop.load_config()
         assert loaded is not None and loaded.onboarding_completed is True

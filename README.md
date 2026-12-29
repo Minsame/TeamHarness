@@ -49,6 +49,8 @@ harness status
 | `harness context` | 完整上下文（本体背景 + 续接简报 + 统一资产索引，离线） |
 | `harness inject` | 输出每轮注入文本（受字数预算约束）；`--write` 写到 `.harness-cache/injection.md` |
 | `harness dossier <项目>` | 生成项目档案草稿到 `distilled/`，`--apply` 才落地到 `projects/<项目>/docs/` |
+| `harness project init <项目>` / `harness project list` | 建立 `projects/<项目>/` 目录与基础文档并把项目登记到 `INDEX.md`；重复调用幂等 |
+| `harness skill list` / `harness skill install <技能> --target <技能目录>` | 查看金库技能并把目录式技能包或平铺技能安装到开发软件自己的技能目录（创建 `<target>/<name>/SKILL.md` 及附件；默认不覆盖不同内容，`--force` 才覆盖） |
 | `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --scope / --status confirmed\|inferred\|candidate\|deprecated / --confidence / --valid-from / --valid-to / --evidence / --evidence-notes / --supersedes / --json`；内容完全重复时不新建（已失效条目除外） |
 | `harness asset add <rule\|gotcha\|scenario\|memory> <正文>` | 模型通用写入入口：自动编号并刷新图谱；`--project` 写项目资产，踩坑必须带已存在的 `--scenario`；`--title / --category / --tags / --aliases / --related / --evidence / --evidence-notes / --status / --confidence / --valid-from / --valid-to / --json` |
 | `harness rule feedback <资产ID> <事件>` | 记录规则触发 / 生效 / 失败 / 误判 / 冲突 / 漏触发等事件：`--project / --task-id / --note / --source / --json`；本地明细含备注，跨设备汇总只同步脱敏摘要 |
@@ -134,6 +136,7 @@ harness audit                       # 人读审计报告；--json 给结构化�
 - **通用规则提炼 Skill**：`harness/skills/rule-curation.md`（模板内置于 `layout.py`，`ensure_layout` 首次创建、不覆盖用户修改，随 `materialize` 物化到各编码软件）说明何时提炼、如何选 kind / category、先查重、证据摘要、开发端预升维提交（`rule_submit` / `harness rule submit`）、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本等约定，供没有专用开发插件的通用编码模型直接使用。`harness/skills/<name>/SKILL.md` 目录式技能包也支持同步与物化，会连同同目录的 `references/`、`scripts/` 等附件一起复制到目标记忆目录（忽略隐藏文件与 `__pycache__`）。
 - **个人本体层架构 Skill**：`harness/skills/personal-ontology.md`（模板内置于 `layout.py`，首次创建、不覆盖修改）说明 `MEMORY.md` 常驻本体背景与 `harness/memory/Mxxx.md` 五类个人档案（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象）的关系、frontmatter 演化字段、证据与替代规则、短期观察到夜间整理的流程，以及 `context / inject / memory_search` 等读取方式；具体个人内容由本人后续填写，不在架构模板里预置。
 - **日常记录总入口 Skill**：`harness/skills/vault-recording.md`（模板内置于 `layout.py`，首次创建、不覆盖修改）提供“什么值得记 → 选哪类资产 → 写到哪里 → 用什么入口”的决策表，覆盖规则 / 踩坑 / 场景 / 个人档案 / 本体背景 / 技能包 / 工具 / 提示词 / 本体架构，并说明查重、证据、状态替代、反馈与请求分支同步；其中技能包按目录规范手工维护，规则 / 踩坑 / 场景 / 个人档案优先走 `asset_add` / `rule_submit`。
+- **金库协作入口与项目接入**：根目录新增 `AGENTS.md`（模板内置于 `layout.py`，首次创建、不覆盖修改）作为开发软件进入金库的第一份指引，说明阅读顺序、按需安装技能到开发软件技能目录（目录式复制整个技能包，平铺复制为 `<name>/SKILL.md`）、项目登记与 `projects/<项目>/{rules,gotchas,scenarios,docs}` 落点、项目经验预升维、个人本体写入与请求分支同步规则；`vault-recording.md` 也补充了“项目接入与项目级内容”小节。`harness project init <项目>` 负责建立项目目录、`docs/decisions.md`、`docs/todo.md` 并登记 `INDEX.md`；`harness skill list/install` 负责列出和安装金库技能。
 
 ### 资源全链路拆分与候选验收（M12）
 
@@ -182,7 +185,7 @@ uv run --extra tray pyinstaller deploy/vault_desktop.spec --noconfirm --clean
 # 产物：dist/personal-vault/personal-vault.exe（约 35 MB 目录，zip 后更小）
 ```
 
-- **首次启动分步引导**：缺少配置或旧配置尚未完成引导时进入四步向导（选择使用方式 → 填写本机档案 / Git 仓库地址 / 本机保存位置 / 贡献方式 → 初始化或跳过 → 完成进入主界面）。旧 `desktop.yaml` 会自动回填已有字段；完成后写入 `onboarding_completed: true`，后续启动直接进入主界面。主界面顶部「使用引导」可随时重新打开，返回主界面不丢原配置；`基本配置` 页也可随时修改贡献方式。
+- **首次启动分步引导**：缺少配置或旧配置尚未完成引导时进入四步向导（选择使用方式 → 填写本机档案 / Git 仓库地址 / 本机保存位置 / 贡献方式 → 初始化或跳过 → 完成进入主界面）。第 4 步默认勾选“安装自动任务”，完成时按模式注册计划任务（客户端登录后后台同步，服务端另含每日夜间整理），由系统计划任务无窗口执行、无需常开窗口；安装失败会提示并可在“同步与计划”页重试。旧 `desktop.yaml` 会自动回填已有字段；完成后写入 `onboarding_completed: true`，后续启动直接进入主界面。主界面顶部「使用引导」可随时重新打开，返回主界面不丢原配置；`基本配置` 页也可随时修改贡献方式。
 - **外部贡献方式（客户端永不直推 main）**：两种方式都先形成带来源的请求，由服务端夜间审查后决定接受、修改合并或驳回：
   - **直接推送请求分支**（默认）：客户端把自己的提交推到上游仓库的 `requests/<device_id>`；贡献者需要对自己的 SSH 公钥/令牌有上游仓库推送权限（协作者）。
   - **Fork 仓库并提交 PR**：填写 Fork 仓库地址或贡献者账号，客户端推到自己的 Fork 同名请求分支；配置了 `GITHUB_TOKEN`/`GH_TOKEN` 或 `GITEE_TOKEN` 时自动创建 PR，否则给出 compare 手动创建链接。贡献者只需自己的仓库与账号。
@@ -298,7 +301,7 @@ TeamHarness/
 ├── server/
 │   ├── app.py                   # FastAPI 统一入口（role 路由 + 前端挂载 + CORS）
 │   ├── vault/                   # 个人金库：CLI、同步、夜间批、续接、档案、迁移
-│   │   ├── cli.py  paths.py  profile.py  layout.py  git_ops.py
+│   │   ├── cli.py  paths.py  profile.py  layout.py  projects.py  skills.py  git_ops.py
 │   │   ├── materialize.py  bootstrap.py  sync.py  manifest.py
 │   │   ├── nightly.py  resume.py  context.py  dossier.py  migrate.py
 │   │   ├── service.py  memory.py  memory_graph.py  memory_consolidate.py

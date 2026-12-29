@@ -61,6 +61,9 @@ ONTOLOGY_SKILL_RELPATH = "harness/skills/personal-ontology.md"
 # 日常记录总入口 Skill：判断该记成哪类资产，以及各自的写入/同步方式
 RECORDING_SKILL_RELPATH = "harness/skills/vault-recording.md"
 
+# 开发软件接入入口文档：被用户告知金库路径后先读本文件
+ENTRY_GUIDE_RELPATH = "AGENTS.md"
+
 # 环节配置：默认全走内置实现，可把某个环节整体替换成自定义函数
 DEFAULT_PIPELINE_CONFIG = """# TeamHarness 环节配置：每个环节默认走内置实现（builtin）
 # 要把某个环节整体替换掉，把 handler 改成 "包.模块:函数"；options 会原样传给该实现
@@ -319,6 +322,14 @@ description: 个人金库日常记录总入口：判断经验、偏好、本体�
 - **技能包**：新建或修改 `harness/skills/<name>/SKILL.md` 时保留 YAML frontmatter（`name`、`description` 写清触发条件），相对引用同目录的 `references/`、`scripts/`、`assets/`；不要修改各编码软件记忆目录里的物化副本。名称保持业务含义，不加具体软件名后缀。
 - **工具 / 提示词**：正文写清用途、输入输出和验证方式；脚本放对应目录并确保只依赖可公开内容，不放个人密钥。
 
+## 项目接入与项目级内容
+
+- **项目登记**：在某个本地项目工作时，使用稳定的项目名（默认取项目目录名，或用户约定名）。首次接入先运行 `harness project init <项目>`（无 CLI 时手工创建 `projects/<项目>/{rules,gotchas,scenarios,docs}` 并把项目名写入 `INDEX.md` 的 `projects` 列表）。
+- **项目规则 / 踩坑 / 场景**：写 `projects/<项目>/rules/`、`gotchas/`、`scenarios/`，frontmatter 写 `project: <项目>`；可用 `rule_submit` / `asset_add` 并传 `project`。项目规则默认只对该项目生效，不要把项目私有规则直接抄到 `harness/rules/`。
+- **项目文档**：决策记录写 `projects/<项目>/docs/decisions.md`，待办写 `projects/<项目>/docs/todo.md`；它们只在该项目上下文读取，不升级为全局规则。
+- **资源升维**：项目内经验经过多次验证、确认可跨项目复用时，用 `rule_submit`（MCP）/ `harness rule submit` 提交预升维候选，由服务端夜间验收（查重、泛化性、scope）决定是否 `confirmed`；跨项目直接写入全局规则前必须人工评审。
+- **项目级本体**：项目私有背景可写在该项目 `docs/` 或候选的 `scope: [project:<项目>]`；稳定个人偏好、个人信息、跨项目常用语/对象仍写全局 `harness/memory/`，不要为项目重复建个人档案。
+
 ## 写入前检查
 
 1. **先查重**：用 `memory_search`（MCP）或 `harness memory search` 查同义条目；已有内容时补证据、加 `related` 或 `supersedes`，不要重复造条目。
@@ -333,6 +344,48 @@ description: 个人金库日常记录总入口：判断经验、偏好、本体�
 - 定期跑 `rule_audit` / `harness audit` 查看孤岛、冲突、过时和缺场景条目；审计只给建议，不自动删除。
 - 更新技能或本体架构时，同步更新对应的 `SKILL.md` / 架构说明与验证方式，保持文档和可执行流程一致。
 """
+
+ENTRY_GUIDE_TEMPLATE = """# 个人金库协作入口
+
+本文件是开发软件 / 编码 Agent 进入个人金库的第一入口。用户把本目录（或 `harness/` 路径）交给你时，先读本文件，再按需读取技能文档。
+
+## 进入顺序
+
+1. 读 `harness/README.md`：了解资产布局与同步约定。
+2. 读 `harness/skills/vault-recording.md`：判断日常内容应该记成哪类资产、写到哪个路径。
+3. 做规则 / 经验提炼时读 `harness/skills/rule-curation.md`；涉及个人档案 / 本体时读 `harness/skills/personal-ontology.md`。
+4. 读 `MEMORY.md` 获取常驻本体背景；如果为空说明用户尚未填写，不要编造个人事实。
+5. 进入具体项目工作时，读 `projects/<项目>/docs/decisions.md`、`docs/todo.md` 以及该项目 `rules/`、`gotchas/`、`scenarios/`；新项目先登记（见下）。
+
+## 按需安装 Skill
+
+- 目录式技能包在 `harness/skills/<name>/`：需要时把整个目录复制到当前开发软件自己的技能目录（如 `.agents/skills/<name>/`、`.trae/skills/<name>/`、`.claude/skills/<name>/`，以该软件约定为准），保留 `references/`、`scripts/`、`assets/` 的相对结构。
+- 平铺技能在 `harness/skills/<name>.md`：复制为 `<技能目录>/<name>/SKILL.md`。
+- 至少安装 `vault-recording`、`rule-curation`、`personal-ontology`；其他技能按任务需要安装。可用 `harness skill list` 查看、`harness skill install <name> --target <技能目录>` 安装。
+- 各开发软件目录里的技能副本是物化产物，不要反向修改；要更新技能，先改金库源文件，再重新安装或物化。
+
+## 记录与项目协作
+
+- 所有记录先按 `vault-recording` 的决策表确定类型和落点；规则 / 踩坑 / 场景 / 个人档案优先用 `asset_add` / `rule_submit` 或 CLI 写入本机金库；技能 / 工具 / 提示词按目录规范手工维护。
+- **项目登记**：首次使用某项目先运行 `harness project init <项目>`（或手工创建 `projects/<项目>/{rules,gotchas,scenarios,docs}` 并把项目名加入 `INDEX.md` 的 `projects` 列表）。
+- **项目规则 / 经验**：写进 `projects/<项目>/rules/`、`gotchas/`、`scenarios/`，不要直接写成全局规则；项目决策与待办写 `docs/decisions.md`、`docs/todo.md`。
+- **资源升维**：在项目内验证可跨项目复用的经验，用 `rule_submit` / `harness rule submit` 提交预升维候选，由服务端夜间验收；跨项目直接写入 `harness/rules/` 前必须人工评审。
+- **个人本体**：稳定偏好 / 个人信息 / 常用语 / 描述对象写 `harness/memory/Mxxx.md`（全局）；跨设备常驻摘要由用户维护 `MEMORY.md`；不确定的临时信息用 `memory_remember` 写短期观察（只进本机侧车，不进 Git）。
+- 写入前先查重、带证据摘要、用 `supersedes` 替代旧口径；不写密钥、聊天原文和一次性上下文。
+
+## 同步规则
+
+- 本机改动由桌面客户端或 `harness sync` 同步；客户端只推外部请求分支 `requests/<device_id>`（或配置的 Fork PR），不要直接向 `main` 推送或合并。
+- 服务端夜间审查请求后决定接受、修改后合并或驳回，并记录来源；协作时不要绕过请求分支直接改远端主分支。
+- 无法调用 MCP / CLI 时可以直接读写本机 vault 的 Markdown 源文件，但仍遵守路径、frontmatter、查重和证据约定；写完后提示用户同步。
+
+## 当前工具入口提示
+
+- 规则 / 踩坑 / 场景 / 档案：MCP `asset_add` / `rule_submit` / `rule_feedback` 或 CLI `harness asset add`、`harness rule submit`、`harness rule feedback`。
+- 项目：`harness project init <项目>`；技能：`harness skill list`、`harness skill install <name> --target <技能目录>`。
+- 同步与状态：桌面客户端，或 `harness status` / `harness sync`。
+"""
+
 
 DEFAULT_GITATTRIBUTES = """# 全仓库统一 LF，防止 Windows 机器的 CRLF 把每一行都变成变更
 * text=auto eol=lf
@@ -457,6 +510,7 @@ def ensure_layout(root: Path | str, *, account: str) -> LayoutResult:
     _write_if_missing(base / CURATION_SKILL_RELPATH, CURATION_SKILL_TEMPLATE, result=result)
     _write_if_missing(base / ONTOLOGY_SKILL_RELPATH, ONTOLOGY_SKILL_TEMPLATE, result=result)
     _write_if_missing(base / RECORDING_SKILL_RELPATH, RECORDING_SKILL_TEMPLATE, result=result)
+    _write_if_missing(base / ENTRY_GUIDE_RELPATH, ENTRY_GUIDE_TEMPLATE, result=result)
     _write_if_missing(base / GITATTRIBUTES_FILENAME, DEFAULT_GITATTRIBUTES, result=result)
     _write_if_missing(base / GITIGNORE_FILENAME, DEFAULT_GITIGNORE, result=result)
     _write_if_missing(
@@ -548,6 +602,8 @@ __all__ = [
     "DEFAULT_GITIGNORE",
     "DEFAULT_IDENTITY",
     "DEFAULT_INDEX",
+    "ENTRY_GUIDE_RELPATH",
+    "ENTRY_GUIDE_TEMPLATE",
     "GITATTRIBUTES_FILENAME",
     "GITIGNORE_FILENAME",
     "HARNESS_README",
