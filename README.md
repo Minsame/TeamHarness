@@ -131,7 +131,7 @@ harness audit                       # 人读审计报告；--json 给结构化�
 - **事件模型（`rule_events.py`）**：事件类型 `surfaced / applied / success / failed / misleading / not_applicable / corrected / conflict / trigger_miss / scenario_pass / scenario_fail`。本机明细写 `.harness-cache/usage/events.jsonl`（可带对话备注与任务号）；跨设备汇总写 `usage/<device_id>.jsonl`（只含事件 ID、时间、资产、事件、项目、来源，不含原文 / 备注，随 `harness sync` 提交）。`context / inject`、CLI `memory search` 与 MCP `get_context / memory_search` 会自动记录 `surfaced`，其余事件由模型或人通过 `rule feedback` / `rule_feedback` 写入。
 - **只读审计（`rule_health.py`）**：按 `ok / review / orphan / stale` 分类给出复核、合并、归档建议，不自动修改或删除资产。覆盖结构孤岛、长期未使用、失败占比过高、漏触发、误导 / 纠正、冲突上报、踩坑缺场景关联、证据只有 ID 没有摘要、重复标题、过期 / 即将过期、复核过旧；已 `deprecated` 的条目跳过。事件里只写短 ID（如 `R001`）且带 `--project demo` 时，优先归到 `demo/R001`，不会误算到全局同名规则。
 - **证据摘要持久化**：frontmatter 新增 `evidence_notes`（与 `evidence` 对应），`memory remember` / `memory consolidate` 落盘个人档案时自动写入 `"<观察ID>: <观察摘要>"`，避免以后 `evidence` 只剩找不到的 ID。
-- **通用规则提炼 Skill**：`harness/skills/rule-curation.md`（模板内置于 `layout.py`，`ensure_layout` 首次创建、不覆盖用户修改，随 `materialize` 物化到各编码软件）说明何时提炼、如何选 kind / category、先查重、证据摘要、开发端预升维提交（`rule_submit` / `harness rule submit`）、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本等约定，供没有专用开发插件的通用编码模型直接使用。
+- **通用规则提炼 Skill**：`harness/skills/rule-curation.md`（模板内置于 `layout.py`，`ensure_layout` 首次创建、不覆盖用户修改，随 `materialize` 物化到各编码软件）说明何时提炼、如何选 kind / category、先查重、证据摘要、开发端预升维提交（`rule_submit` / `harness rule submit`）、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本等约定，供没有专用开发插件的通用编码模型直接使用。`harness/skills/<name>/SKILL.md` 目录式技能包也支持同步与物化，会连同同目录的 `references/`、`scripts/` 等附件一起复制到目标记忆目录（忽略隐藏文件与 `__pycache__`）。
 
 ### 资源全链路拆分与候选验收（M12）
 

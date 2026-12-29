@@ -138,3 +138,37 @@ def test_software_without_memory_root(vault_root: Path) -> None:
     assert report.counts()["error"] == 1
     assert "没有记忆目录" in report.actions[0].detail
     assert report.ok is False
+
+
+def test_directory_skill_copies_package_files(
+    vault_root: Path, fake_memory_root: Path
+) -> None:
+    """目录式 Skill 连同 SKILL.md、参考文档和脚本一起物化，忽略隐藏/缓存文件。"""
+    _seed_vault(vault_root)
+    skill_dir = vault_root / "harness" / "skills" / "demo-skill"
+    (skill_dir / "references").mkdir(parents=True)
+    (skill_dir / "scripts").mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: demo-skill\n---\n", encoding="utf-8")
+    (skill_dir / "references" / "guide.md").write_text("参考\n", encoding="utf-8")
+    (skill_dir / "scripts" / "run.py").write_text("print('ok')\n", encoding="utf-8")
+    (skill_dir / ".DS_Store").write_bytes(b"hidden")
+    (skill_dir / "__pycache__").mkdir()
+    (skill_dir / "__pycache__" / "x.pyc").write_bytes(b"cache")
+
+    report = materialize(vault_root, account="alice", softwares=["trae"])
+    target_root = fake_memory_root / TARGET_SUBDIR / "skills" / "demo-skill"
+
+    assert report.ok
+    assert report.counts()[ACTION_COPIED] == 6
+    assert (target_root / "SKILL.md").is_file()
+    assert (target_root / "references" / "guide.md").is_file()
+    assert (target_root / "scripts" / "run.py").is_file()
+    assert not (target_root / ".DS_Store").exists()
+    assert not (target_root / "__pycache__").exists()
+    manifest = (fake_memory_root / TARGET_SUBDIR / MANIFEST_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert "skills/demo-skill/SKILL.md" in manifest
+
+    second = materialize(vault_root, account="alice", softwares=["trae"])
+    assert second.counts()[ACTION_SKIPPED] == 6

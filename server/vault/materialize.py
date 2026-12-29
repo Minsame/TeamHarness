@@ -140,11 +140,28 @@ def detect_softwares(*, registry: Any | None = None) -> list[str]:
     return names
 
 
+def _skill_package_files(skill_dir: Path) -> list[Path]:
+    """列出目录式 Skill 的全部文件：包含 SKILL.md 及脚本、参考等附件。"""
+    files: list[Path] = []
+    for path in sorted(skill_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(skill_dir).parts
+        if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+            continue
+        if path.suffix.lower() in {".pyc", ".pyo"}:
+            continue
+        files.append(path)
+    return files
+
+
 def harness_files(root: Path | str) -> list[tuple[str, Path]]:
     """列出 vault 内全部待物化的 harness 文件。
 
     候选资产（status: candidate 且带 origin_device）只在提交它的本机物化，
     其它设备默认过滤，避免未经服务端验收的候选扩散到别处。
+    除根级 `*.md` 资产外，也支持 `skills/<name>/SKILL.md` 目录式 Skill，
+    会连同其 references / scripts 等附件一并物化。
 
     Returns:
         [(分区名, 绝对路径)]，按分区、文件名排序，保证多次运行顺序稳定。
@@ -160,9 +177,10 @@ def harness_files(root: Path | str) -> list[tuple[str, Path]]:
         # glob 前先 is_dir 短路，避免异常路径抛错
         if not section_dir.is_dir():
             continue
-        for path in sorted(section_dir.glob("*.md")):
-            if not path.is_file():
-                continue
+        flat_files = sorted(
+            p for p in section_dir.glob("*.md") if p.is_file()
+        )
+        for path in flat_files:
             try:
                 text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
@@ -180,6 +198,11 @@ def harness_files(root: Path | str) -> list[tuple[str, Path]]:
                     ):
                         continue
             results.append((section, path))
+        if section == "skills":
+            for entry in sorted(section_dir.iterdir()):
+                if entry.is_dir() and (entry / "SKILL.md").is_file():
+                    for path in _skill_package_files(entry):
+                        results.append((section, path))
     return results
 
 
@@ -259,8 +282,12 @@ def _materialize_one(
 
     for section, source_path in files:
         rel_source = str(source_path.relative_to(root)).replace("\\", "/")
-        target_path = target_base / section / source_path.name
-        rel_target = f"{section}/{source_path.name}"
+        try:
+            rel_source_in_section = source_path.relative_to(root / "harness" / section)
+        except ValueError:
+            rel_source_in_section = Path(source_path.name)
+        target_path = target_base / section / rel_source_in_section
+        rel_target = f"{section}/{rel_source_in_section.as_posix()}"
 
         source_hash = _sha256(source_path)
         if not source_hash:
