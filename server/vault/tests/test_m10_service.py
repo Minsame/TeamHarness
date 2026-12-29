@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from server.vault import git_ops, memory, memory_consolidate, memory_graph, service
+from server.vault import git_ops, memory, memory_consolidate, memory_graph, request_review, service
 from server.vault.cli import main
 from server.vault.tests.conftest import make_clone, seed_commit
 
@@ -99,6 +99,13 @@ def test_sync_rebuilds_graph_without_committing_sidecar(
     assert second.ok is True
     assert second.detail["sync"]["committed"] is False
     assert second.detail["graph"]["rebuilt"] is True
+
+    # 客户端推送形成请求分支，需服务端审查合并进 main 后另一台机器才能拉到
+    server = make_clone(remote_repo, tmp_path / "server", name="server")
+    report = request_review.review_requests(server, remote="origin", write_audit=False)
+    assert report["merged"] == 1, report
+    # 服务端夜间在审查合并后由自己的收尾同步把 main 推回远端
+    assert git_ops.push(server, set_upstream=True)
 
     # 另一台机器拉取后同样自动重建图谱，并能直接检索到个人档案
     pulled = service.run_sync("alice", str(machine_b))

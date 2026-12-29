@@ -732,15 +732,23 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         find_button(app._container, "下一步").invoke()
         assert "首次使用引导 · 第 2 步，共 4 步" in collect_texts(app._container)
         assert "配置金库" in collect_texts(app._container)
+        assert "贡献方式" in collect_texts(app._container)
+        assert app.wizard_contribution_var.get() == "direct_request"
         assert app.wizard_account_var.get() == default_name
         app.wizard_account_var.set("alice")
         app.wizard_url_var.set("")
         app.wizard_local_root_var.set(str(vault_root))
+        app.wizard_contribution_var.set("fork_pr")
+        app.wizard_fork_url_var.set("https://github.com/friend/repo.git")
+        app.wizard_contributor_var.set("friend")
         find_button(app._container, "下一步").invoke()
         assert "首次使用引导 · 第 3 步，共 4 步" in collect_texts(app._container)
         saved_mid = desktop.load_config()
         assert saved_mid is not None
         assert saved_mid.onboarding_completed is False
+        assert saved_mid.contribution_mode == "fork_pr"
+        assert saved_mid.fork_url == "https://github.com/friend/repo.git"
+        assert saved_mid.contributor_account == "friend"
 
         # 第 3 步：真实执行初始化，异步完成后才能进入第 4 步
         find_button(app._container, "开始初始化").invoke()

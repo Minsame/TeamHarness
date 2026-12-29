@@ -422,27 +422,51 @@ def push(
     *,
     remote: str = "origin",
     branch: str = "",
+    target_branch: str = "",
     set_upstream: bool = False,
+    force_with_lease: bool = False,
+    force: bool = False,
     timeout: int = 600,
     error_out: list[str] | None = None,
 ) -> bool:
     """推送到远端；分支未指定时用当前分支。
 
-    首次推送需要 `-u` 建立跟踪关系，所以 set_upstream 单独可控——
-    每次 push 都带 `-u` 虽然也能跑，但会把本地配置反复改写。
+    指定 target_branch 时用 refspec `branch:target_branch` 推送到不同远端分支，
+    此时不建立 upstream 跟踪；请求分支重推时可用 force_with_lease。
     """
     if not is_repo(path):
         return False
-    target_branch = branch or current_branch(path)
-    if not target_branch:
+    local_branch = branch or current_branch(path)
+    if not local_branch:
         return False
+    dest_branch = target_branch or local_branch
     args = ["push"]
-    if set_upstream:
-        args.append("-u")
-    args.extend([remote, target_branch])
+    if force:
+        args.append("--force")
+    elif force_with_lease:
+        args.append("--force-with-lease")
+    if dest_branch != local_branch:
+        if set_upstream:
+            return False
+        dest = f"{local_branch}:{dest_branch}"
+    else:
+        dest = local_branch
+        if set_upstream:
+            args.append("-u")
+    args.extend([remote, dest])
     completed = run_git(args, cwd=path, timeout=timeout)
     if completed.returncode != 0 and error_out is not None:
         error_out.append((completed.stderr or completed.stdout or "").strip())
+    return completed.returncode == 0
+
+
+def set_remote(path: Path | str, name: str, url: str) -> bool:
+    """新增或更新远端地址（幂等）。"""
+    if not is_repo(path) or not name or not url:
+        return False
+    existing = remote_url(path, remote=name)
+    args = ["remote", "set-url", name, url] if existing else ["remote", "add", name, url]
+    completed = run_git(args, cwd=path)
     return completed.returncode == 0
 
 
@@ -483,5 +507,6 @@ __all__ = [
     "reset_hard_to",
     "rev_parse",
     "run_git",
+    "set_remote",
     "worktree_changes",
 ]

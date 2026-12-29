@@ -109,6 +109,8 @@ class SyncResult:
     # 冲突留档目录（绝对路径），CLI 直接展示给人
     conflict_dir: str = ""
     message: str = ""
+    push_remote: str = ""
+    push_branch: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -124,6 +126,8 @@ class SyncResult:
             "disabled_projects": self.disabled_projects,
             "conflict_dir": self.conflict_dir,
             "message": self.message,
+            "push_remote": self.push_remote,
+            "push_branch": self.push_branch,
             "steps": [{"name": s.name, "ok": s.ok, "detail": s.detail} for s in self.steps],
             "plan": self.plan.to_dict() if self.plan else None,
         }
@@ -178,16 +182,22 @@ def _push_with_error(
     *,
     remote: str,
     branch: str = "",
+    target_branch: str = "",
     set_upstream: bool = False,
+    force: bool = False,
 ) -> tuple[bool, str]:
     errors: list[str] = []
-    pushed = git_ops.push(
-        base,
-        remote=remote,
-        branch=branch,
-        set_upstream=set_upstream,
-        error_out=errors,
-    )
+    kwargs = {
+        "remote": remote,
+        "branch": branch,
+        "set_upstream": set_upstream,
+        "error_out": errors,
+    }
+    if target_branch and target_branch != branch:
+        kwargs["target_branch"] = target_branch
+    if force:
+        kwargs["force"] = True
+    pushed = git_ops.push(base, **kwargs)
     return pushed, _git_error_detail(errors)
 
 
@@ -364,12 +374,14 @@ def sync(
     commit_message: str = "",
     push_enabled: bool = True,
     timeout: int = 300,
+    push_remote: str = "",
+    push_branch: str = "",
 ) -> SyncResult:
     """执行一次同步。
 
     Args:
         root: vault 仓库根目录。
-        remote: 远端名，默认 origin。
+        remote: 拉取与默认推送的远端名，默认 origin。
         branch: 分支，空则取当前分支。
         dry_run: 只预演，不提交、不写文件、不推送。
         auto_commit: 同步前先把本地改动提交成一个 commit。
@@ -377,6 +389,8 @@ def sync(
         commit_message: 自定义提交信息，空则自动生成。
         push_enabled: 允许推送。关掉用于「只拉不推」的场合。
         timeout: git 网络操作超时秒数。
+        push_remote: 推送目标远端，空则同 remote（例如 Fork 流程的 fork）。
+        push_branch: 推送目标分支，空则同 branch（例如 requests/<device_id>）。
 
     Returns:
         SyncResult，其中 ok 表示整条链路是否成功。
@@ -395,6 +409,11 @@ def sync(
         return result
 
     branch_name = plan.branch or "main"
+    target_remote = push_remote or remote
+    target_branch = push_branch or branch_name
+    custom_target = target_branch != branch_name
+    result.push_remote = target_remote
+    result.push_branch = target_branch
 
     # --- 第 2 步：提交本地改动 ---
     # 先排除本机产物再提交，否则首个同步就会把 sync.log 带进历史，传给对方机器
@@ -439,6 +458,18 @@ def sync(
     if not dry_run:
         _refresh_plan_diffs(base, plan)
 
+    # 外部请求分支：本地 HEAD 已在该请求分支上时无需重复推送
+    if not dry_run and custom_target and target_remote != remote:
+        git_ops.fetch(base, remote=target_remote, error_out=[])
+    if not dry_run and custom_target:
+        target_sha = git_ops.rev_parse(base, f"refs/remotes/{target_remote}/{target_branch}")
+        if target_sha and target_sha == git_ops.head_sha(base):
+            result.ok = True
+            result.pushed = False
+            result.message = "请求分支已是最新，无需重复推送"
+            result.steps.append(SyncStep("推送", True, f"{target_remote}/{target_branch} 已包含本地提交"))
+            return result
+
     # --- 第 3 步：一致则短路径返回 ---
     # 只能用「提交后重新取的 local_sha」和 remote_sha 比较，不能看 plan.same：
     # 那个标志是提交**前**算的。首次同步时两边都空（same=True），提交之后
@@ -461,7 +492,12 @@ def sync(
             result.message = "远端为空但未启用推送"
             return result
         pushed, push_err = _push_with_error(
-            base, remote=remote, branch=branch_name, set_upstream=True
+            base,
+            remote=target_remote,
+            branch=branch_name,
+            target_branch=target_branch,
+            set_upstream=not custom_target,
+            force=custom_target,
         )
         result.pushed = pushed
         result.steps.append(
@@ -523,7 +559,10 @@ def sync(
             f"archived={archived_count}",
         )
         if push_enabled:
-            pushed, push_err = _push_with_error(base, remote=remote, branch=branch_name)
+            pushed, push_err = _push_with_error(
+                base, remote=target_remote, branch=branch_name,
+                target_branch=target_branch, force=custom_target,
+            )
             result.pushed = pushed
             result.steps.append(
                 SyncStep(
@@ -555,7 +594,10 @@ def sync(
             result.ok = True
             result.message = "仅本地领先，未推送"
             return result
-        pushed, push_err = _push_with_error(base, remote=remote, branch=branch_name)
+        pushed, push_err = _push_with_error(
+            base, remote=target_remote, branch=branch_name,
+            target_branch=target_branch, force=custom_target,
+        )
         result.pushed = pushed
         result.steps.append(
             SyncStep("推送", pushed, "已推送" if pushed else _with_git_error("推送失败", push_err))
@@ -662,7 +704,10 @@ def sync(
         )
 
     if push_enabled:
-        pushed, push_err = _push_with_error(base, remote=remote, branch=branch_name)
+        pushed, push_err = _push_with_error(
+            base, remote=target_remote, branch=branch_name,
+            target_branch=target_branch, force=custom_target,
+        )
         result.pushed = pushed
         result.steps.append(
             SyncStep("推送", pushed, "已推送" if pushed else _with_git_error("推送失败", push_err))

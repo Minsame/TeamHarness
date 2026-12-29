@@ -198,6 +198,7 @@ def list_profiles() -> list[Profile]:
             continue
         if not isinstance(data, dict) or not data.get("account"):
             continue
+        known = {"account", "device_id", "vault_url", "local_root", "created_at", "updated_at"}
         results.append(
             Profile(
                 account=str(data.get("account")),
@@ -206,14 +207,30 @@ def list_profiles() -> list[Profile]:
                 local_root=str(data.get("local_root") or ""),
                 created_at=str(data.get("created_at") or ""),
                 updated_at=str(data.get("updated_at") or ""),
+                extras={k: v for k, v in data.items() if k not in known},
             )
         )
     return results
 
 
+def update_profile_extras(account: str, **extras: Any) -> Profile | None:
+    """合并更新 profile.extras；profile 不存在返回 None。值为 None 的键会被移除。"""
+    profile = load_profile(account)
+    if profile is None:
+        return None
+    for key, value in extras.items():
+        if value is None:
+            profile.extras.pop(key, None)
+        else:
+            profile.extras[key] = value
+    save_profile(profile)
+    return profile
+
+
 __all__ = [
     "PROFILE_FILENAME",
     "Profile",
+    "update_profile_extras",
     "ensure_profile",
     "get_active_account",
     "list_profiles",

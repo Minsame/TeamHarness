@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
+from server.vault import contribution, git_ops, request_review
 from server.vault.bootstrap import default_local_root
 from server.vault.manifest import MANIFEST_RELPATH, adopt, load_manifest
 from server.vault.memory_consolidate import consolidate_memories
@@ -217,12 +218,44 @@ def run_sync(
     remote: str = "origin",
     branch: str = "",
     push_enabled: bool = True,
+    contribution_mode: str = "",
+    fork_url: str = "",
+    contributor_account: str = "",
+    push_remote: str = "",
+    push_branch: str = "",
 ) -> ServiceResult:
-    """执行一次同步（提交本机改动 → 拉取裁决 → 推送）。"""
+    """执行一次同步（提交本机改动 → 拉取裁决 → 推送请求分支/PR）。"""
     try:
         root = resolve_root(account, local_root)
     except ServiceError as exc:
         return ServiceResult(ok=False, mode=MODE_SYNC, message=str(exc))
+
+    name = (account or "").strip() or (get_active_account() or "")
+    profile = load_profile(name)
+    if profile is None:
+        return ServiceResult(ok=False, mode=MODE_SYNC, message=f"账号 {name} 没有 profile 记录")
+    upstream_url = profile.vault_url or git_ops.remote_url(root, remote=remote)
+    fork_resolved = ""
+    try:
+        mode = contribution.normalize_mode(
+            contribution_mode or str(profile.extras.get("contribution_mode") or "")
+        )
+        req_branch = contribution.request_branch(profile.device_id)
+        target_remote = push_remote or remote
+        target_branch = push_branch or req_branch
+        contributor = contributor_account or str(profile.extras.get("contributor_account") or "")
+        if mode == contribution.MODE_FORK and not push_remote:
+            fork_resolved = (
+                fork_url or str(profile.extras.get("fork_url") or "")
+                or contribution.derive_fork_url(upstream_url, contributor)
+            )
+            if not contribution.ensure_fork_remote(root, fork_resolved, remote="fork"):
+                raise contribution.ContributionError(f"配置 Fork 远端失败：{fork_resolved}")
+            target_remote = "fork"
+    except contribution.ContributionError as exc:
+        return ServiceResult(
+            ok=False, mode=MODE_SYNC, message=str(exc), detail={"root": str(root)}
+        )
 
     try:
         from server.vault.pipeline import StageContext, run_stage
@@ -234,6 +267,8 @@ def run_sync(
             remote=remote,
             branch=branch,
             push_enabled=push_enabled,
+            push_remote=target_remote,
+            push_branch=target_branch,
         )
     except Exception as exc:  # noqa: BLE001 - 后台任务不能把 traceback 抛到无人看的地方
         return ServiceResult(
@@ -244,7 +279,37 @@ def run_sync(
         )
 
     message = result.message or ("同步完成" if result.ok else "同步未完成")
-    detail: dict[str, Any] = {"root": str(root), "sync": result.to_dict()}
+    patch: dict[str, Any] = {
+        "mode": mode,
+        "device_id": profile.device_id,
+        "request_branch": target_branch,
+        "push_remote": target_remote,
+        "upstream_url": upstream_url,
+    }
+    if mode == contribution.MODE_FORK:
+        patch["fork_url"] = fork_resolved or git_ops.remote_url(root, remote="fork")
+        if result.ok and fork_resolved:
+            pr = contribution.create_pull_request(
+                upstream_url, fork_resolved, target_branch,
+                contributor=contributor,
+                title=f"vault: 来自 {contributor or profile.device_id} 的同步请求",
+                body=f"来源设备：{profile.device_id}\n请求分支：{target_branch}",
+            )
+            patch["pull_request"] = pr
+            if pr.get("created"):
+                message += f"；已创建 PR：{pr.get('url', '')}"
+            else:
+                message += (
+                    f"；PR 未自动创建：{pr.get('reason', '')}"
+                    f"；手动创建：{pr.get('manual_url', '')}"
+                )
+        elif fork_resolved:
+            patch["manual_url"] = contribution.manual_pr_url(
+                upstream_url, fork_resolved, target_branch
+            )
+    detail: dict[str, Any] = {
+        "root": str(root), "sync": result.to_dict(), "contribution": patch,
+    }
     if result.ok:
         detail["graph"] = _refresh_graph(root)
     return ServiceResult(
@@ -305,6 +370,15 @@ def run_nightly(
             message=f"拉取失败：{pre.message}",
             detail=detail,
         )
+
+    try:
+        review = request_review.review_requests(
+            root, remote=remote, upstream_url=git_ops.remote_url(root, remote=remote)
+        )
+    except Exception as exc:  # noqa: BLE001 - 请求审查异常要可见，但不让夜间任务崩掉
+        _append_log(f"[request_review] failed {exc}")
+        review = {"ok": False, "message": f"请求审查异常：{exc}", "outcomes": []}
+    detail["request_review"] = review
 
     try:
         batch = run_stage(root, "distill", ctx=stage_ctx, force=force, write=True)
@@ -397,6 +471,11 @@ def run_nightly(
             f"待确认 {len(consolidation.get('pending', []))}"
         )
     val_stats = validation.get("stats") or {}
+    if review.get("merged") or review.get("rejected"):
+        message += (
+            f"；请求审查：合并 {review.get('merged', 0)}，拒绝 {review.get('rejected', 0)}，"
+            f"跳过 {review.get('skipped', 0)}"
+        )
     if int(val_stats.get("candidates_found") or 0) > 0:
         message += (
             f"；候选验收：确认 {val_stats.get('confirmed', 0)}，"
@@ -420,6 +499,9 @@ def run_once(
     use_llm: bool = True,
     force: bool = False,
     remote: str = "origin",
+    contribution_mode: str = "",
+    fork_url: str = "",
+    contributor_account: str = "",
 ) -> ServiceResult:
     """后台任务入口：等待延迟 → 执行 → 写日志与最近运行结果。"""
     if mode not in MODES:
@@ -438,7 +520,12 @@ def run_once(
         time.sleep(delay_seconds)
 
     if mode == MODE_SYNC:
-        result = run_sync(account, local_root, remote=remote)
+        result = run_sync(
+            account, local_root, remote=remote,
+            contribution_mode=contribution_mode,
+            fork_url=fork_url,
+            contributor_account=contributor_account,
+        )
     else:
         llm_client = llm
         note = ""

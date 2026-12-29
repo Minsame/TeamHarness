@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 import yaml
 
-from server.vault import service
+from server.vault import contribution, service
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.layout import vault_summary
 from server.vault.materialize import detect_softwares, materialize
@@ -35,6 +35,7 @@ from server.vault.profile import (
     get_active_account,
     load_profile,
     set_active_account,
+    update_profile_extras,
 )
 
 MODE_CLIENT = "client"
@@ -408,6 +409,9 @@ class DesktopConfig:
     env_file: str = ""
     softwares: list[str] = field(default_factory=list)
     onboarding_completed: bool = False
+    contribution_mode: str = contribution.MODE_DIRECT
+    fork_url: str = ""
+    contributor_account: str = ""
     updated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -420,7 +424,11 @@ class DesktopConfig:
             "sync_enabled": self.sync_enabled,
             "softwares": list(self.softwares),
             "onboarding_completed": self.onboarding_completed,
+            "contribution_mode": self.contribution_mode,
         }
+        if self.contribution_mode == contribution.MODE_FORK:
+            data["fork_url"] = self.fork_url
+            data["contributor_account"] = self.contributor_account
         if self.mode == MODE_SERVER:
             data["nightly_enabled"] = self.nightly_enabled
             data["nightly_at"] = self.nightly_at
@@ -439,6 +447,14 @@ def _normalize_config(config: DesktopConfig) -> DesktopConfig:
         raise DesktopError("账号名不能为空")
     remote = str(config.remote or "origin").strip() or "origin"
     softwares = [str(item).strip() for item in (config.softwares or []) if str(item).strip()]
+    try:
+        contribution_mode = contribution.normalize_mode(config.contribution_mode)
+    except contribution.ContributionError as exc:
+        raise DesktopError(str(exc)) from exc
+    fork_url = str(config.fork_url or "").strip()
+    contributor = str(config.contributor_account or "").strip()
+    if contribution_mode == contribution.MODE_FORK and not (fork_url or contributor):
+        raise DesktopError("Fork 模式需要填写贡献者账号或 Fork 仓库地址")
     normalized = DesktopConfig(
         mode=raw_mode,
         account=account,
@@ -451,6 +467,9 @@ def _normalize_config(config: DesktopConfig) -> DesktopConfig:
         env_file=str(config.env_file or "").strip(),
         softwares=softwares,
         onboarding_completed=bool(config.onboarding_completed),
+        contribution_mode=contribution_mode,
+        fork_url=fork_url,
+        contributor_account=contributor,
         updated_at=str(config.updated_at or ""),
     )
     if normalized.mode == MODE_CLIENT:
@@ -495,6 +514,9 @@ def load_config() -> DesktopConfig | None:
                 env_file=str(raw.get("env_file") or ""),
                 softwares=list(raw.get("softwares") or []),
                 onboarding_completed=bool(raw.get("onboarding_completed", False)),
+                contribution_mode=str(raw.get("contribution_mode") or contribution.MODE_DIRECT),
+                fork_url=str(raw.get("fork_url") or ""),
+                contributor_account=str(raw.get("contributor_account") or ""),
                 updated_at=str(raw.get("updated_at") or ""),
             )
         )
@@ -658,6 +680,14 @@ def apply_profile(config: DesktopConfig) -> Profile:
             vault_url=config.vault_url,
             local_root=config.local_root,
         )
+        updated = update_profile_extras(
+            config.account,
+            contribution_mode=config.contribution_mode,
+            fork_url=config.fork_url,
+            contributor_account=config.contributor_account,
+        )
+        if updated is not None:
+            profile = updated
         set_active_account(config.account)
     except (OSError, ValueError) as exc:
         raise DesktopError(f"保存账号配置失败：{exc}") from exc
@@ -719,6 +749,9 @@ def sync_now(config: DesktopConfig) -> dict[str, Any]:
         account=config.account,
         local_root=config.local_root,
         remote=config.remote or "origin",
+        contribution_mode=config.contribution_mode,
+        fork_url=config.fork_url,
+        contributor_account=config.contributor_account,
     )
     return result.to_dict()
 
@@ -844,6 +877,12 @@ def status_snapshot(
         "local_root": str(root) if root else "",
         "vault_ready": root_exists,
         "device_id": profile.device_id if profile else "",
+        "contribution_mode": cfg.contribution_mode if cfg else "",
+        "contribution_label": (
+            contribution.MODE_LABELS.get(cfg.contribution_mode, cfg.contribution_mode) if cfg else ""
+        ),
+        "fork_url": cfg.fork_url if cfg else "",
+        "contributor_account": cfg.contributor_account if cfg else "",
         "ssh_key": {
             "exists": bool(ssh_info.get("exists")),
             "public_key_path": ssh_info.get("public_key_path", ""),

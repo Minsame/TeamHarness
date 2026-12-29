@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from server.vault import assets, memory, memory_consolidate, memory_graph, rule_events, rule_health, seeds, service
+from server.vault import assets, contribution, memory, memory_consolidate, memory_graph, rule_events, rule_health, seeds, service
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -220,6 +220,11 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         print(f"vault 目录不存在：{root}（请先 bootstrap）", file=sys.stderr)
         return 1
 
+    try:
+        target = contribution.resolve_push_target(root, profile, remote=args.remote)
+    except contribution.ContributionError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     result = sync(
         root,
         remote=args.remote,
@@ -228,10 +233,33 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         auto_commit=not args.no_commit,
         commit_message=args.message,
         push_enabled=not args.no_push,
+        push_remote=target["push_remote"],
+        push_branch=target["request_branch"],
     )
+    pr: dict | None = None
+    if (
+        target["mode"] == contribution.MODE_FORK
+        and result.ok and result.pushed and not args.dry_run and not args.no_push
+        and target["fork_url"]
+    ):
+        pr = contribution.create_pull_request(
+            target["upstream_url"], target["fork_url"], target["request_branch"],
+            contributor=target["contributor"],
+        )
+        if pr.get("created"):
+            result.message += f"；已创建 PR：{pr.get('url', '')}"
+        else:
+            result.message += (
+                f"；PR 未自动创建：{pr.get('reason', '')}"
+                f"；手动创建：{pr.get('manual_url', '')}"
+            )
 
     if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        payload = result.to_dict()
+        payload["contribution"] = target
+        if pr is not None:
+            payload["pull_request"] = pr
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if result.ok else 1
 
     prefix = "[预演] " if args.dry_run else ""

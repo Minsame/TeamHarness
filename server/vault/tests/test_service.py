@@ -455,20 +455,26 @@ def test_run_sync_commits_and_pushes_then_is_idempotent(
     _register("alice", machine_a)
     _write(machine_a / "projects" / "demo" / "gotchas" / "G001.md", "---\ntitle: 踩坑\n---\n旧接口参数顺序变了\n")
 
+    main_before = git_ops.rev_parse(remote_repo, "refs/heads/main")
     first = service.run_sync("alice")
 
     assert first.ok is True
     assert first.detail["sync"]["committed"] is True
     assert first.detail["sync"]["pushed"] is True
     assert first.detail["root"] == str(machine_a)
+    req = first.detail["contribution"]["request_branch"]
+    assert req.startswith("requests/")
+    assert git_ops.rev_parse(remote_repo, "refs/heads/main") == main_before
+    assert git_ops.rev_parse(remote_repo, f"refs/heads/{req}") == git_ops.head_sha(machine_a)
 
-    # 另一台机器拉取后能看到新写入的踩坑
-    assert git_ops.head_sha(machine_b) != git_ops.head_sha(machine_a)
-    pulled = service.run_sync("alice", str(machine_b))
-    assert pulled.ok is True
+    # 服务端审查合并请求分支后，另一台机器拉取才能看到新写入的踩坑
+    from server.vault import request_review
+
+    review = request_review.review_requests(machine_b, remote="origin")
+    assert review["merged"] == 1
     assert (machine_b / "projects" / "demo" / "gotchas" / "G001.md").is_file()
 
-    # 两边一致时再跑一次：不应产生新提交
+    # 同一请求分支已包含本地提交时再跑一次：不应产生新提交或重复推送
     before = git_ops.head_sha(machine_a)
     second = service.run_sync("alice")
     assert second.ok is True

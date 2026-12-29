@@ -11,7 +11,7 @@ import traceback
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
-from server.vault import desktop, rule_health, service
+from server.vault import contribution, desktop, rule_health, service
 
 
 class _Tooltip:
@@ -96,6 +96,11 @@ class DesktopApp:
         self.wizard_account_var = tk.StringVar(value=base.account)
         self.wizard_url_var = tk.StringVar(value=base.vault_url)
         self.wizard_local_root_var = tk.StringVar(value=base.local_root)
+        self.wizard_contribution_var = tk.StringVar(
+            value=base.contribution_mode or contribution.MODE_DIRECT
+        )
+        self.wizard_fork_url_var = tk.StringVar(value=base.fork_url)
+        self.wizard_contributor_var = tk.StringVar(value=base.contributor_account)
         self.wizard_status_var = tk.StringVar(value="")
 
     def _show_onboarding(self) -> None:
@@ -166,6 +171,16 @@ class DesktopApp:
         self._wizard_field(form, 0, "本机档案名", self.wizard_account_var)
         self._wizard_field(form, 1, "Git 仓库地址", self.wizard_url_var)
         self._wizard_field(form, 2, "本机保存位置", self.wizard_local_root_var)
+        mode_row = ttk.Frame(form)
+        mode_row.grid(row=3, column=1, sticky="w", pady=6, padx=(10, 0))
+        for idx, mode_key in enumerate(contribution.MODES):
+            ttk.Radiobutton(
+                mode_row, text=contribution.MODE_LABELS[mode_key], value=mode_key,
+                variable=self.wizard_contribution_var,
+            ).pack(side="left", padx=(0 if idx == 0 else 18, 0))
+        ttk.Label(form, text="贡献方式").grid(row=3, column=0, sticky="w", pady=6)
+        self._wizard_field(form, 4, "Fork 仓库地址（可选）", self.wizard_fork_url_var)
+        self._wizard_field(form, 5, "贡献者账号（可选）", self.wizard_contributor_var)
         buttons = ttk.Frame(body)
         buttons.pack(fill="x", pady=(18, 0))
         ttk.Button(buttons, text="上一步", command=self._wizard_prev).pack(side="left")
@@ -214,8 +229,11 @@ class DesktopApp:
             ("本机档案名", cfg.account),
             ("Git 仓库地址", cfg.vault_url or "仅本机"),
             ("本机保存位置", cfg.local_root or desktop.default_local_root(cfg.account)),
+            ("贡献方式", contribution.MODE_LABELS.get(cfg.contribution_mode, cfg.contribution_mode)),
             ("初始化", "已完成" if self._wizard_bootstrapped else "稍后处理"),
         )
+        if cfg.contribution_mode == contribution.MODE_FORK:
+            rows = (*rows[:5], ("Fork 信息", cfg.fork_url or cfg.contributor_account or ""), rows[5])
         summary = ttk.Frame(body)
         summary.pack(fill="x")
         for row, (label, value) in enumerate(rows):
@@ -275,6 +293,9 @@ class DesktopApp:
             raise desktop.DesktopError("本机档案名不能为空")
         cfg.vault_url = self.wizard_url_var.get().strip()
         cfg.local_root = self.wizard_local_root_var.get().strip()
+        cfg.contribution_mode = self.wizard_contribution_var.get().strip() or contribution.MODE_DIRECT
+        cfg.fork_url = self.wizard_fork_url_var.get().strip()
+        cfg.contributor_account = self.wizard_contributor_var.get().strip()
         if mode == desktop.MODE_SERVER:
             if not cfg.nightly_at:
                 cfg.nightly_at = service.DEFAULT_NIGHTLY_AT
@@ -464,11 +485,24 @@ class DesktopApp:
         self.local_root_var = self._field(frame, 2, "本机保存位置", cfg.local_root)
         self.remote_var = self._field(frame, 3, "Git 远端名", cfg.remote or "origin")
         self.softwares_var = self._field(frame, 4, "物化软件（留空自动探测）", ",".join(cfg.softwares))
+        ttk.Label(frame, text="贡献方式").grid(row=5, column=0, sticky="w", pady=5)
+        self.contribution_mode_var = tk.StringVar(
+            value=cfg.contribution_mode or contribution.MODE_DIRECT
+        )
+        mode_row = ttk.Frame(frame)
+        mode_row.grid(row=5, column=1, sticky="w", pady=5, padx=(10, 0))
+        for idx, mode_key in enumerate(contribution.MODES):
+            ttk.Radiobutton(
+                mode_row, text=contribution.MODE_LABELS[mode_key], value=mode_key,
+                variable=self.contribution_mode_var,
+            ).pack(side="left", padx=(0 if idx == 0 else 18, 0))
+        self.fork_url_var = self._field(frame, 6, "Fork 仓库地址（可选）", cfg.fork_url)
+        self.contributor_account_var = self._field(frame, 7, "贡献者账号（可选）", cfg.contributor_account)
         ttk.Label(frame, text="留空仓库地址可先在本机试用；本机保存位置留空则使用默认目录。", foreground="#5f6368").grid(
-            row=6, column=0, columnspan=2, sticky="w", pady=(8, 0)
+            row=9, column=0, columnspan=2, sticky="w", pady=(8, 0)
         )
         buttons = ttk.Frame(frame)
-        buttons.grid(row=5, column=0, columnspan=2, sticky="w", pady=(16, 0))
+        buttons.grid(row=8, column=0, columnspan=2, sticky="w", pady=(16, 0))
         self.save_button = self._action_button(buttons, "保存配置", self._on_save)
         self.save_button.pack(side="left")
         self.ssh_button = self._action_button(buttons, "SSH 公钥", self._on_show_ssh_key)
@@ -637,6 +671,10 @@ class DesktopApp:
             cfg.softwares = [
                 item.strip() for item in self.softwares_var.get().split(",") if item.strip()
             ]
+            if hasattr(self, "contribution_mode_var"):
+                cfg.contribution_mode = self.contribution_mode_var.get().strip() or contribution.MODE_DIRECT
+                cfg.fork_url = self.fork_url_var.get().strip()
+                cfg.contributor_account = self.contributor_account_var.get().strip()
         if hasattr(self, "sync_enabled_var"):
             cfg.sync_enabled = bool(self.sync_enabled_var.get())
         if cfg.mode == desktop.MODE_SERVER:

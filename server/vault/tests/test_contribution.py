@@ -1,0 +1,215 @@
+"""外部贡献模式、Fork/PR 与夜间请求审查测试。"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from server.vault import contribution, desktop, git_ops, request_review, service
+from server.vault.cli import main
+from server.vault.profile import load_profile
+from server.vault.tests.conftest import make_clone, seed_commit
+
+requires_git = pytest.mark.skipif(not shutil.which("git"), reason="需要本机安装 git")
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    return path
+
+
+def _seed_origin(remote: Path, tmp_path: Path, files: dict[str, str]) -> Path:
+    seed = make_clone(remote, tmp_path / "seed", name="seed")
+    seed_commit(seed, files, message="init")
+    assert git_ops.push(seed, branch="main", set_upstream=True)
+    return seed
+
+
+def _push_request(repo: Path, branch: str, files: dict[str, str]) -> str:
+    seed_commit(repo, files)
+    assert git_ops.push(repo, branch="main", target_branch=branch)
+    return git_ops.head_sha(repo)
+
+
+def test_contribution_helpers_and_modes() -> None:
+    assert contribution.normalize_mode("") == contribution.MODE_DIRECT
+    assert contribution.normalize_mode("fork_pr") == contribution.MODE_FORK
+    with pytest.raises(contribution.ContributionError):
+        contribution.normalize_mode("direct")
+    assert contribution.request_branch("dev-a") == "requests/dev-a"
+    assert contribution.request_branch("a/b") == "requests/a-b"
+    assert contribution.parse_repo_url("git@gitee.com:owner/repo.git") == {
+        "host": "gitee.com", "owner": "owner", "name": "repo"
+    }
+    assert contribution.derive_fork_url(
+        "git@gitee.com:owner/repo.git", "friend"
+    ) == "git@gitee.com:friend/repo.git"
+    assert contribution.derive_fork_url(
+        "https://github.com/owner/repo.git", "friend"
+    ) == "https://github.com/friend/repo.git"
+    url = contribution.manual_pr_url(
+        "https://github.com/owner/repo.git", "https://github.com/friend/repo.git", "requests/dev"
+    )
+    assert "github.com/owner/repo/compare/main...friend:requests/dev" in url
+    assert "expand=1" in url
+
+
+def test_create_pull_request_without_token_and_with_mock(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GITHUB_TOKEN", "GH_TOKEN", "GITEE_TOKEN", "GITEE_ACCESS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    res = contribution.create_pull_request(
+        "https://github.com/owner/repo.git", "https://github.com/friend/repo.git",
+        "requests/dev", contributor="friend",
+    )
+    assert res["created"] is False
+    assert "GITHUB_TOKEN" in res["reason"]
+    assert "manual_url" in res and "compare/main...friend:requests/dev" in res["manual_url"]
+
+    captured: dict[str, object] = {}
+
+    def fake_request(method, endpoint, *, token, payload=None, platform):  # noqa: ANN001
+        captured.update(method=method, endpoint=endpoint, token=token, payload=payload, platform=platform)
+        return {"number": 7, "html_url": "https://github.com/owner/repo/pull/7"}
+
+    monkeypatch.setenv("GITHUB_TOKEN", "secret-token")
+    monkeypatch.setattr(contribution, "_request_json", fake_request)
+    created = contribution.create_pull_request(
+        "https://github.com/owner/repo.git", "https://github.com/friend/repo.git",
+        "requests/dev", contributor="friend",
+    )
+    assert created["created"] is True and created["number"] == 7
+    body = captured["payload"]
+    assert isinstance(body, dict)
+    assert body["head"] == "friend:requests/dev" and body["base"] == "main"
+    assert captured["token"] == "secret-token"
+
+
+@requires_git
+def test_service_run_sync_pushes_request_branch_not_main(
+    remote_repo: Path, tmp_path: Path, app_home: Path
+) -> None:
+    machine_a = make_clone(remote_repo, tmp_path / "machine-a", name="dev-a")
+    seed_commit(machine_a, {"harness/rules/R001.md": "---\ntitle: 初始\n---\n初始规则\n"}, message="init")
+    assert git_ops.push(machine_a, set_upstream=True)
+    assert main(["login", "alice", "--local-root", str(machine_a)]) == 0
+    _write(machine_a / "harness" / "rules" / "R002.md", "---\ntitle: 新规则\n---\n正文\n")
+    main_before = git_ops.rev_parse(remote_repo, "refs/heads/main")
+
+    first = service.run_sync("alice")
+    assert first.ok is True
+    branch = first.detail["contribution"]["request_branch"]
+    assert branch == contribution.request_branch(load_profile("alice").device_id)
+    assert git_ops.rev_parse(remote_repo, "refs/heads/main") == main_before
+    assert git_ops.rev_parse(remote_repo, f"refs/heads/{branch}") == git_ops.head_sha(machine_a)
+    assert first.detail["contribution"]["mode"] == contribution.MODE_DIRECT
+
+    again = service.run_sync("alice")
+    assert again.ok is True and again.detail["sync"]["pushed"] is False
+
+
+@requires_git
+def test_fork_mode_pushes_to_fork_and_returns_manual_pr(
+    remote_repo: Path, tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed = _seed_origin(remote_repo, tmp_path, {"README.md": "v1\n"})
+    machine = make_clone(remote_repo, tmp_path / "machine", name="friend")
+    assert main(["login", "friend", "--local-root", str(machine)]) == 0
+    fork = tmp_path / "fork.git"
+    git_ops.run_git(["init", "--bare", "-b", "main", str(fork)], check=True)
+    for name in ("GITHUB_TOKEN", "GH_TOKEN", "GITEE_TOKEN", "GITEE_ACCESS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    _write(machine / "harness" / "rules" / "F001.md", "fork rule\n")
+
+    result = service.run_sync(
+        "friend", contribution_mode=contribution.MODE_FORK,
+        fork_url=str(fork), contributor_account="friend",
+    )
+    assert result.ok is True
+    assert result.detail["contribution"]["mode"] == contribution.MODE_FORK
+    branch = result.detail["contribution"]["request_branch"]
+    assert git_ops.rev_parse(fork, f"refs/heads/{branch}") == git_ops.head_sha(machine)
+    assert git_ops.rev_parse(remote_repo, f"refs/heads/{branch}") == ""
+    assert git_ops.rev_parse(remote_repo, "refs/heads/main") == git_ops.head_sha(seed)
+    pr = result.detail["contribution"]["pull_request"]
+    assert pr["created"] is False and pr["manual_url"].endswith(f"#{branch}")
+    assert "PR 未自动创建" in result.message
+
+
+@requires_git
+def test_request_review_merges_clean_and_rejects_forbidden_and_stale(
+    remote_repo: Path, tmp_path: Path
+) -> None:
+    _seed_origin(remote_repo, tmp_path, {"README.md": "v1\n"})
+    server = make_clone(remote_repo, tmp_path / "server", name="server")
+    c0 = make_clone(remote_repo, tmp_path / "c0", name="secret-dev")
+    c1 = make_clone(remote_repo, tmp_path / "c1", name="clean-dev")
+    c2 = make_clone(remote_repo, tmp_path / "c2", name="stale-dev")
+    _push_request(c0, "requests/0-secret", {".env": "TOKEN=1\n"})
+    clean_sha = _push_request(c1, "requests/a-clean", {"README.md": "clean\n"})
+    _push_request(c2, "requests/b-stale", {"README.md": "stale\n"})
+
+    report = request_review.review_requests(server, remote="origin", write_audit=True)
+    by_branch = {o["branch"]: o for o in report["outcomes"]}
+    assert by_branch["requests/0-secret"]["status"] == "rejected"
+    assert "forbidden_paths" in by_branch["requests/0-secret"]["reason"]
+    assert by_branch["requests/a-clean"]["status"] == "merged"
+    assert by_branch["requests/b-stale"]["status"] == "rejected"
+    assert "stale_conflict" in by_branch["requests/b-stale"]["reason"]
+    assert (server / "README.md").read_text(encoding="utf-8") == "clean\n"
+    log = git_ops.run_git(["log", "-1", "--format=%B"], cwd=server, check=True).stdout
+    assert "Source-Kind: branch" in log
+    assert "Source-Device: a-clean" in log
+    assert "Source-Author: clean-dev <clean-dev@local>" in log
+    assert f"Source-Commit: {clean_sha}" in log
+    assert "Server-Modified: no" in log
+    audit = json.loads((server / request_review.AUDIT_DIR / "last.json").read_text(encoding="utf-8"))
+    assert audit["merged"] == 1 and audit["rejected"] == 2
+    assert (server / request_review.AUDIT_DIR / "history").is_dir()
+
+    again = request_review.review_requests(server, remote="origin", write_audit=False)
+    by_branch2 = {o["branch"]: o for o in again["outcomes"]}
+    assert by_branch2["requests/a-clean"]["status"] == "skipped"
+    assert by_branch2["requests/a-clean"]["reason"] == "already_merged"
+    assert again["merged"] == 0
+
+
+def test_review_rejects_forbidden_paths_and_dirty_repo(tmp_path: Path) -> None:
+    assert request_review.is_forbidden_path("secret/token.txt") is True
+    assert request_review.is_forbidden_path("harness/.env.local") is True
+    assert request_review.is_forbidden_path("certs/a.pem") is True
+    assert request_review.is_forbidden_path("distilled/requests/last.json") is True
+    assert request_review.is_forbidden_path("harness/rules/R001.md") is False
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    report = request_review.review_requests(plain)
+    assert report["ok"] is False and "不是 git 仓库" in report["message"]
+
+
+def test_desktop_config_contribution_roundtrip(tmp_path: Path, app_home: Path) -> None:
+    cfg = desktop.DesktopConfig(
+        mode=desktop.MODE_CLIENT, account="alice", vault_url="https://github.com/owner/repo.git",
+        local_root=str(tmp_path / "vault"),
+        contribution_mode=contribution.MODE_FORK, fork_url="https://github.com/friend/repo.git",
+        contributor_account="friend",
+    )
+    saved = desktop.save_config(cfg)
+    loaded = desktop.load_config()
+    assert loaded is not None
+    assert saved.contribution_mode == contribution.MODE_FORK
+    assert loaded.fork_url == "https://github.com/friend/repo.git"
+    assert loaded.contributor_account == "friend"
+    profile = desktop.apply_profile(loaded)
+    assert profile.extras["contribution_mode"] == contribution.MODE_FORK
+    assert load_profile("alice").extras["fork_url"] == "https://github.com/friend/repo.git"
+    with pytest.raises(desktop.DesktopError):
+        desktop.save_config(desktop.DesktopConfig(
+            mode=desktop.MODE_CLIENT, account="alice",
+            contribution_mode=contribution.MODE_FORK,
+        ))
+    legacy = desktop.DesktopConfig(mode=desktop.MODE_CLIENT, account="alice")
+    assert legacy.to_dict()["contribution_mode"] == contribution.MODE_DIRECT
