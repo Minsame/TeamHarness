@@ -1,0 +1,10 @@
+# 测试案例（TeamHarness 个人金库）
+
+| 编号 | 来源 | 关联需求 / 规则 | 场景与输入 | 期望行为 | 实际结果与修复状态 | 对应自动化测试 |
+|---|---|---|---|---|---|---|
+| TC-M12-01 | 需求（2026-12-29 用户确认本地同轮自检 + 子 agent 行为对照） | M12 验收：本地证据优先 | 提交项目级候选，`self_check` 为 `generalizable=true / scope_fit=fit / misleading_risk=low / verdict=confirm / confidence=0.91`，`behavior_test.probes` 判定 `helpful`；服务端无模型 | 服务端直接晋级 `confirmed`，`behavior_test=local_pass`、`validation_source=local_evidence`，模型调用数为 0，统计 `local_evidence_used=1` | 通过，无缺陷 | `server/vault/tests/test_m12_pipeline_validation.py::test_validate_fast_path_uses_local_evidence_without_model` |
+| TC-M12-02 | 需求（子 agent 对照误导直接驳回） | M12 验收：本地证据优先 | 提交候选，本地 `behavior_test.probes` 判定 `misleading`，服务端无模型 | 直接标记 `deprecated/rejected_behavior`，模型调用数为 0，不进入服务端复核 | 通过，无缺陷 | `server/vault/tests/test_m12_pipeline_validation.py::test_validate_local_behavior_misleading_rejects_without_model` |
+| TC-M12-03 | 边界探索（本地对照无结论） | M12 验收：本地证据优先 | 提交候选，本地 `behavior_test.probes` 判定 `neutral`，服务端有模型且内容验收 `confirm` | 保持 `candidate/needs_review`，不重复跑服务端行为对照，仅 1 次内容验收模型调用 | 通过，无缺陷 | `server/vault/tests/test_m12_pipeline_validation.py::test_validate_local_behavior_inconclusive_keeps_without_server_test` |
+| TC-M12-04 | 边界探索（非法本地证据） | M12 预升维参数校验 | `self_check` 非对象/枚举非法；`behavior_test.probes` 为空、超 5 条、缺字段或 verdict 非法 | 抛出 `PreDistillError`，不写入资产；CLI 非法 JSON 返回退出码 1 并输出可读错误 | 通过，无缺陷 | `test_pre_distill_rejects_invalid_local_evidence`、`test_cli_rule_submit` |
+| TC-M12-05 | 缺陷回归（关闭本地证据开关回退服务端） | M12 验收：`use_local_evidence=false` | 提交含本地对照证据候选，调用 `validate_candidates(use_local_evidence=False)`，服务端脚本化返回内容验收 + 无规则/带规则回答 + 裁判 `helpful` | 走原服务端行为对照，模型调用数为 4，`behavior_test=pass`、`validation_source=server` | 通过，无缺陷 | `server/vault/tests/test_m12_pipeline_validation.py::test_validate_use_local_evidence_false_falls_back_to_server_behavior` |
+| TC-M12-06 | 需求（MCP/CLI 透传本地证据） | M12 工具接入 | MCP `rule_submit` / CLI `rule submit` 传入 `self_check` 与 `behavior_test` | 候选 frontmatter 落盘 `self_check` 与 `local_behavior_test`，返回值含对应摘要 | 通过，无缺陷 | `test_mcp_rule_submit_creates_candidate_and_respects_trigger_gate`、`test_cli_rule_submit` |

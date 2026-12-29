@@ -107,6 +107,93 @@ def candidate_records(root: Path | str) -> list[tuple[nightly.AssetRecord, dict[
     return result
 
 
+def _local_behavior_summary(meta: dict[str, Any]) -> dict[str, Any]:
+    """汇总开发端提交的子 agent 行为对照证据。"""
+    raw = meta.get("local_behavior_test")
+    if not isinstance(raw, dict):
+        return {"present": False, "summary": "", "probes": [], "bad": {}, "reason": ""}
+    probes_raw = raw.get("probes") if isinstance(raw.get("probes"), list) else []
+    probes: list[dict[str, Any]] = []
+    invalid = 0
+    for item in probes_raw:
+        if not isinstance(item, dict):
+            invalid += 1
+            continue
+        scenario = str(item.get("scenario") or "").strip()
+        expected = str(item.get("expected") or "").strip()
+        baseline = str(item.get("baseline") or "").strip()
+        with_rule = str(item.get("with_rule") or "").strip()
+        verdict = str(item.get("verdict") or "").strip().lower()
+        if not scenario or not expected or not baseline or not with_rule or verdict not in BEHAVIOR_VERDICTS:
+            invalid += 1
+            continue
+        probes.append(
+            {
+                "scenario": scenario,
+                "expected": expected,
+                "baseline": baseline,
+                "with_rule": with_rule,
+                "verdict": verdict,
+                "reason": str(item.get("reason") or ""),
+                "confidence": parse_confidence(item.get("confidence")) or 0.0,
+                "source": "local_behavior_test",
+            }
+        )
+    if not probes:
+        return {
+            "present": True,
+            "summary": "inconclusive",
+            "probes": [],
+            "bad": {},
+            "reason": f"本地行为对照证据不完整（无效 {invalid} 条）",
+        }
+    if any(p["verdict"] == "misleading" for p in probes):
+        bad = next(p for p in probes if p["verdict"] == "misleading")
+        return {
+            "present": True,
+            "summary": "fail",
+            "probes": probes,
+            "bad": bad,
+            "reason": bad.get("reason") or "",
+        }
+    if all(p["verdict"] == "helpful" for p in probes):
+        return {"present": True, "summary": "pass", "probes": probes, "bad": {}, "reason": ""}
+    return {
+        "present": True,
+        "summary": "inconclusive",
+        "probes": probes,
+        "bad": {},
+        "reason": "本地行为对照未全部判定为 helpful",
+    }
+
+
+def _local_fast_path(
+    meta: dict[str, Any],
+    candidate_confidence: float | None,
+    *,
+    project: str,
+    high_confidence: float,
+) -> dict[str, Any] | None:
+    """开发端自检全部达标且为项目级规则时，返回可直接晋级的信息。"""
+    sc = meta.get("self_check")
+    if not isinstance(sc, dict) or not project:
+        return None
+    if sc.get("generalizable") is not True:
+        return None
+    if str(sc.get("scope_fit") or "") != "fit":
+        return None
+    if str(sc.get("misleading_risk") or "") != "low":
+        return None
+    if str(sc.get("verdict") or "confirm") != "confirm":
+        return None
+    confidence = parse_confidence(sc.get("confidence"))
+    if confidence is None:
+        confidence = candidate_confidence
+    if confidence is None or confidence < high_confidence:
+        return None
+    return {"confidence": confidence, "reason": str(sc.get("reason") or "").strip()}
+
+
 def _is_active_peer(meta: dict[str, Any]) -> bool:
     return normalize_status(meta.get("status")) in ("", "confirmed", "inferred")
 
@@ -319,6 +406,7 @@ def _validate_one(
     behavior_test: bool,
     max_rounds: int,
     write: bool = True,
+    use_local_evidence: bool = True,
 ) -> dict[str, Any]:
     asset_path = base / record.rel_path
     rounds = int(meta.get("validation_rounds") or 0)
@@ -344,6 +432,7 @@ def _validate_one(
         "reason": "",
         "behavior_tests": [],
         "model_calls": 0,
+        "validation_source": "server",
         "validation_prompt_version": validation_prompt.version,
     }
     exact, near = _find_duplicate(record, peers)
@@ -366,6 +455,78 @@ def _validate_one(
             deterministic_duplicate=exact,
         )
         return result
+
+    local_behavior = (
+        _local_behavior_summary(meta)
+        if use_local_evidence
+        else {"present": False, "summary": "", "probes": [], "bad": {}, "reason": ""}
+    )
+    if local_behavior.get("summary") == "fail":
+        bad = local_behavior.get("bad") or {}
+        note = f"开发端子 agent 行为对照显示误导：{bad.get('reason') or ''}".strip()
+        update_meta(
+            asset_path,
+            {
+                "status": "deprecated",
+                "review_status": "rejected_behavior",
+                "review_verdict": "reject",
+                "review_reason": note,
+                "reviewed_at": _now_iso(when),
+                "validation_rounds": rounds + 1,
+                "behavior_test": "fail",
+                "validation_source": "local_evidence",
+                "validation_prompt_version": validation_prompt.version,
+            },
+        )
+        result.update(
+            verdict="reject",
+            disposition="rejected",
+            reason=note,
+            behavior_tests=list(local_behavior.get("probes") or []),
+            behavior_test="fail",
+            validation_source="local_evidence",
+        )
+        return result
+
+    base_confidence = parse_confidence(meta.get("confidence"))
+    if local_behavior.get("summary") == "pass":
+        fast = _local_fast_path(
+            meta,
+            base_confidence,
+            project=record.project,
+            high_confidence=high_confidence,
+        )
+        if fast is not None:
+            new_confidence = max(base_confidence or 0.0, fast["confidence"])
+            note = f"采用开发端同轮自检与子 agent 行为对照证据通过：{fast['reason'] or '证据充分'}"
+            update_meta(
+                asset_path,
+                {
+                    "status": "confirmed",
+                    "confidence": new_confidence,
+                    "review_status": "approved",
+                    "review_verdict": "confirm",
+                    "review_reason": note,
+                    "reviewed_at": _now_iso(when),
+                    "validation_rounds": rounds + 1,
+                    "validation_confidence": fast["confidence"],
+                    "behavior_test": "local_pass",
+                    "validation_source": "local_evidence",
+                    "validation_prompt_version": validation_prompt.version,
+                },
+            )
+            result.update(
+                verdict="confirm",
+                disposition="confirmed",
+                status_after="confirmed",
+                confidence=new_confidence,
+                model_confidence=fast["confidence"],
+                reason=note,
+                behavior_tests=list(local_behavior.get("probes") or []),
+                behavior_test="local_pass",
+                validation_source="local_evidence",
+            )
+            return result
 
     if llm is None:
         if near:
@@ -505,7 +666,39 @@ def _validate_one(
 
     behavior_summary = "skipped"
     behavior_tests: list[dict[str, Any]] = []
-    if behavior_test and probes and max_probes > 0:
+    if behavior_test and use_local_evidence and local_behavior.get("present"):
+        local_summary = str(local_behavior.get("summary") or "")
+        if local_summary == "pass":
+            behavior_summary = "local_pass"
+            behavior_tests = list(local_behavior.get("probes") or [])
+            result["validation_source"] = "local_evidence"
+        else:
+            behavior_summary = "inconclusive"
+            behavior_tests = list(local_behavior.get("probes") or [])
+            note = f"开发端子 agent 行为对照证据不充分，保持候选：{local_behavior.get('reason') or reason}"
+            update_meta(
+                asset_path,
+                {
+                    "review_status": "needs_review",
+                    "review_verdict": "confirm",
+                    "review_reason": note,
+                    "reviewed_at": _now_iso(when),
+                    "validation_rounds": rounds + 1,
+                    "validation_confidence": confidence,
+                    "behavior_test": behavior_summary,
+                    "validation_source": "local_evidence",
+                    "validation_prompt_version": validation_prompt.version,
+                },
+            )
+            result.update(
+                disposition="kept",
+                behavior_tests=behavior_tests,
+                behavior_test=behavior_summary,
+                validation_source="local_evidence",
+                reason=note,
+            )
+            return result
+    elif behavior_test and probes and max_probes > 0:
         if rounds >= max_rounds:
             note = f"验收轮次已达上限 {max_rounds}，保持候选等待人工复核：{reason}"
             update_meta(
@@ -579,6 +772,11 @@ def _validate_one(
         behavior_summary = "pass"
 
     new_confidence = max(parse_confidence(meta.get("confidence")) or 0.0, confidence)
+    validation_source = (
+        "local_evidence"
+        if str(result.get("validation_source") or "") == "local_evidence"
+        else "server"
+    )
     updates = {
         "status": "confirmed",
         "confidence": new_confidence,
@@ -589,6 +787,7 @@ def _validate_one(
         "validation_rounds": rounds + 1,
         "validation_confidence": confidence,
         "behavior_test": behavior_summary,
+        "validation_source": validation_source,
         "validation_prompt_version": validation_prompt.version,
     }
     update_meta(asset_path, updates)
@@ -599,6 +798,7 @@ def _validate_one(
         model_confidence=confidence,
         behavior_tests=behavior_tests,
         behavior_test=behavior_summary,
+        validation_source=validation_source,
     )
     return result
 
@@ -614,6 +814,7 @@ def validate_candidates(
     behavior_test: bool = True,
     max_rounds: int = 2,
     max_candidates: int = 50,
+    use_local_evidence: bool = True,
 ) -> dict[str, Any]:
     """验收本机 vault 里的预升维候选；结论自动写回资产并返回报告。"""
     base = Path(root)
@@ -629,6 +830,7 @@ def validate_candidates(
         "skipped": 0,
         "model_calls": 0,
         "behavior_tests": 0,
+        "local_evidence_used": 0,
     }
     results: list[dict[str, Any]] = []
     for record, meta in candidates[: max(max_candidates, 0)]:
@@ -644,9 +846,12 @@ def validate_candidates(
             behavior_test=behavior_test,
             max_rounds=max_rounds,
             write=write,
+            use_local_evidence=use_local_evidence,
         )
         stats["model_calls"] += int(item.get("model_calls") or 0)
         stats["behavior_tests"] += len(item.get("behavior_tests") or [])
+        if item.get("validation_source") == "local_evidence":
+            stats["local_evidence_used"] += 1
         disposition = item.get("disposition")
         if disposition in stats:
             stats[disposition] += 1

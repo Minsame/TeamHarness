@@ -267,6 +267,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "开发端预升维提交：在开发过程中遇到错误、被用户纠正或踩坑时，"
             "结合项目上下文先做一次贴合项目的升维，再作为候选资产（status=candidate）提交到个人金库。"
             "必须写清升维后的正文、scope 假设（适用项目/模块/语言/场景）与证据摘要；"
+            "可在同一轮附带 self_check（同轮自检）与 behavior_test（隔离上下文中两个子 agent 的无提示行为对照证据），"
+            "服务端优先采信完整本地证据以减少重复模型调用。"
             "候选只在本机可见，同步后其它设备默认过滤，随后由服务端夜间验收判断泛化性与误导风险："
             "通过晋级 confirmed、越界收紧 scope、驳回标 deprecated。"
             "踩坑需带已有 scenario，或同时提供 trigger_context 与 expected_behavior 自动建场景。"
@@ -304,6 +306,44 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "scenario": {"type": "string", "description": "已有场景编号（如 S0001，可省略）"},
                 "confidence": {"type": "number", "description": "开发端对升维结论的置信度 0~1（可选）"},
+                "self_check": {
+                    "type": "object",
+                    "description": "开发端同轮自检（不额外调模型）：generalizable / scope_fit / suggested_scope / misleading_risk / confidence / verdict / reason",
+                    "properties": {
+                        "generalizable": {"type": "boolean"},
+                        "scope_fit": {"type": "string", "enum": ["overbroad", "fit", "narrow"]},
+                        "suggested_scope": {"type": "array", "items": {"type": "string"}},
+                        "misleading_risk": {"type": "string", "enum": ["low", "medium", "high"]},
+                        "confidence": {"type": "number"},
+                        "verdict": {"type": "string", "enum": ["confirm", "narrow", "reject"]},
+                        "reason": {"type": "string"},
+                    },
+                },
+                "behavior_test": {
+                    "type": "object",
+                    "description": "开发端子 agent 行为对照证据：method / isolation / probes；每个 probe 含 scenario、expected、baseline（无规则）、with_rule（带规则）、verdict（helpful/neutral/misleading）、reason、confidence。提示词不得包含规则原文或期望结论的暗示。",
+                    "properties": {
+                        "method": {"type": "string", "default": "subagent_contrast"},
+                        "isolation": {"type": "string", "default": "clean_context"},
+                        "probes": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "scenario": {"type": "string"},
+                                    "expected": {"type": "string"},
+                                    "baseline": {"type": "string"},
+                                    "with_rule": {"type": "string"},
+                                    "verdict": {"type": "string", "enum": ["helpful", "neutral", "misleading"]},
+                                    "reason": {"type": "string"},
+                                    "confidence": {"type": "number"},
+                                },
+                                "required": ["scenario", "expected", "baseline", "with_rule", "verdict"],
+                            },
+                        },
+                    },
+                    "required": ["probes"],
+                },
                 "trigger_event": {
                     "type": "string",
                     "description": "触发信号：error / failed / misleading / corrected / trigger_miss / gotcha 等",
@@ -664,6 +704,8 @@ def _execute_memory_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str,
                 expected_behavior=str(arguments.get("expected_behavior", "") or ""),
                 scenario=str(arguments.get("scenario", "") or ""),
                 confidence=arguments.get("confidence"),
+                self_check=arguments.get("self_check"),
+                behavior_test=arguments.get("behavior_test"),
                 source=str(arguments.get("source", "") or "mcp.rule_submit"),
             )
             payload["gate"] = gate

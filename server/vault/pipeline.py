@@ -328,6 +328,7 @@ def _validate_builtin(
         "high_confidence": float(opts.get("high_confidence", HIGH_CONFIDENCE_FLOOR)),
         "max_probes": int(opts.get("max_probes", 2)),
         "behavior_test": bool(opts.get("behavior_test", True)),
+        "use_local_evidence": bool(opts.get("use_local_evidence", True)),
         "max_rounds": int(opts.get("max_rounds", 2)),
     }
     params.update(kwargs)

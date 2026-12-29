@@ -74,6 +74,7 @@ stages:
       high_confidence: 0.75
       max_probes: 2
       behavior_test: true
+      use_local_evidence: true
   use:
     handler: builtin
 """
@@ -179,6 +180,20 @@ description: 读取个人金库规则/档案、在对话中提炼规则与踩坑
    - `kind=gotcha`：必须带场景信息（已有 `scenario`，或提供 `trigger_context` + `expected_behavior` 由工具自动建场景）。
 4. 提交后的条目是 `status: candidate`，只在本机注入/物化可见，同步后其它设备默认过滤；服务端夜间验收会判断泛化性与误导风险，并对高置信候选做“带规则 vs 不带规则”对照测试，结论自动处置：通过晋级 `confirmed`、越界收紧 `scope`、驳回标 `deprecated`。
 5. 不要跳过开发端升维直接把报错原文塞进规则库；也不要把一次性偶发问题硬提成全局规则。
+
+## 同轮自检与子 agent 行为对照
+
+能当场确认的候选，尽量在提交这一轮顺手完成自检与对照，减少服务端重复调用：
+
+1. **同轮自检**：开发模型基于当前上下文直接判断，不额外调模型，把结论作为 `self_check` 传给 `rule_submit`：
+   - `generalizable`（是否可复用）、`scope_fit`（overbroad / fit / narrow）、`suggested_scope`、`misleading_risk`（low / medium / high）、`confidence`（0~1）、`verdict`（confirm / narrow / reject）、`reason`。
+2. **隔离子 agent 行为对照**：准备同一个具体场景（只写现象、任务和目标路径，不写规则原文、不写期望结论、不暗示测试目的）。派生两个全新独立上下文的子 agent：
+   - A 组（不带规则）：不注入候选规则、不挂金库上下文/记忆，只给场景和 `.teamharness/prompts/subagent-behavior.md` 的提示词，让子 agent 自行查代码和资料作答；
+   - B 组（带规则）：同样场景与提示词，只让候选规则按正常使用方式可见，不额外说明“这条规则是对的/请遵循它”；
+   - 两组使用同一模型、同一工作区与工具权限；裁判盲评（随机顺序）判断 B 相对 A 是 `helpful` / `neutral` / `misleading`，优先参考本地测试结果。
+3. 把对照结果作为 `behavior_test` 传给 `rule_submit`：
+   `{"method":"subagent_contrast","isolation":"clean_context","probes":[{"scenario":"...","expected":"...","baseline":"A 组回答","with_rule":"B 组回答","verdict":"helpful|neutral|misleading","reason":"...","confidence":0.9}]}`
+4. 服务端优先采信本地证据：高置信 `confirm` + `scope_fit=fit` + `misleading_risk=low` + 项目级规则 + 对照全部 `helpful` 可直接晋级且不再调模型；对照出现 `misleading` 直接驳回；`neutral` 保持候选待复核；缺少本地证据或全局规则仍走服务端复核。
 
 ## 写什么、写到哪
 

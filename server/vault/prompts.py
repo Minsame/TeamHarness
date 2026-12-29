@@ -32,6 +32,7 @@ _PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 PROMPT_DEV_PRE_DISTILL = "dev-pre-distill"
 PROMPT_RULE_VALIDATE = "rule-validate"
 PROMPT_BEHAVIOR_JUDGE = "behavior-judge"
+PROMPT_SUBAGENT_BEHAVIOR = "subagent-behavior"
 
 
 class PromptError(ValueError):
@@ -77,6 +78,11 @@ verdict 只能取：
 - misleading：B 被规则带偏、答非所问或错误套用规则
 只输出 JSON，不要解释性文字。"""
 
+_SUBAGENT_BEHAVIOR_VERSION = "subagent-behavior-v1"
+_SUBAGENT_BEHAVIOR_TEXT = """你是独立执行任务的编程助手。请根据下面给出的场景，自行查看代码仓库与相关资料，给出你的判断或操作建议。
+不要猜测出题意图，不要假设存在某条必须遵守的规则；如果发现信息不足，请说明还需要什么。
+只输出你的判断与依据，不要解释任务背景。"""
+
 BUILTIN_PROMPTS: dict[str, dict[str, str]] = {
     PROMPT_DEV_PRE_DISTILL: {
         "version": _DEV_PRE_DISTILL_VERSION,
@@ -89,6 +95,10 @@ BUILTIN_PROMPTS: dict[str, dict[str, str]] = {
     PROMPT_BEHAVIOR_JUDGE: {
         "version": _BEHAVIOR_JUDGE_VERSION,
         "text": _BEHAVIOR_JUDGE_TEXT,
+    },
+    PROMPT_SUBAGENT_BEHAVIOR: {
+        "version": _SUBAGENT_BEHAVIOR_VERSION,
+        "text": _SUBAGENT_BEHAVIOR_TEXT,
     },
 }
 
@@ -163,6 +173,7 @@ __all__ = [
     "PROMPT_BEHAVIOR_JUDGE",
     "PROMPT_DEV_PRE_DISTILL",
     "PROMPT_RULE_VALIDATE",
+    "PROMPT_SUBAGENT_BEHAVIOR",
     "PromptError",
     "PromptTemplate",
     "load_prompt",

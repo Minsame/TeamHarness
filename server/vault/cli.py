@@ -1175,12 +1175,29 @@ def _cmd_asset_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_json_arg(value: str, *, name: str) -> Any:
+    """解析 CLI 的 JSON 字符串参数；空串返回 None。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{name} 不是合法 JSON：{exc}") from exc
+
+
 def _cmd_rule_submit(args: argparse.Namespace) -> int:
     """开发端预升维提交候选规则 / 踩坑。"""
     from server.vault import pipeline
 
     root = _resolve_vault_root(args)
     if root is None:
+        return 1
+    try:
+        self_check = _parse_json_arg(args.self_check, name="--self-check")
+        behavior_test = _parse_json_arg(args.behavior_test, name="--behavior-test")
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 1
     ctx = pipeline.StageContext(root=root, project=args.project)
     try:
@@ -1214,6 +1231,8 @@ def _cmd_rule_submit(args: argparse.Namespace) -> int:
             expected_behavior=args.expected_behavior,
             scenario=args.scenario,
             confidence=args.confidence,
+            self_check=self_check,
+            behavior_test=behavior_test,
             source=args.source or "cli",
         )
     except Exception as exc:  # noqa: BLE001 - CLI 失败给出可读原因
@@ -1701,6 +1720,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rule_submit.add_argument("--expected-behavior", default="", help="踩坑/场景期望行为")
     p_rule_submit.add_argument("--scenario", default="", help="已有场景编号（如 S0001）")
     p_rule_submit.add_argument("--confidence", type=float, default=None, help="置信度 0~1")
+    p_rule_submit.add_argument(
+        "--self-check",
+        default="",
+        help="开发端同轮自检 JSON 对象（generalizable/scope_fit/misleading_risk/confidence/verdict/reason）",
+    )
+    p_rule_submit.add_argument(
+        "--behavior-test",
+        default="",
+        help="开发端子 agent 行为对照证据 JSON（method/isolation/probes）",
+    )
     p_rule_submit.add_argument(
         "--trigger-event", default="user_correction", help="触发信号（error/corrected/gotcha 等）"
     )

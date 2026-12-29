@@ -52,7 +52,7 @@ harness status
 | `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --scope / --status confirmed\|inferred\|candidate\|deprecated / --confidence / --valid-from / --valid-to / --evidence / --evidence-notes / --supersedes / --json`；内容完全重复时不新建（已失效条目除外） |
 | `harness asset add <rule\|gotcha\|scenario\|memory> <正文>` | 模型通用写入入口：自动编号并刷新图谱；`--project` 写项目资产，踩坑必须带已存在的 `--scenario`；`--title / --category / --tags / --aliases / --related / --evidence / --evidence-notes / --status / --confidence / --valid-from / --valid-to / --json` |
 | `harness rule feedback <资产ID> <事件>` | 记录规则触发 / 生效 / 失败 / 误判 / 冲突 / 漏触发等事件：`--project / --task-id / --note / --source / --json`；本地明细含备注，跨设备汇总只同步脱敏摘要 |
-| `harness rule submit <正文>` | 开发端预升维提交候选：`--kind rule\|gotcha --project <项目> [--title] [--scope] [--scope-hypothesis] [--evidence-notes] [--trigger-context] [--expected-behavior] [--scenario] [--confidence] [--trigger-event] [--json]`；先过 `trigger` 环节，写入 `status=candidate`，默认仅本机可见，服务端夜间验收后自动晋级 / 收紧 / 驳回 |
+| `harness rule submit <正文>` | 开发端预升维提交候选：`--kind rule\|gotcha --project <项目> [--title] [--scope] [--scope-hypothesis] [--evidence-notes] [--trigger-context] [--expected-behavior] [--scenario] [--confidence] [--self-check <JSON>] [--behavior-test <JSON>] [--trigger-event] [--json]`；先过 `trigger` 环节，写入 `status=candidate`，默认仅本机可见，服务端夜间验收后自动晋级 / 收紧 / 驳回 |
 | `harness audit` | 规则库健康审计（只读，不改删）：孤岛、效果异常、漏触发、误导、冲突、踩坑缺场景、证据无摘要、重复标题、过期 / 待复核；`--kind / --status ok\|review\|orphan\|stale / --stale-days / --review-days / --orphan-days / --limit / --json` |
 | `harness memory list` | 列出个人档案（含状态 / 范围 / 标签 / 别名 / 关联），`--category` 过滤，`--json` 输出结构化结果 |
 | `harness memory search [查询]` | 混合检索当前有效资产（BM25 + 1~2 跳图谱扩展）：`--kind / --project / --entity / --scope / --as-of / --depth / --limit / --include-inactive / --json` |
@@ -137,9 +137,10 @@ harness audit                       # 人读审计报告；--json 给结构化�
 资源全链路拆成六个可独立替换的环节：触发 `trigger` → 记录 `record` → 同步 `sync` → 提炼 `distill` → 验收 `validate` → 使用 `use`。
 
 - **环节配置（`.teamharness/pipeline.yaml`）**：每个环节默认 `handler: builtin`，可改成 `包.模块:函数` 指向自定义实现（函数签名 `(ctx: StageContext, **kwargs)`），`options` 与调用方参数合并后放入 `ctx.options`；缺少文件时回退内置默认，未知环节 / 非法 handler / 模块无法导入会抛出带原因的错误。`trigger` 默认只对错误、失败、误导、用户纠正、漏触发等信号放行，成功事件直接跳过。
-- **提示词外置**：内置 `dev-pre-distill`、`rule-validate`、`behavior-judge` 三份提示词（`prompts.py`），默认稿打包兜底；在 vault 写 `.teamharness/prompts/<名称>.md`（frontmatter 带 `prompt_version`）即可覆盖，无需改代码，验收报告记录当次使用的版本。
-- **开发端预升维（`pre_distill.py`）**：`harness rule submit` / MCP `rule_submit` 把开发端带项目上下文的一次升维写成 `status=candidate` 的规则或踩坑，frontmatter 记录 `origin_device / pre_distill / scope_hypothesis / review_status=pending / distill_prompt_version`，踩坑可同时自动建场景并关联。候选默认只对提交设备可见：`resume / context / inject / materialize / memory_search` 会过滤其它设备的候选（旧的无 `origin_device` 候选保持兼容可见），避免未验收规则干扰别的设备。
-- **服务端验收（`validation.py`）**：夜间批在 `distill → adopt` 后自动验收候选。正文与已有有效条目完全重复的直接驳回；有模型时判定 `confirm / narrow / reject`，`narrow` 按 `suggested_scope` 收紧 `scope` 并保留候选待下一轮；只有高置信（≥ 0.75）且非高误导风险的 `confirm` 才跑行为对照测试——同一场景分别用不带规则 / 带规则回答，再由裁判模型判定 `helpful / neutral / misleading`；`misleading` 直接驳回，`neutral` 保持候选待复核；无模型时候选保持 `candidate` 并标 `review_status=unverified`。报告写到 `distilled/validation/<时间戳>.json`，结果摘要进入夜间结果 `detail.validation` 与消息。
+- **提示词外置**：内置 `dev-pre-distill`、`rule-validate`、`behavior-judge`、`subagent-behavior` 四份提示词（`prompts.py`），默认稿打包兜底；在 vault 写 `.teamharness/prompts/<名称>.md`（frontmatter 带 `prompt_version`）即可覆盖，无需改代码，验收报告记录当次使用的版本。
+- **开发端预升维与同轮自检（`pre_distill.py`）**：`harness rule submit` / MCP `rule_submit` 把开发端带项目上下文的一次升维写成 `status=candidate` 的规则或踩坑，frontmatter 记录 `origin_device / pre_distill / scope_hypothesis / review_status=pending / distill_prompt_version`，可选写入 `self_check`（同轮自检）与 `local_behavior_test`（隔离子 agent 对照证据），踩坑可同时自动建场景并关联。候选默认只对提交设备可见：`resume / context / inject / materialize / memory_search` 会过滤其它设备的候选（旧的无 `origin_device` 候选保持兼容可见），避免未验收规则干扰别的设备。
+- **开发端子 agent 行为对照**：`rule-curation.md` 约定在同一轮派生两个全新独立上下文的子 agent，使用 `.teamharness/prompts/subagent-behavior.md` 的无引导提示词，只给同一场景让 agent 自行查代码与资料作答；A 组不注入候选规则/金库上下文，B 组仅按正常方式让候选规则可见，再盲评 `helpful / neutral / misleading` 并随 `behavior_test` 提交。提示词不写规则原文、期望结论或测试目的；本地证据格式见 `pre_distill._normalize_behavior_test`。
+- **服务端验收（`validation.py`）**：夜间批在 `distill → adopt` 后自动验收候选。正文与已有有效条目完全重复的直接驳回；启用 `use_local_evidence`（默认 true）时优先使用本地证据——自检高置信且范围合适/低误导/项目级 + 本地对照全 `helpful` 直接晋级（零模型调用），本地对照出现 `misleading` 直接驳回，`neutral` 保持候选待复核；缺少本地证据或需服务端复核时按模型判定 `confirm / narrow / reject`，`narrow` 按 `suggested_scope` 收紧 `scope` 并保留候选待下一轮；只有高置信（≥ 0.75）且非高误导风险的 `confirm` 才跑服务端行为对照，且本地对照已通过时不再重复调用；无模型且无可用本地证据时候选保持 `candidate` 并标 `review_status=unverified`。报告写到 `distilled/validation/<时间戳>.json`，结果摘要进入夜间结果 `detail.validation` 与消息。
 - **自动处置**：通过行为对照 → `confirmed`（`approved`）；收紧范围 → 候选保留（`scope_narrowed`）；越界或误导 → `deprecated`（`rejected` / `rejected_behavior`）；每轮最多 2 次验收，未定论保留候选（`needs_review`）。不做 DSH 专属适配，自定义编码端通过 Skill + Tool 接入同一套触发与提交入口。
 
 ### 后台同步服务（Windows）
@@ -263,7 +264,7 @@ harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/�
 └── .teamharness/                # vault 配置
     ├── vault.yaml               # vault 版本与归属账号
     ├── pipeline.yaml            # 六个环节的 handler 与 options（可整环节替换）
-    └── prompts/                 # 可覆盖提示词：dev-pre-distill / rule-validate / behavior-judge
+    └── prompts/                 # 可覆盖提示词：dev-pre-distill / rule-validate / behavior-judge / subagent-behavior
 ```
 
 ## 开发与测试

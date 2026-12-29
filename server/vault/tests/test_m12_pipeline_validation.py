@@ -94,6 +94,45 @@ def _validation_response(
     }
 
 
+def _self_check_response(
+    *,
+    verdict: str = "confirm",
+    confidence: float = 0.9,
+    scope_fit: str = "fit",
+    risk: str = "low",
+    generalizable: bool = True,
+) -> dict[str, Any]:
+    return {
+        "generalizable": generalizable,
+        "scope_fit": scope_fit,
+        "suggested_scope": ["project:demo", "api"],
+        "misleading_risk": risk,
+        "confidence": confidence,
+        "verdict": verdict,
+        "reason": "同轮自检结论",
+    }
+
+
+def _behavior_probe(verdict: str = "helpful", reason: str = "带规则后更准确") -> dict[str, Any]:
+    return {
+        "scenario": "POST 创建订单超时了，要不要自动重试？",
+        "expected": "先判断是否幂等，非幂等请求不自动重试",
+        "baseline": "直接重试三次",
+        "with_rule": "先确认请求幂等，非幂等不自动重试",
+        "verdict": verdict,
+        "reason": reason,
+        "confidence": 0.88,
+    }
+
+
+def _behavior_test(verdict: str = "helpful", reason: str = "带规则后更准确") -> dict[str, Any]:
+    return {
+        "method": "subagent_contrast",
+        "isolation": "clean_context",
+        "probes": [_behavior_probe(verdict, reason)],
+    }
+
+
 # ---------------------------------------------------------------------------
 # 环节配置与替换
 # ---------------------------------------------------------------------------
@@ -106,6 +145,7 @@ def test_ensure_layout_creates_pipeline_and_prompt_files(vault_root: Path) -> No
     data = pipeline_file.read_text(encoding="utf-8")
     for stage in pipeline.STAGE_NAMES:
         assert f"{stage}:" in data
+    assert "use_local_evidence: true" in data
     for name in prompts.BUILTIN_PROMPTS:
         path = vault_root / ".teamharness" / "prompts" / f"{name}.md"
         assert path.is_file()
@@ -303,6 +343,180 @@ def test_pre_distill_model_path(vault_root: Path) -> None:
     path = vault_root / result["asset"]["path"]
     body = split_frontmatter(path.read_text(encoding="utf-8"))[1]
     assert "事务结束后立即归还" in body
+
+
+def test_pre_distill_stores_self_check_and_behavior_evidence(vault_root: Path) -> None:
+    _init(vault_root)
+    submitted = _submit_candidate(
+        vault_root,
+        self_check=_self_check_response(),
+        behavior_test=_behavior_test(),
+    )
+    path = vault_root / submitted["asset"]["path"]
+    meta = _meta(path)
+    assert meta["self_check"]["scope_fit"] == "fit"
+    assert meta["self_check"]["confidence"] == pytest.approx(0.9)
+    assert meta["local_behavior_test"]["method"] == "subagent_contrast"
+    assert meta["local_behavior_test"]["isolation"] == "clean_context"
+    probe = meta["local_behavior_test"]["probes"][0]
+    assert probe["verdict"] == "helpful"
+    assert probe["baseline"] == "直接重试三次"
+    assert "with_rule" in probe and "scenario" in probe
+    candidate = submitted["candidate"]
+    assert candidate["self_check"]["verdict"] == "confirm"
+    assert candidate["local_behavior_test"]["probes"][0]["verdict"] == "helpful"
+    assert "自检/行为对照证据" in submitted["message"]
+
+
+def test_pre_distill_rejects_invalid_local_evidence(vault_root: Path) -> None:
+    _init(vault_root)
+    with pytest.raises(pre_distill.PreDistillError, match="self_check 应为"):
+        _submit_candidate(vault_root, self_check="bad")
+    with pytest.raises(pre_distill.PreDistillError, match="scope_fit 非法"):
+        _submit_candidate(vault_root, self_check={"scope_fit": "wide"})
+    with pytest.raises(pre_distill.PreDistillError, match="probes 必须是非空列表"):
+        _submit_candidate(vault_root, behavior_test={"probes": []})
+    bad_probe = _behavior_probe()
+    bad_probe["verdict"] = "unknown"
+    with pytest.raises(pre_distill.PreDistillError, match="verdict 非法"):
+        _submit_candidate(vault_root, behavior_test={"probes": [bad_probe]})
+    with pytest.raises(pre_distill.PreDistillError, match="scenario 不能为空"):
+        bad = _behavior_probe()
+        bad["scenario"] = ""
+        _submit_candidate(vault_root, behavior_test={"probes": [bad]})
+    with pytest.raises(pre_distill.PreDistillError, match="最多 5 条"):
+        _submit_candidate(
+            vault_root,
+            behavior_test={"probes": [_behavior_probe() for _ in range(6)]},
+        )
+
+
+def test_validate_fast_path_uses_local_evidence_without_model(vault_root: Path) -> None:
+    _init(vault_root)
+    submitted = _submit_candidate(
+        vault_root,
+        confidence=0.86,
+        self_check=_self_check_response(confidence=0.91),
+        behavior_test=_behavior_test(),
+    )
+    path = vault_root / submitted["asset"]["path"]
+    report = validation.validate_candidates(vault_root, llm=None)
+    assert report["ok"] is True
+    assert report["stats"]["confirmed"] == 1
+    assert report["stats"]["model_calls"] == 0
+    assert report["stats"]["local_evidence_used"] == 1
+    meta = _meta(path)
+    assert meta["status"] == "confirmed"
+    assert meta["review_status"] == "approved"
+    assert meta["behavior_test"] == "local_pass"
+    assert meta["validation_source"] == "local_evidence"
+    assert meta["confidence"] == pytest.approx(0.91)
+    assert "采用开发端同轮自检与子 agent 行为对照证据通过" in meta["review_reason"]
+    item = report["results"][0]
+    assert item["disposition"] == "confirmed"
+    assert item["validation_source"] == "local_evidence"
+    assert item["behavior_tests"][0]["verdict"] == "helpful"
+
+
+def test_validate_local_behavior_misleading_rejects_without_model(
+    vault_root: Path,
+) -> None:
+    _init(vault_root)
+    submitted = _submit_candidate(
+        vault_root,
+        behavior_test=_behavior_test("misleading", "带规则后被规则带偏"),
+    )
+    path = vault_root / submitted["asset"]["path"]
+    report = validation.validate_candidates(vault_root, llm=None)
+    assert report["stats"]["rejected"] == 1
+    assert report["stats"]["model_calls"] == 0
+    meta = _meta(path)
+    assert meta["status"] == "deprecated"
+    assert meta["review_status"] == "rejected_behavior"
+    assert meta["behavior_test"] == "fail"
+    assert meta["validation_source"] == "local_evidence"
+    assert "子 agent 行为对照显示误导" in meta["review_reason"]
+
+
+def test_validate_local_behavior_pass_skips_server_behavior_test(
+    vault_root: Path,
+) -> None:
+    _init(vault_root)
+    submitted = _submit_candidate(vault_root, behavior_test=_behavior_test())
+    path = vault_root / submitted["asset"]["path"]
+    llm = ScriptedLLM(
+        [
+            _validation_response(
+                "confirm",
+                confidence=0.9,
+                probes=[{"scenario": "订单超时怎么办", "expected": "检查幂等"}],
+            )
+        ]
+    )
+    report = validation.validate_candidates(vault_root, llm=llm)
+    assert report["stats"]["confirmed"] == 1
+    assert report["stats"]["model_calls"] == 1
+    assert report["stats"]["local_evidence_used"] == 1
+    assert len(llm.calls) == 1
+    meta = _meta(path)
+    assert meta["status"] == "confirmed"
+    assert meta["behavior_test"] == "local_pass"
+    assert meta["validation_source"] == "local_evidence"
+    assert report["results"][0]["validation_source"] == "local_evidence"
+
+
+def test_validate_local_behavior_inconclusive_keeps_without_server_test(
+    vault_root: Path,
+) -> None:
+    _init(vault_root)
+    submitted = _submit_candidate(
+        vault_root,
+        behavior_test=_behavior_test("neutral", "两组回答没有明显差异"),
+    )
+    path = vault_root / submitted["asset"]["path"]
+    llm = ScriptedLLM(
+        [
+            _validation_response(
+                "confirm",
+                confidence=0.9,
+                probes=[{"scenario": "订单超时怎么办", "expected": "检查幂等"}],
+            )
+        ]
+    )
+    report = validation.validate_candidates(vault_root, llm=llm)
+    assert report["results"][0]["disposition"] == "kept"
+    assert report["stats"]["model_calls"] == 1
+    meta = _meta(path)
+    assert meta["status"] == "candidate"
+    assert meta["review_status"] == "needs_review"
+    assert meta["behavior_test"] == "inconclusive"
+    assert meta["validation_source"] == "local_evidence"
+    assert "证据不充分" in meta["review_reason"]
+
+
+def test_validate_use_local_evidence_false_falls_back_to_server_behavior(
+    vault_root: Path,
+) -> None:
+    _init(vault_root)
+    submitted = _submit_candidate(vault_root, behavior_test=_behavior_test())
+    path = vault_root / submitted["asset"]["path"]
+    probes = [{"scenario": "订单超时怎么办", "expected": "检查幂等"}]
+    llm = ScriptedLLM(
+        [
+            _validation_response("confirm", confidence=0.9, probes=probes),
+            "A 回答",
+            "B 回答",
+            {"verdict": "helpful", "reason": "B 更准确", "confidence": 0.9},
+        ]
+    )
+    report = validation.validate_candidates(
+        vault_root, llm=llm, use_local_evidence=False
+    )
+    assert report["stats"]["confirmed"] == 1
+    assert report["stats"]["model_calls"] == 4
+    meta = _meta(path)
+    assert meta["behavior_test"] == "pass"
+    assert meta["validation_source"] == "server"
 
 
 def test_pre_distill_reports_bad_model_output(vault_root: Path) -> None:
@@ -629,6 +843,8 @@ def test_mcp_rule_submit_creates_candidate_and_respects_trigger_gate(
             "evidence_notes": "改签名后漏改调用方导致线上报错",
             "confidence": 0.8,
             "trigger_event": "error",
+            "self_check": _self_check_response(),
+            "behavior_test": _behavior_test(),
         },
     )
     assert "result" in result, result
@@ -642,6 +858,8 @@ def test_mcp_rule_submit_creates_candidate_and_respects_trigger_gate(
     assert meta["status"] == "candidate"
     assert meta["pre_distill"] is True
     assert meta["origin_device"]
+    assert meta["self_check"]["scope_fit"] == "fit"
+    assert meta["local_behavior_test"]["probes"][0]["verdict"] == "helpful"
 
     skipped = execute_tool(
         None,
@@ -683,6 +901,10 @@ def test_cli_rule_submit(
             "误删测试数据",
             "--confidence",
             "0.78",
+            "--self-check",
+            json.dumps(_self_check_response()),
+            "--behavior-test",
+            json.dumps(_behavior_test()),
             "--json",
         ]
     )
@@ -690,7 +912,27 @@ def test_cli_rule_submit(
     output = json.loads(capsys.readouterr().out)
     assert output["ok"] is True and output["created"] is True
     assert output["candidate"]["kind"] == "rule"
+    assert output["candidate"]["self_check"]["scope_fit"] == "fit"
+    assert output["candidate"]["local_behavior_test"]["probes"][0]["verdict"] == "helpful"
+    meta = _meta(vault_root / output["asset"]["path"])
+    assert meta["self_check"]["verdict"] == "confirm"
+    assert meta["local_behavior_test"]["method"] == "subagent_contrast"
     assert (vault_root / output["asset"]["path"]).is_file()
+
+    bad_code = cli_main(
+        [
+            "rule",
+            "submit",
+            "非法 JSON 不应写入",
+            "--project",
+            "demo",
+            "--self-check",
+            "{bad",
+            "--json",
+        ]
+    )
+    assert bad_code == 1
+    assert "--self-check 不是合法 JSON" in capsys.readouterr().err
 
     skip_code = cli_main(
         [
