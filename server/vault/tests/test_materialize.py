@@ -32,11 +32,12 @@ def test_first_run_copies_files(vault_root: Path, fake_memory_root: Path) -> Non
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
     assert report.ok
-    assert report.counts()[ACTION_COPIED] == 3
+    assert report.counts()[ACTION_COPIED] == 4
     assert (fake_memory_root / TARGET_SUBDIR / "rules" / "rule-lint.md").is_file()
     assert (fake_memory_root / TARGET_SUBDIR / "memory" / "mem-stack.md").is_file()
-    # 骨架子带规则提炼 Skill，随 harness 一起物化
+    # 骨架子带规则提炼 Skill 与个人本体架构 Skill，随 harness 一起物化
     assert (fake_memory_root / TARGET_SUBDIR / "skills" / "rule-curation.md").is_file()
+    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "personal-ontology.md").is_file()
 
 
 def test_second_run_skips_identical(vault_root: Path, fake_memory_root: Path) -> None:
@@ -45,7 +46,7 @@ def test_second_run_skips_identical(vault_root: Path, fake_memory_root: Path) ->
     materialize(vault_root, account="alice", softwares=["trae"])
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
-    assert report.counts()[ACTION_SKIPPED] == 3
+    assert report.counts()[ACTION_SKIPPED] == 4
     assert report.counts()[ACTION_COPIED] == 0
 
 
@@ -115,7 +116,7 @@ def test_dry_run_writes_nothing(vault_root: Path, fake_memory_root: Path) -> Non
     report = materialize(vault_root, account="alice", softwares=["trae"], dry_run=True)
 
     assert report.dry_run is True
-    assert report.counts()[ACTION_COPIED] == 3  # 动作照常判定
+    assert report.counts()[ACTION_COPIED] == 4  # 动作照常判定
     assert not fake_memory_root.exists()
 
 
@@ -159,7 +160,7 @@ def test_directory_skill_copies_package_files(
     target_root = fake_memory_root / TARGET_SUBDIR / "skills" / "demo-skill"
 
     assert report.ok
-    assert report.counts()[ACTION_COPIED] == 6
+    assert report.counts()[ACTION_COPIED] == 7
     assert (target_root / "SKILL.md").is_file()
     assert (target_root / "references" / "guide.md").is_file()
     assert (target_root / "scripts" / "run.py").is_file()
@@ -171,4 +172,4 @@ def test_directory_skill_copies_package_files(
     assert "skills/demo-skill/SKILL.md" in manifest
 
     second = materialize(vault_root, account="alice", softwares=["trae"])
-    assert second.counts()[ACTION_SKIPPED] == 6
+    assert second.counts()[ACTION_SKIPPED] == 7

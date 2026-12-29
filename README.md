@@ -132,6 +132,7 @@ harness audit                       # 人读审计报告；--json 给结构化�
 - **只读审计（`rule_health.py`）**：按 `ok / review / orphan / stale` 分类给出复核、合并、归档建议，不自动修改或删除资产。覆盖结构孤岛、长期未使用、失败占比过高、漏触发、误导 / 纠正、冲突上报、踩坑缺场景关联、证据只有 ID 没有摘要、重复标题、过期 / 即将过期、复核过旧；已 `deprecated` 的条目跳过。事件里只写短 ID（如 `R001`）且带 `--project demo` 时，优先归到 `demo/R001`，不会误算到全局同名规则。
 - **证据摘要持久化**：frontmatter 新增 `evidence_notes`（与 `evidence` 对应），`memory remember` / `memory consolidate` 落盘个人档案时自动写入 `"<观察ID>: <观察摘要>"`，避免以后 `evidence` 只剩找不到的 ID。
 - **通用规则提炼 Skill**：`harness/skills/rule-curation.md`（模板内置于 `layout.py`，`ensure_layout` 首次创建、不覆盖用户修改，随 `materialize` 物化到各编码软件）说明何时提炼、如何选 kind / category、先查重、证据摘要、开发端预升维提交（`rule_submit` / `harness rule submit`）、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本等约定，供没有专用开发插件的通用编码模型直接使用。`harness/skills/<name>/SKILL.md` 目录式技能包也支持同步与物化，会连同同目录的 `references/`、`scripts/` 等附件一起复制到目标记忆目录（忽略隐藏文件与 `__pycache__`）。
+- **个人本体层架构 Skill**：`harness/skills/personal-ontology.md`（模板内置于 `layout.py`，首次创建、不覆盖修改）说明 `MEMORY.md` 常驻本体背景与 `harness/memory/Mxxx.md` 五类个人档案（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象）的关系、frontmatter 演化字段、证据与替代规则、短期观察到夜间整理的流程，以及 `context / inject / memory_search` 等读取方式；具体个人内容由本人后续填写，不在架构模板里预置。
 
 ### 资源全链路拆分与候选验收（M12）
 
