@@ -12,7 +12,9 @@
 | TC-M13-02 | 需求（种子包首次导入与幂等） | M13 种子包：幂等导入 | 初始化空 vault 后连续调用两次 `import_seed_pack` | 第一次新增 33 条并生成 `R001`~`R033`，frontmatter 保留 `seed_id`；第二次新增 0、跳过 33，规则总数仍为 33 | 通过，无缺陷 | `server/vault/tests/test_seed_import.py::test_import_seed_pack_creates_all_and_is_idempotent` |
 | TC-M13-03 | 边界探索（目标编号已被手工规则占用） | M13 种子包：编号冲突 | vault 已有手工规则 `R001`，再导入种子包 | 不覆盖手工规则；种子 `seed_id=R001` 自动落到 `R002`，规则总数 34，种子仍写入自身 `seed_id` | 通过，无缺陷 | `server/vault/tests/test_seed_import.py::test_import_seed_pack_avoids_existing_rule_id_conflict` |
 | TC-M13-04 | 边界探索（非法包名、未初始化 vault、CLI 输出） | M13 种子包：异常路径与 CLI | `pack=../baseline`、未初始化目录调用导入；CLI `seed import --json` 连续执行两次 | 非法包名/未初始化抛出 `SeedImportError`；CLI 首次 `created=33`，第二次 `created=0 / skipped=33`，退出码 0 | 通过，无缺陷 | `test_import_seed_pack_rejects_bad_pack_and_uninitialized_vault`、`test_cli_seed_import_json_is_idempotent` |
-| TC-M13-05 | 边界探索（已有同文手工规则无 seed_id） | M13 种子包：同文去重与补记 | 先用手工方式写入与种子 R001 正文相同的规则，再导入种子包并重复导入 | 首次导入跳过同文规则并补记 seed_id=R001，第二次导入识别为 lready_imported，规则总数保持 33 | 通过，无缺陷 | `server/vault/tests/test_seed_import.py::test_import_seed_pack_marks_duplicate_body_without_seed_id` |
+| TC-M13-05 | 边界探索（已有同文手工规则无 seed_id） | M13 种子包：同文去重与补记 | 先用手工方式写入与种子 R001 正文相同的规则，再导入种子包并重复导入 | 首次导入跳过同文规则并补记 seed_id=R001，第二次导入识别为 already_imported，规则总数保持 33 | 通过，无缺陷 | `server/vault/tests/test_seed_import.py::test_import_seed_pack_marks_duplicate_body_without_seed_id` |
+| TC-M14-01 | 缺陷回归（用户反馈桌面端没有首次启动引导） | 桌面端首次启动引导 | 空配置启动桌面端，按第 1～4 步选择客户端、填写档案与本地目录并真实初始化 | 进入第 1 步引导而非直接主界面；初始化成功后完成引导写入 `onboarding_completed=true`；重启直接进入主界面，主界面顶部有「使用引导」 | 通过，无缺陷 | `server/vault/tests/test_m11_desktop.py::test_desktop_gui_tabs_back_entry_and_mode_switch` |
+| TC-M14-02 | 缺陷回归（已有旧 desktop.yaml 跳过引导） | 旧配置兼容与引导回填 | 使用不含 `onboarding_completed` 字段的旧 `desktop.yaml` 启动桌面端 | 旧配置按未完成引导处理并进入第 1 步；第 2 步回填旧档案名、仓库地址、本机保存位置；标记为 true 后再启动直达主界面 | 通过，无缺陷 | `server/vault/tests/test_m11_desktop.py::test_desktop_gui_legacy_config_prefills_onboarding` |
 ## M13 未验证项与边界记录
 
 | 项 | 为什么没做 | 已尝试的命令与原始输出 | 还试过哪些替代路径 | 分类 |

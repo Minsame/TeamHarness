@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +85,7 @@ def test_desktop_config_roundtrip_and_client_strips_model_fields(app_home: Path)
     assert saved.nightly_enabled is False
     assert saved.nightly_at == ""
     assert saved.env_file == ""
+    assert saved.onboarding_completed is False
     raw = desktop.config_path().read_text(encoding="utf-8")
     assert "env_file" not in raw and "nightly_at" not in raw and "LLM_" not in raw
 
@@ -100,15 +102,27 @@ def test_desktop_config_roundtrip_and_client_strips_model_fields(app_home: Path)
         "LLM_MODEL": "",
     }
 
-    server = desktop.save_config(_server_config())
+    server = desktop.save_config(_server_config(onboarding_completed=True))
     assert server.mode == "server"
     assert server.nightly_at == "04:05"
+    assert server.onboarding_completed is True
     assert Path(server.env_file) == desktop.default_env_file()
     loaded_server = desktop.load_config()
     assert loaded_server is not None
     assert loaded_server.nightly_enabled is True
     assert loaded_server.nightly_at == "04:05"
     assert loaded_server.env_file == str(desktop.default_env_file())
+    assert loaded_server.onboarding_completed is True
+
+    path = desktop.config_path()
+    path.write_text(
+        "mode: client\naccount: legacy\nvault_url: ''\nlocal_root: ''\n",
+        encoding="utf-8",
+    )
+    legacy = desktop.load_config()
+    assert legacy is not None
+    assert legacy.account == "legacy"
+    assert legacy.onboarding_completed is False
 
 
 def test_desktop_config_validation_and_corruption(app_home: Path) -> None:
@@ -667,7 +681,7 @@ def test_desktop_bootstrap_asset_sync_and_materialize_flow(
 
 
 def test_desktop_gui_tabs_back_entry_and_mode_switch(
-    app_home: Path, monkeypatch: pytest.MonkeyPatch
+    app_home: Path, vault_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tk = pytest.importorskip("tkinter")
     try:
@@ -682,46 +696,112 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
     monkeypatch.setattr(desktop_ui.messagebox, "showerror", lambda title, msg: errors.append((title, str(msg))))
     default_name = desktop.default_account()
 
-    try:
-        # 首次启动：模式选择页
-        app = DesktopApp(root, config=None)
-        assert app.mode == ""
-        chooser = app._container.winfo_children()[0]
-        chooser_texts = [
-            child.cget("text") for child in chooser.winfo_children()
-            if hasattr(child, "cget") and "text" in child.keys()
-        ]
-        assert "选择使用方式" in chooser_texts
+    def collect_texts(widget: tk.Widget) -> list[str]:
+        texts: list[str] = []
+        for child in widget.winfo_children():
+            try:
+                if "text" in child.keys():
+                    texts.append(str(child.cget("text")))
+            except tk.TclError:
+                pass
+            texts.extend(collect_texts(child))
+        return texts
 
-        # 选择客户端：无模型配置页，有返回模式选择按钮
-        app.mode_var.set("client")
-        app._choose_mode()
+    def find_button(widget: tk.Widget, label: str) -> Any:
+        for child in widget.winfo_children():
+            try:
+                if child.winfo_class() == "TButton" and str(child.cget("text")) == label:
+                    return child
+            except tk.TclError:
+                pass
+            found = find_button(child, label)
+            if found is not None:
+                return found
+        return None
+
+    try:
+        # 首次启动：进入分步引导第 1 步
+        app = DesktopApp(root, config=None)
+        texts = collect_texts(app._container)
+        assert "首次使用引导 · 第 1 步，共 4 步" in texts
+        assert "选择使用方式" in texts
+        assert "个人金库 · 客户端模式" not in texts
+
+        # 第 1→2 步：回填默认档案名
+        app.wizard_mode_var.set("client")
+        find_button(app._container, "下一步").invoke()
+        assert "首次使用引导 · 第 2 步，共 4 步" in collect_texts(app._container)
+        assert "配置金库" in collect_texts(app._container)
+        assert app.wizard_account_var.get() == default_name
+        app.wizard_account_var.set("alice")
+        app.wizard_url_var.set("")
+        app.wizard_local_root_var.set(str(vault_root))
+        find_button(app._container, "下一步").invoke()
+        assert "首次使用引导 · 第 3 步，共 4 步" in collect_texts(app._container)
+        saved_mid = desktop.load_config()
+        assert saved_mid is not None
+        assert saved_mid.onboarding_completed is False
+
+        # 第 3 步：真实执行初始化，异步完成后才能进入第 4 步
+        find_button(app._container, "开始初始化").invoke()
+        deadline = time.monotonic() + 30
+        while "正在初始化" in app.wizard_status_var.get() and time.monotonic() < deadline:
+            root.update()
+        assert "初始化成功" in app.wizard_status_var.get()
+        assert find_button(app._container, "下一步") is not None
+        find_button(app._container, "下一步").invoke()
+        assert "首次使用引导 · 第 4 步，共 4 步" in collect_texts(app._container)
+        find_button(app._container, "完成并进入主界面").invoke()
+        assert app.config.onboarding_completed is True
+        loaded = desktop.load_config()
+        assert loaded is not None and loaded.onboarding_completed is True
+
         tab_titles = [app.notebook.tab(i, "text") for i in range(app.notebook.index("end"))]
         assert tab_titles == ["基本配置", "同步与计划", "状态与日志"]
         assert "模型配置" not in tab_titles
-        assert app.account_var.get() == default_name
+        assert app.account_var.get() == "alice"
         assert len(app.ready_frame.winfo_children()) >= 1
         top = app._container.winfo_children()[0]
         top_buttons = [
             child.cget("text") for child in top.winfo_children()
             if hasattr(child, "cget") and child.winfo_class() == "TButton"
         ]
-        assert "返回模式选择" in top_buttons
+        assert "使用引导" in top_buttons
+        assert "返回模式选择" not in top_buttons
 
-        app._back_to_modes()
-        chooser2 = app._container.winfo_children()[0]
-        chooser_texts2 = [
-            child.cget("text") for child in chooser2.winfo_children()
-            if hasattr(child, "cget") and "text" in child.keys()
-        ]
-        assert "选择使用方式" in chooser_texts2
+        # 已完成引导后重启：直接进入主界面
+        restart = tk.Toplevel(root)
+        restart.withdraw()
+        app2 = DesktopApp(restart, config=loaded)
+        restart_texts = collect_texts(app2._container)
+        assert "个人金库 · 客户端模式" in restart_texts
+        assert "选择使用方式" not in restart_texts
+        restart.destroy()
 
-        # 选择服务端：出现模型配置页
-        app.mode_var.set("server")
-        app._choose_mode()
+        # 主界面重新打开引导并返回：保留原配置
+        find_button(top, "使用引导").invoke()
+        reopen_texts = collect_texts(app._container)
+        assert "首次使用引导 · 第 1 步，共 4 步" in reopen_texts
+        assert "返回主界面" in reopen_texts
+        assert app.wizard_account_var.get() == "alice"
+        app.wizard_account_var.set("changed-not-saved")
+        find_button(app._container, "返回主界面").invoke()
+        assert app.account_var.get() == "alice"
+        assert desktop.load_config().account == "alice"
+
+        # 通过引导切换服务端：出现模型配置页
+        top = app._container.winfo_children()[0]
+        find_button(top, "使用引导").invoke()
+        app.wizard_mode_var.set("server")
+        find_button(app._container, "下一步").invoke()
+        find_button(app._container, "下一步").invoke()
+        assert "首次使用引导 · 第 3 步，共 4 步" in collect_texts(app._container)
+        find_button(app._container, "跳过，稍后处理").invoke()
+        assert "首次使用引导 · 第 4 步，共 4 步" in collect_texts(app._container)
+        find_button(app._container, "完成并进入主界面").invoke()
         server_titles = [app.notebook.tab(i, "text") for i in range(app.notebook.index("end"))]
         assert server_titles == ["基本配置", "同步与计划", "模型配置", "状态与日志"]
-        assert app.account_var.get() == default_name
+        assert app.account_var.get() == "alice"
         app.notebook.select(2)
         assert app.notebook.tab(app.notebook.select(), "text") == "模型配置"
         assert app.provider_var.get() == "OpenAI 兼容服务"
@@ -777,5 +857,87 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         assert all(str(button.cget("state")) == "disabled" for button in app._action_buttons)
         app._set_actions_enabled(True)
         assert all(str(button.cget("state")) == "normal" for button in app._action_buttons)
+    finally:
+        root.destroy()
+
+
+def test_desktop_gui_legacy_config_prefills_onboarding(app_home: Path) -> None:
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except Exception as exc:  # noqa: BLE001 - 无显示环境跳过
+        pytest.skip(f"当前环境无法创建 Tk 窗口：{exc}")
+    root.withdraw()
+    from server.vault.desktop_ui import DesktopApp
+
+    def collect_texts(widget: tk.Widget) -> list[str]:
+        texts: list[str] = []
+        for child in widget.winfo_children():
+            try:
+                if "text" in child.keys():
+                    texts.append(str(child.cget("text")))
+            except tk.TclError:
+                pass
+            texts.extend(collect_texts(child))
+        return texts
+
+    def find_button(widget: tk.Widget, label: str) -> Any:
+        for child in widget.winfo_children():
+            try:
+                if child.winfo_class() == "TButton" and str(child.cget("text")) == label:
+                    return child
+            except tk.TclError:
+                pass
+            found = find_button(child, label)
+            if found is not None:
+                return found
+        return None
+
+    try:
+        path = desktop.config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "mode: client\n"
+            "account: legacy-user\n"
+            "vault_url: git@gitee.com:minsame/th_-rep.git\n"
+            "local_root: C:/vault-legacy\n",
+            encoding="utf-8",
+        )
+        legacy = desktop.load_config()
+        assert legacy is not None and legacy.onboarding_completed is False
+
+        app = DesktopApp(root, config=legacy)
+        legacy_texts = collect_texts(app._container)
+        assert "首次使用引导 · 第 1 步，共 4 步" in legacy_texts
+        assert app.wizard_mode_var.get() == "client"
+        assert app.wizard_account_var.get() == "legacy-user"
+        find_button(app._container, "下一步").invoke()
+        assert "首次使用引导 · 第 2 步，共 4 步" in collect_texts(app._container)
+        assert app.wizard_url_var.get() == "git@gitee.com:minsame/th_-rep.git"
+        assert app.wizard_local_root_var.get() == "C:/vault-legacy"
+
+        legacy.onboarding_completed = True
+        saved = desktop.save_config(legacy)
+        top = tk.Toplevel(root)
+        top.withdraw()
+        try:
+            app2 = DesktopApp(top, config=saved)
+            texts2 = collect_texts(app2._container)
+            assert "个人金库 · 客户端模式" in texts2
+            assert "选择使用方式" not in texts2
+        finally:
+            top.destroy()
+
+        desktop.config_path().unlink()
+        fresh = tk.Toplevel(root)
+        fresh.withdraw()
+        try:
+            app3 = DesktopApp(fresh, config=None)
+            find_button(app3._container, "稍后设置").invoke()
+            assert "个人金库 · 客户端模式" in collect_texts(app3._container)
+            skipped = desktop.load_config()
+            assert skipped is not None and skipped.onboarding_completed is False
+        finally:
+            fresh.destroy()
     finally:
         root.destroy()

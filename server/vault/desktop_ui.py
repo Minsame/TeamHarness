@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import queue
 import threading
@@ -60,84 +61,327 @@ class DesktopApp:
         self._action_buttons: list[ttk.Button] = []
         self._container = ttk.Frame(self.root, padding=12)
         self._container.pack(fill="both", expand=True)
-        if config is None:
-            self._show_mode_chooser()
+        self._main_config = copy.deepcopy(config) if config is not None else None
+        self._wizard_from_main = False
+        self._wizard_step = 1
+        self._wizard_busy = False
+        if config is None or not config.onboarding_completed:
+            self._prepare_wizard_state()
+            self._show_onboarding()
         else:
             self._show_main()
 
     def _clear(self) -> None:
         self._action_buttons = []
+        if hasattr(self, "result_box"):
+            del self.result_box
         for child in self._container.winfo_children():
             child.destroy()
 
     # ------------------------------------------------------------------
-    # 首次启动 / 切换模式
+    # 首次启动引导
     # ------------------------------------------------------------------
-    def _show_mode_chooser(self) -> None:
-        self._clear()
-        frame = ttk.Frame(self._container)
-        frame.pack(expand=True)
-        ttk.Label(frame, text="选择使用方式", font=("", 16, "bold")).pack(pady=(0, 6))
-        ttk.Label(
-            frame,
-            text="先选择这台电脑在金库里承担的角色，后续可以随时返回修改。",
-            foreground="#5f6368",
-        ).pack(pady=(0, 18))
-        self.mode_var = tk.StringVar(value=self.mode or desktop.MODE_CLIENT)
+    def _prepare_wizard_state(self) -> None:
+        base = copy.deepcopy(self.config)
+        if base is None:
+            base = desktop.DesktopConfig(mode=desktop.MODE_CLIENT)
+        if base.mode not in desktop.MODES:
+            base.mode = desktop.MODE_CLIENT
+        if not base.account.strip():
+            base.account = desktop.default_account()
+        self._wizard_base = base
+        self._wizard_bootstrapped = False
+        self._wizard_status_text = ""
+        self.wizard_mode_var = tk.StringVar(value=base.mode)
+        self.wizard_account_var = tk.StringVar(value=base.account)
+        self.wizard_url_var = tk.StringVar(value=base.vault_url)
+        self.wizard_local_root_var = tk.StringVar(value=base.local_root)
+        self.wizard_status_var = tk.StringVar(value="")
 
-        client_frame = ttk.LabelFrame(frame, text="本机使用")
+    def _show_onboarding(self) -> None:
+        self._clear()
+        top = ttk.Frame(self._container)
+        top.pack(fill="x", pady=(0, 4))
+        ttk.Label(
+            top,
+            text=f"首次使用引导 · 第 {self._wizard_step} 步，共 4 步",
+            font=("", 12, "bold"),
+        ).pack(side="left")
+        help_label = tk.Label(top, text="?", foreground="#1f5fbf", cursor="question_arrow")
+        help_label.pack(side="right")
+        _Tooltip(
+            help_label,
+            "客户端：同步规则与经验并物化到本机编码工具；服务端：常开，夜间提炼规则、"
+            "合并经验并在配置模型后回推。SSH 仓库会自动准备本机公钥，需复制到代码托管平台账号；"
+            "初始化失败可以先跳过，到主界面再处理。",
+        )
+        if self._wizard_from_main:
+            ttk.Button(top, text="返回主界面", command=self._wizard_cancel).pack(
+                side="right", padx=(0, 8)
+            )
+        body = ttk.Frame(self._container, padding=(4, 8))
+        body.pack(fill="both", expand=True)
+        builders = {
+            1: self._wizard_step_mode,
+            2: self._wizard_step_config,
+            3: self._wizard_step_init,
+            4: self._wizard_step_done,
+        }
+        builders[self._wizard_step](body)
+
+    def _wizard_step_mode(self, body: ttk.Frame) -> None:
+        ttk.Label(body, text="选择使用方式", font=("", 16, "bold")).pack(anchor="w", pady=(0, 12))
+        client_frame = ttk.LabelFrame(body, text="本机使用（客户端）")
         client_frame.pack(fill="x", pady=6)
         ttk.Radiobutton(
             client_frame,
             text="我在自己电脑上使用",
             value=desktop.MODE_CLIENT,
-            variable=self.mode_var,
-        ).pack(anchor="w", padx=12, pady=(10, 0))
-        ttk.Label(
-            client_frame,
-            text="只把规则、经验和技能物化到本机编码工具；不配置模型，也不执行夜间整理。",
-            foreground="#5f6368",
-            wraplength=620,
-        ).pack(anchor="w", padx=32, pady=(2, 10))
-
-        server_frame = ttk.LabelFrame(frame, text="常开整理")
+            variable=self.wizard_mode_var,
+        ).pack(anchor="w", padx=12, pady=10)
+        server_frame = ttk.LabelFrame(body, text="常开整理（服务端）")
         server_frame.pack(fill="x", pady=6)
         ttk.Radiobutton(
             server_frame,
             text="这台机器常开，负责夜间整理",
             value=desktop.MODE_SERVER,
-            variable=self.mode_var,
-        ).pack(anchor="w", padx=12, pady=(10, 0))
+            variable=self.wizard_mode_var,
+        ).pack(anchor="w", padx=12, pady=10)
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(18, 0))
+        ttk.Button(buttons, text="稍后设置", command=self._wizard_skip).pack(side="left")
+        ttk.Button(buttons, text="下一步", command=self._wizard_mode_next).pack(side="right")
+
+    def _wizard_field(self, parent: ttk.Frame, row: int, label: str, var: tk.StringVar) -> None:
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Entry(parent, textvariable=var, width=64).grid(
+            row=row, column=1, sticky="ew", pady=6, padx=(10, 0)
+        )
+
+    def _wizard_step_config(self, body: ttk.Frame) -> None:
+        ttk.Label(body, text="配置金库", font=("", 16, "bold")).pack(anchor="w", pady=(0, 12))
+        form = ttk.Frame(body)
+        form.pack(fill="x")
+        form.columnconfigure(1, weight=1)
+        self._wizard_field(form, 0, "本机档案名", self.wizard_account_var)
+        self._wizard_field(form, 1, "Git 仓库地址", self.wizard_url_var)
+        self._wizard_field(form, 2, "本机保存位置", self.wizard_local_root_var)
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(18, 0))
+        ttk.Button(buttons, text="上一步", command=self._wizard_prev).pack(side="left")
+        ttk.Button(buttons, text="SSH 公钥", command=self._wizard_show_ssh_key).pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Button(buttons, text="下一步", command=self._wizard_config_next).pack(side="right")
+
+    def _wizard_step_init(self, body: ttk.Frame) -> None:
+        ttk.Label(body, text="初始化金库", font=("", 16, "bold")).pack(anchor="w", pady=(0, 12))
+        target = self.wizard_url_var.get().strip() or "仅本机（未填写远端仓库）"
+        ttk.Label(body, text=f"仓库：{target}", wraplength=760, justify="left").pack(anchor="w")
+        self.wizard_status_var.set(self._wizard_status_text)
         ttk.Label(
-            server_frame,
-            text="负责夜间提炼、合并规则和个人画像，并在配置模型接口后回推结果。",
+            body,
+            textvariable=self.wizard_status_var,
+            wraplength=760,
+            justify="left",
+            foreground="#1f5fbf" if self._wizard_bootstrapped else "#374151",
+        ).pack(anchor="w", pady=(12, 0))
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(18, 0))
+        ttk.Button(buttons, text="上一步", command=self._wizard_prev).pack(side="left")
+        if self._wizard_bootstrapped:
+            ttk.Button(buttons, text="下一步", command=self._wizard_step_next).pack(side="right")
+        else:
+            ttk.Button(buttons, text="开始初始化", command=self._wizard_bootstrap).pack(side="right")
+            ttk.Button(buttons, text="跳过，稍后处理", command=self._wizard_skip_bootstrap).pack(
+                side="right", padx=(0, 8)
+            )
+        account = self.wizard_account_var.get().strip() or desktop.default_account()
+        local_root = self.wizard_local_root_var.get().strip() or desktop.default_local_root(account)
+        ttk.Label(
+            body,
+            text=f"初始化目标：{local_root}",
             foreground="#5f6368",
-            wraplength=620,
-        ).pack(anchor="w", padx=32, pady=(2, 10))
+            wraplength=760,
+            justify="left",
+        ).pack(anchor="w", pady=(12, 0))
 
-        ttk.Button(frame, text="继续", command=self._choose_mode).pack(pady=(22, 0))
+    def _wizard_step_done(self, body: ttk.Frame) -> None:
+        ttk.Label(body, text="完成引导", font=("", 16, "bold")).pack(anchor="w", pady=(0, 12))
+        cfg = self.config or self._wizard_base
+        rows = (
+            ("使用方式", desktop.MODE_LABELS.get(cfg.mode, cfg.mode)),
+            ("本机档案名", cfg.account),
+            ("Git 仓库地址", cfg.vault_url or "仅本机"),
+            ("本机保存位置", cfg.local_root or desktop.default_local_root(cfg.account)),
+            ("初始化", "已完成" if self._wizard_bootstrapped else "稍后处理"),
+        )
+        summary = ttk.Frame(body)
+        summary.pack(fill="x")
+        for row, (label, value) in enumerate(rows):
+            ttk.Label(summary, text=label, width=12).grid(row=row, column=0, sticky="w", pady=4)
+            ttk.Label(summary, text=value, wraplength=620, justify="left").grid(
+                row=row, column=1, sticky="w", pady=4
+            )
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(18, 0))
+        ttk.Button(buttons, text="上一步", command=self._wizard_prev).pack(side="left")
+        ttk.Button(buttons, text="完成并进入主界面", command=self._wizard_finish).pack(side="right")
 
-    def _choose_mode(self) -> None:
-        mode = self.mode_var.get()
-        if mode not in desktop.MODES:
+    def _wizard_prev(self) -> None:
+        if self._wizard_busy:
+            messagebox.showinfo("请稍候", "初始化正在执行，请等待完成")
             return
-        base = self.config or desktop.DesktopConfig()
-        base.mode = mode
-        if not base.account.strip():
-            base.account = desktop.default_account()
-        if mode == desktop.MODE_SERVER:
-            if not base.nightly_at:
-                base.nightly_at = service.DEFAULT_NIGHTLY_AT
-            if not base.env_file:
-                base.env_file = str(desktop.default_env_file())
-        self.config = base
-        self.mode = mode
-        self._show_main()
+        if self._wizard_step > 1:
+            self._wizard_step -= 1
+            self._show_onboarding()
 
-    def _back_to_modes(self) -> None:
-        self._collect_config(silent=True)
-        self.mode = ""
-        self._show_mode_chooser()
+    def _wizard_step_next(self) -> None:
+        if self._wizard_step < 4:
+            self._wizard_step += 1
+            self._show_onboarding()
+
+    def _wizard_mode_next(self) -> None:
+        if self.wizard_mode_var.get() not in desktop.MODES:
+            messagebox.showerror("配置错误", "请选择使用方式")
+            return
+        self._wizard_step = 2
+        self._show_onboarding()
+
+    def _wizard_config_next(self) -> None:
+        try:
+            cfg = self._wizard_build_config(completed=False)
+            if not self._wizard_from_main:
+                cfg = desktop.save_config(cfg)
+        except desktop.DesktopError as exc:
+            messagebox.showerror("配置错误", str(exc))
+            return
+        self.config = cfg
+        self.mode = cfg.mode
+        if not self._ensure_ssh_for_url(cfg.vault_url, show_existing=False):
+            return
+        self._wizard_bootstrapped = False
+        self._wizard_step = 3
+        self._show_onboarding()
+
+    def _wizard_build_config(self, *, completed: bool) -> desktop.DesktopConfig:
+        mode = self.wizard_mode_var.get()
+        if mode not in desktop.MODES:
+            raise desktop.DesktopError("请选择使用方式")
+        cfg = copy.deepcopy(self._wizard_base)
+        cfg.mode = mode
+        cfg.account = self.wizard_account_var.get().strip()
+        if not cfg.account:
+            raise desktop.DesktopError("本机档案名不能为空")
+        cfg.vault_url = self.wizard_url_var.get().strip()
+        cfg.local_root = self.wizard_local_root_var.get().strip()
+        if mode == desktop.MODE_SERVER:
+            if not cfg.nightly_at:
+                cfg.nightly_at = service.DEFAULT_NIGHTLY_AT
+            if not cfg.env_file:
+                cfg.env_file = str(desktop.default_env_file())
+        cfg.onboarding_completed = completed
+        return cfg
+
+    def _wizard_show_ssh_key(self) -> None:
+        info = desktop.ensure_ssh_key()
+        if not info.get("ok"):
+            messagebox.showerror("SSH 密钥不可用", str(info.get("message") or "SSH 密钥不可用"))
+            return
+        self._show_ssh_key_dialog(info, self.wizard_url_var.get().strip())
+
+    def _wizard_bootstrap(self) -> None:
+        if self._wizard_busy:
+            return
+        try:
+            cfg = self._wizard_build_config(completed=False)
+        except desktop.DesktopError as exc:
+            self._wizard_status_text = f"配置错误：{exc}"
+            self._show_onboarding()
+            return
+        self.config = cfg
+        self.mode = cfg.mode
+        self._wizard_busy = True
+        self._wizard_status_text = "正在初始化…"
+        self._wizard_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._show_onboarding()
+        threading.Thread(
+            target=self._wizard_bootstrap_worker, args=(cfg,), daemon=True
+        ).start()
+        self.root.after(100, self._poll_wizard_bootstrap)
+
+    def _wizard_bootstrap_worker(self, cfg: desktop.DesktopConfig) -> None:
+        try:
+            self._wizard_queue.put(("ok", desktop.bootstrap_from_config(cfg)))
+        except Exception as exc:  # noqa: BLE001 - 引导界面需要展示失败原因
+            detail = str(exc).strip() or type(exc).__name__
+            if not isinstance(exc, desktop.DesktopError):
+                detail = f"{type(exc).__name__}: {detail}"
+            self._wizard_queue.put(("err", detail))
+
+    def _poll_wizard_bootstrap(self) -> None:
+        try:
+            kind, payload = self._wizard_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._poll_wizard_bootstrap)
+            return
+        self._wizard_busy = False
+        if kind == "err":
+            self._wizard_status_text = f"初始化失败：{payload}（可重试，或先跳过稍后处理）"
+        else:
+            ok, summary = desktop.summarize_result(payload)
+            self._wizard_bootstrapped = ok
+            self._wizard_status_text = (
+                f"初始化成功：{summary}"
+                if ok
+                else f"初始化失败：{summary}（可重试，或先跳过稍后处理）"
+            )
+        if self._wizard_step == 3:
+            self._show_onboarding()
+
+    def _wizard_skip_bootstrap(self) -> None:
+        if self._wizard_busy:
+            messagebox.showinfo("请稍候", "初始化正在执行，请等待完成")
+            return
+        self._wizard_step = 4
+        self._show_onboarding()
+
+    def _wizard_finish(self) -> None:
+        try:
+            cfg = self._wizard_build_config(completed=True)
+            cfg = desktop.save_config(cfg)
+        except desktop.DesktopError as exc:
+            messagebox.showerror("配置错误", str(exc))
+            return
+        self.config = cfg
+        self.mode = cfg.mode
+        self._main_config = copy.deepcopy(cfg)
+        self._wizard_from_main = False
+        self._show_main()
+        self._append_result("首次引导已完成")
+
+    def _wizard_skip(self) -> None:
+        if self._wizard_from_main:
+            self._wizard_cancel()
+            return
+        try:
+            cfg = desktop.save_config(self._wizard_build_config(completed=False))
+        except desktop.DesktopError as exc:
+            messagebox.showerror("配置错误", str(exc))
+            return
+        self.config = cfg
+        self.mode = cfg.mode
+        self._show_main()
+        self._append_result("已跳过首次引导，可随时点击顶部“使用引导”重新打开")
+
+    def _wizard_cancel(self) -> None:
+        if self._wizard_busy:
+            messagebox.showinfo("请稍候", "初始化正在执行，请等待完成")
+            return
+        self.config = copy.deepcopy(self._main_config)
+        self.mode = self.config.mode if self.config else ""
+        self._wizard_from_main = False
+        self._show_main()
 
     # ------------------------------------------------------------------
     # 主界面
@@ -154,7 +398,7 @@ class DesktopApp:
             text=f"个人金库 · {desktop.MODE_LABELS.get(cfg.mode, '')}模式",
             font=("", 14, "bold"),
         ).pack(side="left")
-        ttk.Button(top, text="返回模式选择", command=self._back_to_modes).pack(side="right")
+        ttk.Button(top, text="使用引导", command=self._open_onboarding_from_main).pack(side="right")
         help_label = tk.Label(top, text="?", foreground="#1f5fbf", cursor="question_arrow")
         help_label.pack(side="right", padx=8)
         _Tooltip(
@@ -177,6 +421,13 @@ class DesktopApp:
         self.result_box.pack(fill="x", pady=(8, 0))
         self.result_box.insert("1.0", "就绪")
         self.result_box.configure(state="disabled")
+
+    def _open_onboarding_from_main(self) -> None:
+        self._main_config = copy.deepcopy(self.config)
+        self._wizard_from_main = True
+        self._wizard_step = 1
+        self._prepare_wizard_state()
+        self._show_onboarding()
 
     def _add_tab(self, title: str) -> ttk.Frame:
         frame = ttk.Frame(self.notebook, padding=12)

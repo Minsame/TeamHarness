@@ -407,6 +407,7 @@ class DesktopConfig:
     nightly_at: str = service.DEFAULT_NIGHTLY_AT
     env_file: str = ""
     softwares: list[str] = field(default_factory=list)
+    onboarding_completed: bool = False
     updated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -418,6 +419,7 @@ class DesktopConfig:
             "remote": self.remote,
             "sync_enabled": self.sync_enabled,
             "softwares": list(self.softwares),
+            "onboarding_completed": self.onboarding_completed,
         }
         if self.mode == MODE_SERVER:
             data["nightly_enabled"] = self.nightly_enabled
@@ -448,6 +450,7 @@ def _normalize_config(config: DesktopConfig) -> DesktopConfig:
         nightly_at=str(config.nightly_at or service.DEFAULT_NIGHTLY_AT).strip(),
         env_file=str(config.env_file or "").strip(),
         softwares=softwares,
+        onboarding_completed=bool(config.onboarding_completed),
         updated_at=str(config.updated_at or ""),
     )
     if normalized.mode == MODE_CLIENT:
@@ -491,6 +494,7 @@ def load_config() -> DesktopConfig | None:
                 nightly_at=str(raw.get("nightly_at") or service.DEFAULT_NIGHTLY_AT),
                 env_file=str(raw.get("env_file") or ""),
                 softwares=list(raw.get("softwares") or []),
+                onboarding_completed=bool(raw.get("onboarding_completed", False)),
                 updated_at=str(raw.get("updated_at") or ""),
             )
         )
