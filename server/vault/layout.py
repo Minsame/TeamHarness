@@ -58,6 +58,9 @@ CURATION_SKILL_RELPATH = "harness/skills/rule-curation.md"
 # 个人本体层架构 Skill：说明 MEMORY.md 与 harness/memory 的结构、分类和维护规则
 ONTOLOGY_SKILL_RELPATH = "harness/skills/personal-ontology.md"
 
+# 日常记录总入口 Skill：判断该记成哪类资产，以及各自的写入/同步方式
+RECORDING_SKILL_RELPATH = "harness/skills/vault-recording.md"
+
 # 环节配置：默认全走内置实现，可把某个环节整体替换成自定义函数
 DEFAULT_PIPELINE_CONFIG = """# TeamHarness 环节配置：每个环节默认走内置实现（builtin）
 # 要把某个环节整体替换掉，把 handler 改成 "包.模块:函数"；options 会原样传给该实现
@@ -274,6 +277,63 @@ description: 个人本体层架构与维护规则：说明 MEMORY.md、harness/m
 - 具体个人内容写入 `MEMORY.md` 或 `harness/memory/`，不要写进本架构文档。
 """
 
+RECORDING_SKILL_TEMPLATE = """---
+name: vault-recording
+description: 个人金库日常记录总入口：判断经验、偏好、本体、技能、工具、提示词该记到哪，怎么查重、写入、同步和验证。
+---
+
+# 个人金库日常记录指引
+
+日常对话中发现值得长期保留的内容时，先用本 Skill 判断资产类型，再按对应路径记录。不要把所有东西都写成规则，也不要把长期资产只留在对话里。
+
+## 什么时候值得记录
+
+出现以下信号才落长期资产：
+
+1. 用户明确纠正做法，或说“以后都这样 / 不要再这样”。
+2. 同一做法被重复验证有效，或反复踩同一个坑。
+3. 用户透露稳定的偏好、背景、常用语或描述对象。
+4. 跑通一个可复用的流程、脚本或提示词，下次遇到同类任务可以直接复用。
+5. 发现现有规则 / 技能 / 本体内容有误、冲突或过期，需要修订或标记失效。
+
+一次性需求、临时上下文、未验证的猜测、密钥和个人敏感原文不要写入金库；不确定是否稳定的信息先写短期观察。
+
+## 先选类型，再写入
+
+| 情况 | 类型 | 写到哪里 | 当前入口 |
+|---|---|---|---|
+| 跨项目可复用的方法约束 / 禁令 | 规则 rule | `harness/rules/Rxxx.md`（全局）或 `projects/<项目>/rules/` | MCP `rule_submit` / `asset_add`；CLI `harness rule submit` / `harness asset add rule` |
+| 具体踩坑，有明确触发条件 | 踩坑 gotcha + 场景 scenario | `projects/<项目>/gotchas/Gxxx.md` + `projects/<项目>/scenarios/Sxxxx.md` | 先建场景，再 `rule_submit kind=gotcha` / `asset_add kind=gotcha` |
+| 可独立回测的行为场景 | 场景 scenario | `projects/<项目>/scenarios/Sxxxx.md` | `asset_add kind=scenario` / `harness asset add scenario` |
+| 稳定的偏好、个人信息、近期关注、常用语、描述对象 | 个人档案 memory（个人本体内容） | `harness/memory/Mxxx.md` | `asset_add kind=memory` / `harness asset add memory` / `harness memory add` |
+| 跨设备常驻的本体背景摘要（身份、长期技术栈与偏好、当前主线） | 本体背景 | `MEMORY.md` | 人工维护（可手动更新并同步，服务端不改写） |
+| 可复用的操作流程 / 技能包 | 技能 skill | `harness/skills/<name>/SKILL.md`（可带 `references/`、`scripts/`、`assets/`） | 当前无专用写入 MCP/CLI，按目录规范手工创建/修改后随 vault 同步 |
+| 可调用脚本及其说明 | 工具 tool | `harness/tools/` | 当前无专用写入 MCP/CLI，手工放入并随 vault 同步 |
+| 提炼后的通用提示词 | 提示词 prompt | `harness/prompts/` | 当前无专用写入 MCP/CLI，手工放入并随 vault 同步 |
+| 本体层的结构、分类、读取与演化规则 | 本体架构 | `harness/skills/personal-ontology.md` | 属于架构资源，修改前确认与金库代码能力一致；不要往里写个人具体事实 |
+
+细分规则：
+
+- **规则 / 踩坑 / 场景**：按 `harness/skills/rule-curation.md` 的查重、升维、同轮自检和行为对照流程操作；踩坑必须附可回测场景，不能只写一段报错原文。
+- **个人本体内容**：按 `harness/skills/personal-ontology.md` 区分 `preference / profile / context / term / entity`；稳定内容进 `harness/memory/`，常驻摘要进 `MEMORY.md`，不确定的先用 `memory_remember` 写短期观察（只进本机侧车，不进 Git）。
+- **技能包**：新建或修改 `harness/skills/<name>/SKILL.md` 时保留 YAML frontmatter（`name`、`description` 写清触发条件），相对引用同目录的 `references/`、`scripts/`、`assets/`；不要修改各编码软件记忆目录里的物化副本。名称保持业务含义，不加具体软件名后缀。
+- **工具 / 提示词**：正文写清用途、输入输出和验证方式；脚本放对应目录并确保只依赖可公开内容，不放个人密钥。
+
+## 写入前检查
+
+1. **先查重**：用 `memory_search`（MCP）或 `harness memory search` 查同义条目；已有内容时补证据、加 `related` 或 `supersedes`，不要重复造条目。
+2. **先记证据**：给出 `evidence` 时同时写 `evidence_notes`（简短摘要），避免换机或观察过期后证据悬空；不写聊天原文、密钥和内网敏感信息。
+3. **优先用工具**：规则 / 踩坑 / 场景 / 个人档案通过 `asset_add` 或 CLI 写入，由工具分配 ID、校验 frontmatter、去重并刷新图谱；技能 / 工具 / 提示词目前按目录规范手工写入。
+4. **状态与替代**：候选内容走 `status: candidate`；替代旧内容用 `supersedes` 并在正文写清新口径，不静默删除旧条目。
+5. **提交与同步**：写入后按仓库流程 `harness sync`；客户端只推请求分支 `requests/<device_id>`，不要直接推或合并 `main`，由服务端夜间审查合并并记录来源。
+
+## 用完之后的维护
+
+- 遵循规则后记录效果：`rule_feedback` / `harness rule feedback <ID> <event>`（成功、失败、误导、漏触发等），并附一句简短备注。
+- 定期跑 `rule_audit` / `harness audit` 查看孤岛、冲突、过时和缺场景条目；审计只给建议，不自动删除。
+- 更新技能或本体架构时，同步更新对应的 `SKILL.md` / 架构说明与验证方式，保持文档和可执行流程一致。
+"""
+
 DEFAULT_GITATTRIBUTES = """# 全仓库统一 LF，防止 Windows 机器的 CRLF 把每一行都变成变更
 * text=auto eol=lf
 
@@ -396,6 +456,7 @@ def ensure_layout(root: Path | str, *, account: str) -> LayoutResult:
     _write_if_missing(base / HARNESS_README_PATH, HARNESS_README, result=result)
     _write_if_missing(base / CURATION_SKILL_RELPATH, CURATION_SKILL_TEMPLATE, result=result)
     _write_if_missing(base / ONTOLOGY_SKILL_RELPATH, ONTOLOGY_SKILL_TEMPLATE, result=result)
+    _write_if_missing(base / RECORDING_SKILL_RELPATH, RECORDING_SKILL_TEMPLATE, result=result)
     _write_if_missing(base / GITATTRIBUTES_FILENAME, DEFAULT_GITATTRIBUTES, result=result)
     _write_if_missing(base / GITIGNORE_FILENAME, DEFAULT_GITIGNORE, result=result)
     _write_if_missing(
