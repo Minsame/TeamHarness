@@ -531,6 +531,8 @@ def _rank_rules(
     assets = scan_local(root)
     today = date.today().isoformat()
     candidates: list[_Candidate] = []
+    device_checked = False
+    device_id = ""
     for key, asset in assets.items():
         if kinds is not None and asset.kind not in kinds:
             continue
@@ -540,7 +542,19 @@ def _rank_rules(
         fields = meta_fields(text)
         if not _is_current_asset(fields, today):
             continue
-        _meta, body = split_frontmatter(text)
+        raw_meta, body = split_frontmatter(text)
+        if fields["status"] == "candidate":
+            origin = str(raw_meta.get("origin_device") or "").strip()
+            if origin:
+                if not device_checked:
+                    from server.vault import rule_events
+
+                    device_id = rule_events.read_device_id_for_vault(root)
+                    device_checked = True
+                if not rule_events.candidate_visible_locally(
+                    "candidate", origin, device_id=device_id
+                ):
+                    continue
         title = fields["title"] or asset.asset_id
         candidates.append(
             _Candidate(

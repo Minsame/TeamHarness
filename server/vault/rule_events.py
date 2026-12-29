@@ -109,12 +109,8 @@ def _device_id_from_profile(root: Path) -> str:
     return ""
 
 
-def device_id_for_vault(root: Path | str) -> str:
-    """解析本机写同步事件用的设备 ID。
-
-    优先使用匹配当前 vault 的账号 profile.device_id（跨机稳定、与同步日志一致）；
-    直接指定临时 / 未登录目录时，在 `.harness-cache/device_id` 里生成并复用本机 ID。
-    """
+def read_device_id_for_vault(root: Path | str) -> str:
+    """只读解析本机设备 ID：不走文件创建，读路径不产生副作用。"""
     base = Path(root)
     profile_id = _device_id_from_profile(base)
     if profile_id and _DEVICE_ID_RE.match(profile_id):
@@ -127,11 +123,35 @@ def device_id_for_vault(root: Path | str) -> str:
             saved = ""
         if saved and _DEVICE_ID_RE.match(saved):
             return saved
+    return ""
+
+
+def device_id_for_vault(root: Path | str) -> str:
+    """解析本机写同步事件用的设备 ID。
+
+    优先使用匹配当前 vault 的账号 profile.device_id（跨机稳定、与同步日志一致）；
+    直接指定临时 / 未登录目录时，在 `.harness-cache/device_id` 里生成并复用本机 ID。
+    """
+    base = Path(root)
+    existing = read_device_id_for_vault(base)
+    if existing:
+        return existing
+    path = base / USAGE_DIR_RELPATH / "device_id"
     generated = "local-" + uuid.uuid4().hex[:10]
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(generated + "\n")
     return generated
+
+
+def candidate_visible_locally(status: str, origin_device: str, *, device_id: str) -> bool:
+    """候选资产可见性：本机提交的候选本机可见，跨端默认隐藏；旧的无来源候选保持可见。"""
+    if str(status or "").strip().lower() != "candidate":
+        return True
+    origin = str(origin_device or "").strip()
+    if not origin:
+        return True
+    return bool(device_id) and origin == device_id
 
 
 def _now_iso() -> str:
@@ -350,9 +370,11 @@ __all__ = [
     "RuleEventError",
     "SYNCED_USAGE_DIRNAME",
     "USAGE_DIR_RELPATH",
+    "candidate_visible_locally",
     "device_id_for_vault",
     "list_events",
     "local_log_path",
+    "read_device_id_for_vault",
     "record_event",
     "record_surfaced",
     "synced_log_path",

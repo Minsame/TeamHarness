@@ -52,6 +52,7 @@ harness status
 | `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --scope / --status confirmed\|inferred\|candidate\|deprecated / --confidence / --valid-from / --valid-to / --evidence / --evidence-notes / --supersedes / --json`；内容完全重复时不新建（已失效条目除外） |
 | `harness asset add <rule\|gotcha\|scenario\|memory> <正文>` | 模型通用写入入口：自动编号并刷新图谱；`--project` 写项目资产，踩坑必须带已存在的 `--scenario`；`--title / --category / --tags / --aliases / --related / --evidence / --evidence-notes / --status / --confidence / --valid-from / --valid-to / --json` |
 | `harness rule feedback <资产ID> <事件>` | 记录规则触发 / 生效 / 失败 / 误判 / 冲突 / 漏触发等事件：`--project / --task-id / --note / --source / --json`；本地明细含备注，跨设备汇总只同步脱敏摘要 |
+| `harness rule submit <正文>` | 开发端预升维提交候选：`--kind rule\|gotcha --project <项目> [--title] [--scope] [--scope-hypothesis] [--evidence-notes] [--trigger-context] [--expected-behavior] [--scenario] [--confidence] [--trigger-event] [--json]`；先过 `trigger` 环节，写入 `status=candidate`，默认仅本机可见，服务端夜间验收后自动晋级 / 收紧 / 驳回 |
 | `harness audit` | 规则库健康审计（只读，不改删）：孤岛、效果异常、漏触发、误导、冲突、踩坑缺场景、证据无摘要、重复标题、过期 / 待复核；`--kind / --status ok\|review\|orphan\|stale / --stale-days / --review-days / --orphan-days / --limit / --json` |
 | `harness memory list` | 列出个人档案（含状态 / 范围 / 标签 / 别名 / 关联），`--category` 过滤，`--json` 输出结构化结果 |
 | `harness memory search [查询]` | 混合检索当前有效资产（BM25 + 1~2 跳图谱扩展）：`--kind / --project / --entity / --scope / --as-of / --depth / --limit / --include-inactive / --json` |
@@ -110,7 +111,7 @@ harness graph status --json
 - **短期观察**：`memory remember` / MCP `memory_remember` 写入本机侧车，默认 TTL 14 天，分类沿用 `preference / profile / context / term / entity`；不进 Git、不跨设备同步，未整理的观察过期后不再进入整理批次。
 - **夜间整理**：`harness service run --mode nightly` 在拉取 → 夜间批 → `adopt` 之后执行 `consolidate_memories`：有模型时把 pending 观察按 schema 整理为创建 / 更新 / 替代 / 关系 / 丢弃；置信度 ≥ 0.75 才落盘为 `harness/memory/M0xx.md`（`status=inferred`），低置信、缺证据、schema 异常等进入 `needs_review` 并保留观察；无模型时只做确定性去重（无匹配观察保持 pending，不误标待确认）。冲突时旧条目标 `deprecated` + `valid_to` + `superseded_by`，新条目写 `supersedes`；推断关系边只写图谱，不改规则正文。整理报告落 `distilled/memory-consolidate/{last,pending}.json`（本机审计，不进 Git）。
 - **同步联动**：`sync` 成功后自动重建图谱，`nightly` 在整理后再重建并回推；`.harness-cache/` 与 `distilled/*/` 由 `.git/info/exclude` 本地排除，但 `distilled/manifest.json` 仍随同步下发（`distilled/` 整体在默认 `.gitignore` 中不入库）。
-- **MCP 工具**：`server/mcp_server` 现暴露 14 个工具：原有 `get_context` 与 5 个停用的团队工具，加上 5 个离线记忆工具 `memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`，以及 M11 新增的 `asset_add / rule_feedback / rule_audit`（均只读写本机 vault / 侧车，不访问网络）。`get_context` 与 `memory_search` 命中资产时会自动记录 `surfaced` 事件。
+- **MCP 工具**：`server/mcp_server` 现暴露 15 个工具：原有 `get_context` 与 5 个停用的团队工具，加上 5 个离线记忆工具 `memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`、M11 新增的 `asset_add / rule_feedback / rule_audit`，以及 M12 的 `rule_submit`（均只读写本机 vault / 侧车，不访问网络）。`get_context` 与 `memory_search` 命中资产时会自动记录 `surfaced` 事件。
 
 ### 规则触发 / 效果记录、审计与提炼 Skill（M11）
 
@@ -129,11 +130,21 @@ harness audit                       # 人读审计报告；--json 给结构化�
 - **事件模型（`rule_events.py`）**：事件类型 `surfaced / applied / success / failed / misleading / not_applicable / corrected / conflict / trigger_miss / scenario_pass / scenario_fail`。本机明细写 `.harness-cache/usage/events.jsonl`（可带对话备注与任务号）；跨设备汇总写 `usage/<device_id>.jsonl`（只含事件 ID、时间、资产、事件、项目、来源，不含原文 / 备注，随 `harness sync` 提交）。`context / inject`、CLI `memory search` 与 MCP `get_context / memory_search` 会自动记录 `surfaced`，其余事件由模型或人通过 `rule feedback` / `rule_feedback` 写入。
 - **只读审计（`rule_health.py`）**：按 `ok / review / orphan / stale` 分类给出复核、合并、归档建议，不自动修改或删除资产。覆盖结构孤岛、长期未使用、失败占比过高、漏触发、误导 / 纠正、冲突上报、踩坑缺场景关联、证据只有 ID 没有摘要、重复标题、过期 / 即将过期、复核过旧；已 `deprecated` 的条目跳过。事件里只写短 ID（如 `R001`）且带 `--project demo` 时，优先归到 `demo/R001`，不会误算到全局同名规则。
 - **证据摘要持久化**：frontmatter 新增 `evidence_notes`（与 `evidence` 对应），`memory remember` / `memory consolidate` 落盘个人档案时自动写入 `"<观察ID>: <观察摘要>"`，避免以后 `evidence` 只剩找不到的 ID。
-- **通用规则提炼 Skill**：`harness/skills/rule-curation.md`（模板内置于 `layout.py`，`ensure_layout` 首次创建、不覆盖用户修改，随 `materialize` 物化到各编码软件）说明何时提炼、如何选 kind / category、先查重、证据摘要、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本等约定，供没有专用开发插件的通用编码模型直接使用。
+- **通用规则提炼 Skill**：`harness/skills/rule-curation.md`（模板内置于 `layout.py`，`ensure_layout` 首次创建、不覆盖用户修改，随 `materialize` 物化到各编码软件）说明何时提炼、如何选 kind / category、先查重、证据摘要、开发端预升维提交（`rule_submit` / `harness rule submit`）、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本等约定，供没有专用开发插件的通用编码模型直接使用。
+
+### 资源全链路拆分与候选验收（M12）
+
+资源全链路拆成六个可独立替换的环节：触发 `trigger` → 记录 `record` → 同步 `sync` → 提炼 `distill` → 验收 `validate` → 使用 `use`。
+
+- **环节配置（`.teamharness/pipeline.yaml`）**：每个环节默认 `handler: builtin`，可改成 `包.模块:函数` 指向自定义实现（函数签名 `(ctx: StageContext, **kwargs)`），`options` 与调用方参数合并后放入 `ctx.options`；缺少文件时回退内置默认，未知环节 / 非法 handler / 模块无法导入会抛出带原因的错误。`trigger` 默认只对错误、失败、误导、用户纠正、漏触发等信号放行，成功事件直接跳过。
+- **提示词外置**：内置 `dev-pre-distill`、`rule-validate`、`behavior-judge` 三份提示词（`prompts.py`），默认稿打包兜底；在 vault 写 `.teamharness/prompts/<名称>.md`（frontmatter 带 `prompt_version`）即可覆盖，无需改代码，验收报告记录当次使用的版本。
+- **开发端预升维（`pre_distill.py`）**：`harness rule submit` / MCP `rule_submit` 把开发端带项目上下文的一次升维写成 `status=candidate` 的规则或踩坑，frontmatter 记录 `origin_device / pre_distill / scope_hypothesis / review_status=pending / distill_prompt_version`，踩坑可同时自动建场景并关联。候选默认只对提交设备可见：`resume / context / inject / materialize / memory_search` 会过滤其它设备的候选（旧的无 `origin_device` 候选保持兼容可见），避免未验收规则干扰别的设备。
+- **服务端验收（`validation.py`）**：夜间批在 `distill → adopt` 后自动验收候选。正文与已有有效条目完全重复的直接驳回；有模型时判定 `confirm / narrow / reject`，`narrow` 按 `suggested_scope` 收紧 `scope` 并保留候选待下一轮；只有高置信（≥ 0.75）且非高误导风险的 `confirm` 才跑行为对照测试——同一场景分别用不带规则 / 带规则回答，再由裁判模型判定 `helpful / neutral / misleading`；`misleading` 直接驳回，`neutral` 保持候选待复核；无模型时候选保持 `candidate` 并标 `review_status=unverified`。报告写到 `distilled/validation/<时间戳>.json`，结果摘要进入夜间结果 `detail.validation` 与消息。
+- **自动处置**：通过行为对照 → `confirmed`（`approved`）；收紧范围 → 候选保留（`scope_narrowed`）；越界或误导 → `deprecated`（`rejected` / `rejected_behavior`）；每轮最多 2 次验收，未定论保留候选（`needs_review`）。不做 DSH 专属适配，自定义编码端通过 Skill + Tool 接入同一套触发与提交入口。
 
 ### 后台同步服务（Windows）
 
-后台服务只操作 vault 这个 Git 仓库，不针对某个编码软件做适配；规则提炼、升维、去重都在服务端夜间批里做：
+后台服务只操作 vault 这个 Git 仓库，不针对某个编码软件做适配；开发端可先做一次贴合项目的预升维提交候选，服务端夜间批负责去重、验收、升维与回推：
 
 ```powershell
 harness service install --mode sync --account alice                       # 每次登录后 60 秒自动同步一次
@@ -145,7 +156,7 @@ harness service uninstall --mode sync                                     # 删�
 
 - 计划任务用与当前解释器同目录的 `pythonw.exe` 启动（不弹控制台窗口），也可用 `python -m server.vault.service run ...` 等价调用。
 - 结果写入 `%APPDATA%\harness\logs\service.log` 与 `%APPDATA%\harness\service\last-run.json`（`HARNESS_HOME` 可覆盖）。
-- `--mode sync`：本机提交 → 拉取裁决 → 推送 → 成功后重建本机记忆图谱；`--mode nightly`：拉取 → 夜间批 → 合入清单 → 整理短期观察为个人记忆 → 重建图谱 → 回推，`--env-file` 读入模型配置；整理失败会让本次结果 `ok=false` 并在消息与详情中说明原因，但已落盘变更仍会回推。
+- `--mode sync`：本机提交 → 拉取裁决 → 推送 → 成功后重建本机记忆图谱；`--mode nightly`：拉取 → 夜间批 → 合入清单 → 候选验收与自动处置 → 整理短期观察为个人记忆 → 重建图谱 → 回推，`--env-file` 读入模型配置；整理失败会让本次结果 `ok=false` 并在消息与详情中说明原因，但已落盘变更仍会回推。
 - 本地没有配置远端时不报错：同步任务如实记录原因，夜间批照常分析并跳过回推。
 
 ### 轻量 Windows 桌面程序（M11，客户端 / 服务端双模式）
@@ -186,7 +197,7 @@ harness migrate D:/old-teamharness --account alice
 
 1. **物化**：`harness bootstrap` / `harness materialize` 把 vault 的 `harness/` 写到 `coding_adapters` 探测到的记忆目录（规则为源，软件目录里的是副本，不反向修改）。
 2. **每轮注入（离线）**：`harness inject` 输出「本体背景 → 最近决策与未完成 TODO → 统一资产索引（个人档案与规则同级、按分类分组）」，默认 4000 字符预算；`harness inject --write` 原子写入 `<vault>/.harness-cache/injection.md`，供只支持文件注入的客户端读取。
-3. **MCP 工具**：`server/mcp_server` 暴露 11 个工具。`get_context` 与 5 个记忆工具（`memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`）只读 / 只写本机 vault 与 SQLite 侧车（不访问网络），`get_context` 返回本体背景、续接简报与统一资产索引（含 `index` 分组字段，保留 `rule_index` / `memory_index` 兼容字段）；记忆工具分别在需要时按主题检索、查实体关系网、查时间线、写短期观察、看个人画像。其余 5 个（`ask_peer` / `list_peers` / `share_asset` / `search_team_assets` / `resume_conversation`）属于已停用的团队链路，保留代码但服务端默认不再注册对应路由。DSH 接入配置见 `deploy/dsh-teamharness.cordis.yml`。
+3. **MCP 工具**：`server/mcp_server` 暴露 15 个工具（个人金库链路见上文 M11 / M12），其中 `asset_add / rule_feedback / rule_audit / rule_submit` 负责通用写入、效果反馈、审计与预升维提交。`get_context` 与 5 个记忆工具（`memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`）只读 / 只写本机 vault 与 SQLite 侧车（不访问网络），`get_context` 返回本体背景、续接简报与统一资产索引（含 `index` 分组字段，保留 `rule_index` / `memory_index` 兼容字段）；记忆工具分别在需要时按主题检索、查实体关系网、查时间线、写短期观察、看个人画像。其余 5 个（`ask_peer` / `list_peers` / `share_asset` / `search_team_assets` / `resume_conversation`）属于已停用的团队链路，保留代码但服务端默认不再注册对应路由。DSH 接入配置见 `deploy/dsh-teamharness.cordis.yml`。
 
 ## 部署服务端（家里常开的机器）
 
@@ -249,7 +260,10 @@ harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/�
 ├── secret/                      # 显式密钥目录，永不进仓库
 ├── distilled/                   # 服务端分析产物与备份（默认 .gitignore 排除；manifest.json 可在未忽略的仓库同步下发）
 ├── .harness-cache/              # 本机派生缓存：injection.md、memory.sqlite3 图谱侧车（不入库）
-└── .teamharness/vault.yaml      # vault 版本与归属账号
+└── .teamharness/                # vault 配置
+    ├── vault.yaml               # vault 版本与归属账号
+    ├── pipeline.yaml            # 六个环节的 handler 与 options（可整环节替换）
+    └── prompts/                 # 可覆盖提示词：dev-pre-distill / rule-validate / behavior-judge
 ```
 
 ## 开发与测试
@@ -273,7 +287,7 @@ TeamHarness/
 │   │   ├── materialize.py  bootstrap.py  sync.py  manifest.py
 │   │   ├── nightly.py  resume.py  context.py  dossier.py  migrate.py
 │   │   ├── service.py  memory.py  memory_graph.py  memory_consolidate.py
-│   ├── mcp_server/              # MCP Server（11 工具：get_context + 5 记忆工具 + 5 旧团队工具）
+│   ├── mcp_server/              # MCP Server（15 工具：get_context + 5 记忆工具 + asset_add/rule_feedback/rule_audit/rule_submit + 5 旧团队工具）
 │   ├── binding/  assets/  governance/  recall/  distill_personal/
 │   ├── comm/  team/  async_comm/  transport/   # 旧团队链路（默认不注册路由）
 │   ├── coding_adapters/         # 本机编码软件探测与记忆目录路径

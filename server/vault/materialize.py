@@ -143,19 +143,43 @@ def detect_softwares(*, registry: Any | None = None) -> list[str]:
 def harness_files(root: Path | str) -> list[tuple[str, Path]]:
     """列出 vault 内全部待物化的 harness 文件。
 
+    候选资产（status: candidate 且带 origin_device）只在提交它的本机物化，
+    其它设备默认过滤，避免未经服务端验收的候选扩散到别处。
+
     Returns:
         [(分区名, 绝对路径)]，按分区、文件名排序，保证多次运行顺序稳定。
     """
+    from server.vault import rule_events
+    from server.vault.asset_meta import meta_fields, split_frontmatter
+
     base = Path(root)
     results: list[tuple[str, Path]] = []
+    device_id: str | None = None
     for section in HARNESS_SECTIONS:
         section_dir = base / "harness" / section
         # glob 前先 is_dir 短路，避免异常路径抛错
         if not section_dir.is_dir():
             continue
         for path in sorted(section_dir.glob("*.md")):
-            if path.is_file():
-                results.append((section, path))
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                text = ""
+            if text:
+                meta, _body = split_frontmatter(text)
+                fields = meta_fields(text)
+                if fields["status"] == "candidate" and meta.get("origin_device"):
+                    if device_id is None:
+                        device_id = rule_events.read_device_id_for_vault(base)
+                    if not rule_events.candidate_visible_locally(
+                        "candidate",
+                        str(meta.get("origin_device") or ""),
+                        device_id=device_id,
+                    ):
+                        continue
+            results.append((section, path))
     return results
 
 

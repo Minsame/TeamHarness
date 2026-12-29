@@ -1263,6 +1263,34 @@ def _passes_filters(
     return _active_node(node, as_of, include_inactive)
 
 
+def _candidate_visible(root: Path | str, *, status: str, origin_device: str) -> bool:
+    from server.vault import rule_events
+
+    return rule_events.candidate_visible_locally(
+        status,
+        origin_device,
+        device_id=rule_events.read_device_id_for_vault(root),
+    )
+
+
+def _node_visible_on_device(root: Path | str, node: dict[str, Any]) -> bool:
+    """候选节点按 origin_device 做跨端过滤；旧的无来源候选保持可见。"""
+    if str(node.get("status") or "") != "candidate":
+        return True
+    rel_path = str(node.get("rel_path") or "")
+    if not rel_path:
+        return True
+    try:
+        text = (Path(root) / rel_path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
+    raw_meta, _body = split_frontmatter(text)
+    origin = str(raw_meta.get("origin_device") or "").strip()
+    if not origin:
+        return True
+    return _candidate_visible(root, status="candidate", origin_device=origin)
+
+
 def _load_graph(
     conn: sqlite3.Connection,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
@@ -1375,6 +1403,10 @@ def _fallback_payloads(
         if scope:
             scopes = [item.casefold() for item in fields["scope"]]
             if scopes and scope.casefold() not in scopes:
+                continue
+        if status == "candidate":
+            origin = str(raw_meta.get("origin_device") or "").strip()
+            if origin and not _candidate_visible(root, status=status, origin_device=origin):
                 continue
         items.append(
             {
@@ -1585,13 +1617,14 @@ def search_memory(
             scope=scope,
             as_of=as_of,
             include_inactive=include_inactive,
-        ):
+        ) and _node_visible_on_device(base, node):
             pool[node_id] = node
 
     all_active_nodes = {
         node_id: node
         for node_id, node in nodes.items()
         if _active_node(node, as_of, include_inactive)
+        and _node_visible_on_device(base, node)
     }
 
     seed_weights: dict[str, float] = {}

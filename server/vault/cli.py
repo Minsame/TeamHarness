@@ -1175,6 +1175,60 @@ def _cmd_asset_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_rule_submit(args: argparse.Namespace) -> int:
+    """开发端预升维提交候选规则 / 踩坑。"""
+    from server.vault import pipeline
+
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    ctx = pipeline.StageContext(root=root, project=args.project)
+    try:
+        gate = pipeline.run_stage(root, "trigger", ctx=ctx, event=args.trigger_event)
+        if isinstance(gate, dict) and not gate.get("proceed", True):
+            if args.json:
+                print(
+                    json.dumps(
+                        {"ok": True, "skipped": True, "candidate": None, "gate": gate},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"未提交：{gate.get('reason') or '触发环节判定不提交'}")
+            return 0
+        result = pipeline.run_stage(
+            root,
+            "record",
+            ctx=ctx,
+            action="pre_distill",
+            kind=args.kind,
+            project=args.project,
+            body=args.body,
+            title=args.title,
+            scope=_split_csv(args.scope),
+            scope_hypothesis=args.scope_hypothesis,
+            evidence=_split_csv(args.evidence),
+            evidence_notes=_split_csv(args.evidence_notes),
+            trigger_context=args.trigger_context,
+            expected_behavior=args.expected_behavior,
+            scenario=args.scenario,
+            confidence=args.confidence,
+            source=args.source or "cli",
+        )
+    except Exception as exc:  # noqa: BLE001 - CLI 失败给出可读原因
+        print(str(exc), file=sys.stderr)
+        return 1
+    result["gate"] = gate
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(result.get("message") or "已提交候选")
+    for warning in (result.get("candidate") or {}).get("warnings") or []:
+        print(f"提示：{warning}", file=sys.stderr)
+    return 0
+
+
 def _cmd_rule_feedback(args: argparse.Namespace) -> int:
     """记录规则 / 档案的应用与效果反馈。"""
     root = _resolve_vault_root(args)
@@ -1632,8 +1686,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_asset_add.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_asset_add.set_defaults(func=_cmd_asset_add)
 
-    p_rule = sub.add_parser("rule", help="规则使用反馈")
+    p_rule = sub.add_parser("rule", help="规则使用反馈与开发端预升维提交")
     rule_sub = p_rule.add_subparsers(dest="rule_command", required=True)
+    p_rule_submit = rule_sub.add_parser("submit", help="开发端预升维提交候选规则 / 踩坑")
+    p_rule_submit.add_argument("body", help="开发端升维后的正文")
+    p_rule_submit.add_argument("--kind", choices=["rule", "gotcha"], default="rule", help="资产类型")
+    p_rule_submit.add_argument("--project", required=True, help="所属项目（必填）")
+    p_rule_submit.add_argument("--title", default="", help="标题（可选）")
+    p_rule_submit.add_argument("--scope", default="", help="scope 假设，逗号分隔")
+    p_rule_submit.add_argument("--scope-hypothesis", default="", help="为什么这样定 scope、何时扩大或收紧")
+    p_rule_submit.add_argument("--evidence", default="", help="证据来源 ID，逗号分隔")
+    p_rule_submit.add_argument("--evidence-notes", default="", help="证据摘要，逗号分隔")
+    p_rule_submit.add_argument("--trigger-context", default="", help="踩坑/场景触发上下文")
+    p_rule_submit.add_argument("--expected-behavior", default="", help="踩坑/场景期望行为")
+    p_rule_submit.add_argument("--scenario", default="", help="已有场景编号（如 S0001）")
+    p_rule_submit.add_argument("--confidence", type=float, default=None, help="置信度 0~1")
+    p_rule_submit.add_argument(
+        "--trigger-event", default="user_correction", help="触发信号（error/corrected/gotcha 等）"
+    )
+    p_rule_submit.add_argument("--source", default="cli", help="来源标记，缺省 cli")
+    p_rule_submit.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_rule_submit.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_rule_submit.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_rule_submit.set_defaults(func=_cmd_rule_submit)
     p_rule_fb = rule_sub.add_parser("feedback", help="记录规则 / 档案被应用、成功或失败等反馈")
     p_rule_fb.add_argument("asset_id", help="资产 ID（如 R001 或 demo/R001）")
     p_rule_fb.add_argument("event", choices=list(rule_events.FEEDBACK_EVENTS), help="反馈事件类型")

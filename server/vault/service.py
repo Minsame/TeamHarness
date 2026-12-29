@@ -225,7 +225,16 @@ def run_sync(
         return ServiceResult(ok=False, mode=MODE_SYNC, message=str(exc))
 
     try:
-        result = sync(root, remote=remote, branch=branch, push_enabled=push_enabled)
+        from server.vault.pipeline import StageContext, run_stage
+
+        result = run_stage(
+            root,
+            "sync",
+            ctx=StageContext(root=root),
+            remote=remote,
+            branch=branch,
+            push_enabled=push_enabled,
+        )
     except Exception as exc:  # noqa: BLE001 - 后台任务不能把 traceback 抛到无人看的地方
         return ServiceResult(
             ok=False,
@@ -275,8 +284,19 @@ def run_nightly(
         return ServiceResult(ok=False, mode=MODE_NIGHTLY, message=str(exc))
 
     detail: dict[str, Any] = {"root": str(root)}
+    from server.vault.pipeline import StageContext, run_stage
 
-    pre = sync(root, remote=remote)
+    stage_ctx = StageContext(root=root, llm=llm, now=now)
+
+    try:
+        pre = run_stage(root, "sync", ctx=stage_ctx, remote=remote)
+    except Exception as exc:  # noqa: BLE001 - 拉取异常转成可读失败结果
+        return ServiceResult(
+            ok=False,
+            mode=MODE_NIGHTLY,
+            message=f"拉取失败：{exc}",
+            detail=detail,
+        )
     detail["pull"] = pre.to_dict()
     if not pre.ok and not _is_no_remote(pre.message):
         return ServiceResult(
@@ -287,7 +307,7 @@ def run_nightly(
         )
 
     try:
-        batch = run_batch(root, llm=llm, force=force, write=True, now=now)
+        batch = run_stage(root, "distill", ctx=stage_ctx, force=force, write=True)
     except Exception as exc:  # noqa: BLE001
         return ServiceResult(
             ok=False,
@@ -315,6 +335,19 @@ def run_nightly(
         detail["adopt"] = adopted.to_dict()
 
     try:
+        validation = run_stage(root, "validate", ctx=stage_ctx, write=True)
+    except Exception as exc:  # noqa: BLE001 - 验收失败要可见，但不让 traceback 丢给后台
+        _append_log(f"[validation] failed {exc}")
+        validation = {
+            "ok": False,
+            "status": "error",
+            "reason": str(exc),
+            "stats": {},
+            "results": [],
+        }
+    detail["validation"] = validation
+
+    try:
         consolidation = consolidate_memories(root, llm=llm, write=True, now=now)
     except Exception as exc:  # noqa: BLE001 - 整理失败要可见，但不让 traceback 丢给后台
         _append_log(f"[memory_consolidate] failed {exc}")
@@ -322,7 +355,21 @@ def run_nightly(
     detail["memory_consolidation"] = consolidation
     detail["graph"] = _refresh_graph(root)
 
-    post = sync(root, remote=remote)
+    try:
+        post = run_stage(root, "sync", ctx=stage_ctx, remote=remote)
+    except Exception as exc:  # noqa: BLE001 - 回推异常按失败处理，但不丢已有结果
+        _append_log(f"[push] failed {exc}")
+
+        class _PushFailure:
+            ok = False
+
+            def __init__(self, message: str) -> None:
+                self.message = message
+
+            def to_dict(self) -> dict[str, Any]:
+                return {"ok": False, "message": self.message}
+
+        post = _PushFailure(str(exc))
     detail["push"] = post.to_dict()
     if post.ok:
         push_text = "回推成功"
@@ -334,7 +381,8 @@ def run_nightly(
 
     adopted_ok = adopted.ok if adopted is not None else True
     consolidation_ok = bool(consolidation.get("ok", True))
-    ok = adopted_ok and push_ok and consolidation_ok
+    validation_ok = bool(validation.get("ok", True))
+    ok = adopted_ok and push_ok and consolidation_ok and validation_ok
     if adopted is None:
         message = f"夜间批完成，无下发清单；{push_text}"
     else:
@@ -348,6 +396,16 @@ def run_nightly(
             f"更新 {len(consolidation.get('updated', []))}，"
             f"待确认 {len(consolidation.get('pending', []))}"
         )
+    val_stats = validation.get("stats") or {}
+    if int(val_stats.get("candidates_found") or 0) > 0:
+        message += (
+            f"；候选验收：确认 {val_stats.get('confirmed', 0)}，"
+            f"收紧 {val_stats.get('narrowed', 0)}，"
+            f"驳回 {val_stats.get('rejected', 0)}，"
+            f"保留 {int(val_stats.get('kept', 0)) + int(val_stats.get('skipped', 0))}"
+        )
+    if not validation_ok:
+        message += f"；候选验收失败：{validation.get('reason') or validation.get('error') or '未知原因'}"
     return ServiceResult(ok=ok, mode=MODE_NIGHTLY, message=message, detail=detail)
 
 

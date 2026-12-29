@@ -1,6 +1,6 @@
 """MCP 工具注册。
 
-14 个工具：
+15 个工具：
 - ask_peer：向 peer AI 提问（按 peer_id 或 tag 路由）
 - search_team_assets：搜索团队资产
 - list_peers：列出已知 peer
@@ -9,8 +9,9 @@
 - get_context：读取本机个人金库的上下文（离线，不访问网络）
 - memory_search / memory_entity / memory_timeline / memory_remember / memory_profile：
   本机记忆图谱的检索、关系网、时间线、短期观察写入与个人画像（离线，不访问网络）
-- asset_add / rule_feedback / rule_audit：
-  正式写入规则 / 踩坑 / 场景 / 个人档案、记录使用效果反馈、查看资产健康度审计
+- asset_add / rule_feedback / rule_audit / rule_submit：
+  正式写入规则 / 踩坑 / 场景 / 个人档案、记录使用效果反馈、查看资产健康度审计、
+  开发端预升维提交候选规则/踩坑（先贴合项目升维，服务端夜间验收后再晋级）
 
 前 5 个走 TransportBridge（团队链路，默认关闭）；本机 vault / 记忆图谱工具
 只读写本机侧车，不依赖 bridge，因此断网也能用。
@@ -261,6 +262,59 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "rule_submit",
+        "description": (
+            "开发端预升维提交：在开发过程中遇到错误、被用户纠正或踩坑时，"
+            "结合项目上下文先做一次贴合项目的升维，再作为候选资产（status=candidate）提交到个人金库。"
+            "必须写清升维后的正文、scope 假设（适用项目/模块/语言/场景）与证据摘要；"
+            "候选只在本机可见，同步后其它设备默认过滤，随后由服务端夜间验收判断泛化性与误导风险："
+            "通过晋级 confirmed、越界收紧 scope、驳回标 deprecated。"
+            "踩坑需带已有 scenario，或同时提供 trigger_context 与 expected_behavior 自动建场景。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["rule", "gotcha"], "default": "rule"},
+                "project": {"type": "string", "description": "所属项目（必填）"},
+                "body": {
+                    "type": "string",
+                    "description": "开发端升维后的正文：保留定位问题所需模块与约束，不写死具体路径/变量名",
+                },
+                "title": {"type": "string", "description": "标题（可选）"},
+                "scope": {
+                    "type": "string",
+                    "description": "scope 假设，逗号分隔（如 project:demo,python,api）",
+                },
+                "scope_hypothesis": {
+                    "type": "string",
+                    "description": "为什么这样定 scope、哪些条件下应扩大或收紧",
+                },
+                "evidence": {"type": "string", "description": "证据来源 ID，逗号分隔（可选）"},
+                "evidence_notes": {
+                    "type": "string",
+                    "description": "证据摘要，逗号分隔（写清复现现象/报错要点，不写对话原文和密钥）",
+                },
+                "trigger_context": {
+                    "type": "string",
+                    "description": "踩坑/场景触发上下文（gotcha 无 scenario 时必填）",
+                },
+                "expected_behavior": {
+                    "type": "string",
+                    "description": "踩坑/场景期望行为（gotcha 无 scenario 时必填）",
+                },
+                "scenario": {"type": "string", "description": "已有场景编号（如 S0001，可省略）"},
+                "confidence": {"type": "number", "description": "开发端对升维结论的置信度 0~1（可选）"},
+                "trigger_event": {
+                    "type": "string",
+                    "description": "触发信号：error / failed / misleading / corrected / trigger_miss / gotcha 等",
+                    "default": "user_correction",
+                },
+                "source": {"type": "string", "description": "来源标记", "default": "mcp.rule_submit"},
+            },
+            "required": ["kind", "project", "body"],
+        },
+    },
+    {
         "name": "ask_peer",
         "description": (
             "当你需要向其他成员的 AI 提问、讨论或共享资产时调用。"
@@ -387,6 +441,7 @@ _LOCAL_TOOL_NAMES = (
     "asset_add",
     "rule_feedback",
     "rule_audit",
+    "rule_submit",
 )
 
 
@@ -569,6 +624,50 @@ def _execute_memory_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str,
             report["assets"] = items
             report["counts"] = {**report.get("counts", {}), "filtered_total": len(items)}
             return {"result": report}
+        if tool_name == "rule_submit":
+            from server.vault import pipeline
+
+            kind = str(arguments.get("kind", "") or "rule").strip().lower()
+            project = str(arguments.get("project", "") or "").strip()
+            body = str(arguments.get("body", "") or "").strip()
+            if not project:
+                return {"error": "必须提供 project"}
+            if not body:
+                return {"error": "必须提供 body"}
+            trigger_event = str(arguments.get("trigger_event", "") or "user_correction")
+            ctx = pipeline.StageContext(root=root, project=project)
+            gate = pipeline.run_stage(root, "trigger", ctx=ctx, event=trigger_event)
+            if isinstance(gate, dict) and not gate.get("proceed", True):
+                return {
+                    "result": {
+                        "ok": True,
+                        "skipped": True,
+                        "candidate": None,
+                        "gate": gate,
+                        "message": gate.get("reason") or "触发环节判定不提交",
+                    }
+                }
+            payload = pipeline.run_stage(
+                root,
+                "record",
+                ctx=ctx,
+                action="pre_distill",
+                kind=kind,
+                project=project,
+                body=body,
+                title=str(arguments.get("title", "") or ""),
+                scope=string_list(arguments.get("scope")),
+                scope_hypothesis=str(arguments.get("scope_hypothesis", "") or ""),
+                evidence=string_list(arguments.get("evidence")),
+                evidence_notes=string_list(arguments.get("evidence_notes")),
+                trigger_context=str(arguments.get("trigger_context", "") or ""),
+                expected_behavior=str(arguments.get("expected_behavior", "") or ""),
+                scenario=str(arguments.get("scenario", "") or ""),
+                confidence=arguments.get("confidence"),
+                source=str(arguments.get("source", "") or "mcp.rule_submit"),
+            )
+            payload["gate"] = gate
+            return {"result": payload}
     except Exception as exc:  # noqa: BLE001 - 工具异常统一转成可读 error
         return {"error": str(exc)}
     return {"error": f"unknown tool: {tool_name}"}

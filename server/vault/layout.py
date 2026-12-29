@@ -18,9 +18,13 @@ from typing import Any
 
 import yaml
 
+from server.vault.prompts import BUILTIN_PROMPTS, PROMPTS_DIR_RELPATH, prompt_file_content
+
 # 与 client 包一致的目录名（.teamharness 下的配置文件跨模块共用）
 CONFIG_DIR = ".teamharness"
 VAULT_CONFIG_FILENAME = "vault.yaml"
+PIPELINE_CONFIG_FILENAME = "pipeline.yaml"
+PIPELINE_CONFIG_RELPATH = f"{CONFIG_DIR}/{PIPELINE_CONFIG_FILENAME}"
 
 # harness 下的五个资产分区，与既有 AssetType 一一对应
 HARNESS_SECTIONS: tuple[str, ...] = ("rules", "memory", "skills", "tools", "prompts")
@@ -50,6 +54,29 @@ HARNESS_README_PATH = "harness/README.md"
 
 # 通用规则提炼 Skill：随 vault 同步并由物化阶段复制到 coding 工具记忆目录
 CURATION_SKILL_RELPATH = "harness/skills/rule-curation.md"
+
+# 环节配置：默认全走内置实现，可把某个环节整体替换成自定义函数
+DEFAULT_PIPELINE_CONFIG = """# TeamHarness 环节配置：每个环节默认走内置实现（builtin）
+# 要把某个环节整体替换掉，把 handler 改成 "包.模块:函数"；options 会原样传给该实现
+# 六环节：trigger（触发）→ record（记录）→ sync（同步）→ distill（提炼）→ validate（验收）→ use（使用）
+stages:
+  trigger:
+    handler: builtin
+  record:
+    handler: builtin
+  sync:
+    handler: builtin
+  distill:
+    handler: builtin
+  validate:
+    handler: builtin
+    options:
+      high_confidence: 0.75
+      max_probes: 2
+      behavior_test: true
+  use:
+    handler: builtin
+"""
 
 # ---------------------------------------------------------------------------
 # 默认文件内容
@@ -140,6 +167,18 @@ description: 读取个人金库规则/档案、在对话中提炼规则与踩坑
 4. 做完一个可复用的流程，值得写成场景或规则。
 
 不确定是否稳定、证据不足或属于一次性上下文：先用 `memory_remember` / `harness memory remember` 写短期观察（只进本机侧车，不进 Git），等夜间整理。
+
+## 开发端预升维与提交（踩坑 / 纠正）
+
+开发端带着项目细节，先做一次贴合项目的升维再交给服务端验收：
+
+1. 写清这次的问题：触发上下文（什么场景、什么错误）、期望行为、证据摘要，以及你判断的 scope 假设（项目 / 模块 / 语言 / 场景），说明哪些条件下应该扩大或收紧范围。
+2. 一次升维：保留定位问题需要的模块与约束，但不要把具体文件路径、变量名、一次性需求编号写死；表述要能让同类问题复用，又不至于空泛到无法执行。
+3. 用 `rule_submit`（MCP）或 `harness rule submit` 提交：
+   - `kind=rule`：写清 statement、scope、scope_hypothesis、evidence_notes、confidence；
+   - `kind=gotcha`：必须带场景信息（已有 `scenario`，或提供 `trigger_context` + `expected_behavior` 由工具自动建场景）。
+4. 提交后的条目是 `status: candidate`，只在本机注入/物化可见，同步后其它设备默认过滤；服务端夜间验收会判断泛化性与误导风险，并对高置信候选做“带规则 vs 不带规则”对照测试，结论自动处置：通过晋级 `confirmed`、越界收紧 `scope`、驳回标 `deprecated`。
+5. 不要跳过开发端升维直接把报错原文塞进规则库；也不要把一次性偶发问题硬提成全局规则。
 
 ## 写什么、写到哪
 
@@ -295,6 +334,17 @@ def ensure_layout(root: Path | str, *, account: str) -> LayoutResult:
         vault_config_content(account),
         result=result,
     )
+    _write_if_missing(
+        base / PIPELINE_CONFIG_RELPATH,
+        DEFAULT_PIPELINE_CONFIG,
+        result=result,
+    )
+    for name in BUILTIN_PROMPTS:
+        _write_if_missing(
+            base / PROMPTS_DIR_RELPATH / f"{name}.md",
+            prompt_file_content(name),
+            result=result,
+        )
 
     return result
 
@@ -375,7 +425,10 @@ __all__ = [
     "IDENTITY_FILENAME",
     "INDEX_FILENAME",
     "LayoutResult",
+    "PIPELINE_CONFIG_FILENAME",
+    "PIPELINE_CONFIG_RELPATH",
     "PROJECT_SUBDIRS",
+    "DEFAULT_PIPELINE_CONFIG",
     "VAULT_CONFIG_FILENAME",
     "VAULT_DIRS",
     "ensure_layout",

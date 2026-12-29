@@ -223,6 +223,7 @@ def add_asset(
     trigger_context: str = "",
     expected_behavior: str = "",
     updated_at: str = "",
+    extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """正式写入一条资产，返回写入结果字典。"""
     base = Path(root)
@@ -279,6 +280,11 @@ def add_asset(
             extra["trigger_context"] = trigger_context.strip()
         if expected_behavior.strip():
             extra["expected_behavior"] = expected_behavior.strip()
+    if extra_meta:
+        for key, value in extra_meta.items():
+            if value in (None, "", [], ()):
+                continue
+            extra.setdefault(str(key), value)
 
     if normalized_kind == "memory":
         item, path, created = memory.add_memory(
@@ -397,10 +403,33 @@ def add_asset(
     }
 
 
+def update_asset_meta(path: Path | str, updates: dict[str, Any]) -> None:
+    """就地更新一条资产的 frontmatter 字段，保留正文与其它元数据。"""
+    target = Path(path)
+    if not target.is_file():
+        raise AssetWriteError(f"资产文件不存在：{target}")
+    raw = target.read_text(encoding="utf-8")
+    meta, body = split_frontmatter(raw)
+    for key, value in updates.items():
+        meta[key] = value
+    head = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).rstrip("\n")
+    text = f"---\n{head}\n---\n{body.strip()}\n"
+    tmp = target.with_suffix(".md.tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    tmp.replace(target)
+
+
+def refresh_graph(root: Path | str) -> tuple[bool, str]:
+    """重建记忆图谱（供验收等改写元数据后的调用方使用）。"""
+    return _refresh_graph(Path(root))
+
+
 __all__ = [
     "ASSET_WRITE_KINDS",
     "AssetWriteError",
     "add_asset",
     "next_asset_id",
+    "refresh_graph",
     "render_asset",
+    "update_asset_meta",
 ]
