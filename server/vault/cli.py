@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from server.vault import assets, contribution, memory, memory_consolidate, memory_graph, projects, rule_events, rule_health, seeds, service, skills
+from server.vault import assets, contribution, entry_skill, mcp_setup, memory, memory_consolidate, memory_graph, projects, rule_events, rule_health, seeds, service, skills
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -452,12 +452,18 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     root = _resolve_vault_root(args)
     if root is None:
         return 1
+    import os
 
     project = args.project
     if not project:
-        projects = vault_summary(root).get("projects") or []
-        if len(projects) == 1:
-            project = projects[0]
+        project_names = vault_summary(root).get("projects") or []
+        matched = projects.find_project_by_repo(
+            root, getattr(args, "cwd", "") or os.getcwd()
+        )
+        if matched:
+            project = matched
+        elif len(project_names) == 1:
+            project = project_names[0]
     try:
         brief = build_resume(
             root,
@@ -490,6 +496,7 @@ def _cmd_context(args: argparse.Namespace) -> int:
             query=args.query,
             top_k=args.top_k,
             surface_source="cli.context",
+            cwd=getattr(args, "cwd", "") or os.getcwd(),
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -517,6 +524,7 @@ def _cmd_inject(args: argparse.Namespace) -> int:
                 top_k=args.top_k,
                 budget_chars=args.budget,
                 surface_source="cli.inject",
+                cwd=getattr(args, "cwd", "") or os.getcwd(),
             )
             text = path.read_text(encoding="utf-8")
             payload = {"path": str(path), "chars": len(text)}
@@ -529,6 +537,7 @@ def _cmd_inject(args: argparse.Namespace) -> int:
                 top_k=args.top_k,
                 budget_chars=args.budget,
                 surface_source="cli.inject",
+                cwd=getattr(args, "cwd", "") or os.getcwd(),
             )
             payload = {"path": "", "chars": len(text), "injection": text}
     except ValueError as exc:
@@ -630,7 +639,10 @@ def _cmd_project(args: argparse.Namespace) -> int:
             print("还没有项目；用 harness project init <项目名> 建立第一个项目")
         return 0
     try:
-        result = projects.init_project(root, args.name)
+        if args.project_command == "join":
+            result = projects.join_repo(root, args.repo, project=args.name)
+        else:
+            result = projects.init_project(root, args.name, repo=getattr(args, "repo", ""))
     except (projects.ProjectError, OSError) as exc:
         print(f"项目初始化失败：{exc}", file=sys.stderr)
         return 1
@@ -639,6 +651,10 @@ def _cmd_project(args: argparse.Namespace) -> int:
         return 0
     state = "已登记" if result["registered"] else "此前已登记"
     print(f"项目已就绪：{result['project']}（{state}；目录 {result['path']}）")
+    if result.get("repo"):
+        print(f"已绑定代码仓库：{result['repo']}")
+    if result.get("agents_action"):
+        print(f"业务仓库 AGENTS.md：{result['agents_action']}（{result['agents_path']}）")
     if result["created_dirs"]:
         print("新建目录：" + "、".join(result["created_dirs"]))
     if result["created_files"]:
@@ -647,11 +663,73 @@ def _cmd_project(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_entry_skill(args: argparse.Namespace) -> int:
+    """刷新带实时金库路径的全局入口 Skill。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    targets = args.target or None
+    result = entry_skill.write_entry_skill(root, targets=targets)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(f"入口 Skill {result['name']} 已刷新：写入 {result['written']} 处（金库 {result['vault_root']}）")
+    for item in result["actions"]:
+        print(f"  - [{item['action']}] {item['target']}")
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    """打印 / 写入 / 检查 MCP 接入配置。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    if args.mcp_command == "print":
+        payload = mcp_setup.render_mcp_config(root)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.mcp_command == "status":
+        payload = mcp_setup.mcp_status(root)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"MCP 状态（金库 {payload['vault_root']}）：")
+            for item in payload["softwares"]:
+                print(f"  - {item['software']}：{item['state']} {item['path']}")
+        return 0
+    try:
+        payload = mcp_setup.setup_mcp(root, args.software, command=args.command)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if not payload.get("ok"):
+        print(f"MCP 写入跳过：{payload.get('reason', '')}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"MCP 配置已写入：{payload['path']}（software={payload['software']}）")
+    return 0
+
+
 def _cmd_skill(args: argparse.Namespace) -> int:
     """列出金库技能，或把某个技能安装到开发软件的技能目录。"""
     root = _resolve_vault_root(args)
     if root is None:
         return 1
+    if args.skill_command == "status":
+        result = skills.skill_status(root, args.target)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            counts = result["counts"]
+            print(
+                f"技能状态（{result['target']}）：正常 {counts['ok']}，"
+                f"缺失 {counts['missing']}，漂移 {counts['drift']}，未纳管 {counts.get('untracked', 0)}"
+            )
+            for item in result["skills"]:
+                print(f"  - {item['name']}：{item['state']}")
+        return 0 if result["ok"] else 1
     if args.skill_command == "list":
         items = [item.to_dict() for item in skills.list_skills(root)]
         if args.json:
@@ -1567,10 +1645,15 @@ def build_parser() -> argparse.ArgumentParser:
     proj = p_project.add_subparsers(dest="project_command", required=True)
     p_proj_init = proj.add_parser("init", help="建立 projects/<项目>/ 目录、基础文档并登记到 INDEX.md")
     p_proj_init.add_argument("name", help="项目名（作为 projects/ 下的目录名）")
-    p_proj_init.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
-    p_proj_init.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
-    p_proj_init.add_argument("--json", action="store_true", help="以 JSON 输出")
-    p_proj_init.set_defaults(func=_cmd_project)
+    p_proj_init.add_argument("--repo", default="", help="可选的本地代码仓库路径（写入 project.yaml 绑定）")
+    p_proj_join = proj.add_parser("join", help="首次接入已有代码仓库：建项目档案并在仓库 AGENTS.md 留入口")
+    p_proj_join.add_argument("repo", help="业务代码仓库目录")
+    p_proj_join.add_argument("--name", default="", help="项目名（缺省用仓库目录名）")
+    for _p in (p_proj_init, p_proj_join):
+        _p.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+        _p.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+        _p.add_argument("--json", action="store_true", help="以 JSON 输出")
+        _p.set_defaults(func=_cmd_project)
     p_proj_list = proj.add_parser("list", help="列出已有项目")
     p_proj_list.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
     p_proj_list.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
@@ -1592,6 +1675,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_skill_install.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_skill_install.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_skill_install.set_defaults(func=_cmd_skill)
+    p_skill_status = skill.add_parser("status", help="检查已安装技能与金库源是否漂移")
+    p_skill_status.add_argument("--target", required=True, help="开发软件的技能目录")
+    p_skill_status.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_skill_status.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_skill_status.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_skill_status.set_defaults(func=_cmd_skill)
+
+    p_entry = sub.add_parser("entry-skill", help="刷新带实时金库路径的全局入口 Skill")
+    p_entry.add_argument("--target", action="append", default=[], help="目标全局技能目录，可重复；缺省探测")
+    p_entry.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_entry.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_entry.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_entry.set_defaults(func=_cmd_entry_skill)
+
+    p_mcp = sub.add_parser("mcp", help="MCP 接入配置：打印 / 写入 / 检查状态")
+    mcp_parser = p_mcp.add_subparsers(dest="mcp_command", required=True)
+    p_mcp_print = mcp_parser.add_parser("print", help="打印标准 mcpServers 配置片段")
+    p_mcp_status = mcp_parser.add_parser("status", help="检查各编码软件 MCP 配置是否指向当前金库")
+    p_mcp_setup = mcp_parser.add_parser("setup", help="把 teamharness 条目合并进指定软件的 MCP 配置")
+    p_mcp_setup.add_argument("--software", required=True, help="trae / claude_code / cursor / windsurf")
+    p_mcp_setup.add_argument("--command", default="", help="MCP 启动命令，缺省当前 Python")
+    for _mp in (p_mcp_print, p_mcp_status, p_mcp_setup):
+        _mp.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+        _mp.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+        _mp.add_argument("--json", action="store_true", help="以 JSON 输出")
+        _mp.set_defaults(func=_cmd_mcp)
 
     p_mat = sub.add_parser("materialize", help="把 harness 重新物化到本机记忆目录")
     p_mat.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
@@ -1642,6 +1751,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--since", default="", help="只看该时间之后的条目：7d / 2w / YYYY-MM-DD")
     p_resume.add_argument("--query", default="", help="资产的查询词（标题 / 别名 / 标签 / 正文），缺省用项目名与文档正文")
     p_resume.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="规则类资产条数（个人档案单独计数）")
+    p_resume.add_argument("--cwd", default="", help="当前工作目录，用于按 project.yaml 绑定自动选项目")
     p_resume.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_resume.set_defaults(func=_cmd_resume)
 
@@ -1654,6 +1764,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--since", default="", help="只看该时间之后的条目：7d / 2w / YYYY-MM-DD")
     p_ctx.add_argument("--query", default="", help="资产的查询词")
     p_ctx.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="规则类资产条数（个人档案单独计数）")
+    p_ctx.add_argument("--cwd", default="", help="当前工作目录，用于按 project.yaml 绑定自动选项目")
     p_ctx.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_ctx.set_defaults(func=_cmd_context)
 
@@ -1666,6 +1777,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inject.add_argument("--top-k", type=int, default=40, help="资产索引最多条数（个人档案与规则各自限额）")
     p_inject.add_argument("--budget", type=int, default=4000, help="注入文本字数预算")
     p_inject.add_argument("--write", action="store_true", help="写到 <vault>/.harness-cache/injection.md 而不是打印")
+    p_inject.add_argument("--cwd", default="", help="当前工作目录，用于按 project.yaml 绑定自动选项目")
     p_inject.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_inject.set_defaults(func=_cmd_inject)
 

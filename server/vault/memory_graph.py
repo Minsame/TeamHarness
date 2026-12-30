@@ -34,8 +34,12 @@ SCHEMA_VERSION = 1
 
 ASSET_KINDS = ("rule", "gotcha", "scenario", "memory")
 SENSITIVE_KINDS = ASSET_KINDS + ("concept",)
-SYNTHETIC_NODE_KINDS = ("project", "tag", "reference")
+SYNTHETIC_NODE_KINDS = ("project", "tag", "reference", "doc")
 DETERMINISTIC_NODE_KINDS = ASSET_KINDS + SYNTHETIC_NODE_KINDS
+
+# 项目文档入图的固定文件（只收这些，防止图谱无限膨胀；正文截断后入库）
+PROJECT_DOC_FILES = ("overview", "progress", "plan", "decisions", "todo")
+PROJECT_DOC_BODY_MAX = 2000
 
 OBSERVATION_TTL_DAYS = 14
 _OBS_STATUSES = (
@@ -566,6 +570,14 @@ def rebuild_index(
             )
             if asset.project:
                 built_edges.append((key, "applies_to", f"project:{asset.project}", 1.0, []))
+            for scope_item in fields["scope"]:
+                scope_text = str(scope_item or "").strip()
+                if scope_text.startswith("project:"):
+                    scope_project = scope_text.split(":", 1)[1].strip()
+                    if scope_project in projects:
+                        built_edges.append(
+                            (key, "applies_to", f"project:{scope_project}", 1.0, [])
+                        )
             for tag in fields["tags"]:
                 built_edges.append((key, "tagged_with", f"tag:{tag}", 1.0, []))
             for ref in fields["related"]:
@@ -592,15 +604,41 @@ def rebuild_index(
             for node in built_nodes:
                 _insert_node(conn, **node)
             for name in sorted(projects):
+                project_dir = base / "projects" / name
+                overview_text = _read_text(project_dir / "docs" / "overview.md")
+                overview_summary = _summary_of(overview_text) or f"项目 {name}"
                 _insert_node(
                     conn,
                     node_id=f"project:{name}",
                     kind="project",
                     project=name,
                     title=name,
-                    summary=f"项目 {name}",
+                    summary=overview_summary[:200],
+                    body=overview_text.strip()[:PROJECT_DOC_BODY_MAX],
+                    rel_path=f"projects/{name}/docs/overview.md",
                     source="deterministic",
                 )
+                for doc_name in PROJECT_DOC_FILES:
+                    doc_path = project_dir / "docs" / f"{doc_name}.md"
+                    doc_text = _read_text(doc_path)
+                    if not doc_text.strip():
+                        continue
+                    doc_id = f"doc:{name}:{doc_name}"
+                    _insert_node(
+                        conn,
+                        node_id=doc_id,
+                        kind="doc",
+                        project=name,
+                        title=f"{name}/{doc_name}",
+                        summary=_summary_of(doc_text),
+                        body=doc_text.strip()[:PROJECT_DOC_BODY_MAX],
+                        rel_path=f"projects/{name}/docs/{doc_name}.md",
+                        source="deterministic",
+                    )
+                    _upsert_edge(
+                        conn, doc_id, "documents", f"project:{name}",
+                        confidence=1.0, source="deterministic", evidence=[],
+                    )
             for tag in sorted(tags):
                 _insert_node(
                     conn,

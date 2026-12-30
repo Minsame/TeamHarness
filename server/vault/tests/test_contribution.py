@@ -153,7 +153,7 @@ def test_request_review_merges_clean_and_rejects_forbidden_and_stale(
     clean_sha = _push_request(c1, "requests/a-clean", {"README.md": "clean\n"})
     _push_request(c2, "requests/b-stale", {"README.md": "stale\n"})
 
-    report = request_review.review_requests(server, remote="origin", write_audit=True)
+    report = request_review.review_requests(server, remote="origin", write_audit=True, policy="auto")
     by_branch = {o["branch"]: o for o in report["outcomes"]}
     assert by_branch["requests/0-secret"]["status"] == "rejected"
     assert "forbidden_paths" in by_branch["requests/0-secret"]["reason"]
@@ -171,7 +171,7 @@ def test_request_review_merges_clean_and_rejects_forbidden_and_stale(
     assert audit["merged"] == 1 and audit["rejected"] == 2
     assert (server / request_review.AUDIT_DIR / "history").is_dir()
 
-    again = request_review.review_requests(server, remote="origin", write_audit=False)
+    again = request_review.review_requests(server, remote="origin", write_audit=False, policy="auto")
     by_branch2 = {o["branch"]: o for o in again["outcomes"]}
     assert by_branch2["requests/a-clean"]["status"] == "skipped"
     assert by_branch2["requests/a-clean"]["reason"] == "already_merged"
@@ -186,7 +186,7 @@ def test_review_rejects_forbidden_paths_and_dirty_repo(tmp_path: Path) -> None:
     assert request_review.is_forbidden_path("harness/rules/R001.md") is False
     plain = tmp_path / "plain"
     plain.mkdir()
-    report = request_review.review_requests(plain)
+    report = request_review.review_requests(plain, policy="auto")
     assert report["ok"] is False and "不是 git 仓库" in report["message"]
 
 

@@ -7,14 +7,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 SKILLS_RELDIR = "harness/skills"
+SKILLS_MANIFEST = ".harness-skills.json"
 _IGNORED_PARTS = {"__pycache__", ".git", ".DS_Store"}
 
 
@@ -119,6 +123,36 @@ def _resolve_source(root: Path, name: str) -> tuple[str, Path]:
     raise SkillError(f"技能不存在：{name}（可先用 harness skill list 查看）")
 
 
+def _install_hash(dest_dir: Path) -> str:
+    files = _iter_files(dest_dir) if dest_dir.is_dir() else []
+    digest = hashlib.sha256()
+    for path in files:
+        rel = path.relative_to(dest_dir).as_posix()
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _load_skill_manifest(target_root: Path) -> dict[str, Any]:
+    path = target_root / SKILLS_MANIFEST
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_skill_manifest(target_root: Path, data: dict[str, Any]) -> None:
+    path = target_root / SKILLS_MANIFEST
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(path)
+
+
 def install_skill(
     root: Path | str,
     name: str,
@@ -160,6 +194,17 @@ def install_skill(
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
         copied += 1
+    content_hash = _install_hash(dest_dir)
+    manifest = _load_skill_manifest(target_root)
+    entries = manifest.get("skills") if isinstance(manifest.get("skills"), dict) else {}
+    entries[clean_name] = {
+        "source": str(source),
+        "sha256": content_hash,
+        "installed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    manifest["vault"] = str(base)
+    manifest["skills"] = entries
+    _save_skill_manifest(target_root, manifest)
     return {
         "ok": True,
         "name": clean_name,
@@ -169,8 +214,45 @@ def install_skill(
         "copied": copied,
         "skipped": skipped,
         "overwritten": [path for path in conflicts],
+        "sha256": content_hash,
         "action": "copied" if copied else "skipped",
     }
 
 
-__all__ = ["SKILLS_RELDIR", "SkillError", "SkillInfo", "install_skill", "list_skills"]
+def skill_status(root: Path | str, target: Path | str) -> dict[str, Any]:
+    """比对金库技能与已安装副本：返回每个技能 ok / missing / drift 及详情。"""
+    base = Path(root)
+    target_root = Path(target)
+    manifest = _load_skill_manifest(target_root)
+    entries = manifest.get("skills") if isinstance(manifest.get("skills"), dict) else {}
+    items: list[dict[str, Any]] = []
+    counts = {"ok": 0, "missing": 0, "drift": 0, "untracked": 0}
+    for info in list_skills(base):
+        dest_dir = target_root / info.name
+        recorded = str((entries.get(info.name) or {}).get("sha256") or "")
+        if not dest_dir.is_dir():
+            state = "missing"
+        elif not recorded:
+            state = "untracked"
+        else:
+            state = "ok" if _install_hash(dest_dir) == recorded else "drift"
+        counts[state] += 1
+        items.append({
+            "name": info.name,
+            "state": state,
+            "target": str(dest_dir),
+            "recorded_sha256": str((entries.get(info.name) or {}).get("sha256") or ""),
+            "current_sha256": _install_hash(dest_dir) if dest_dir.is_dir() else "",
+        })
+    return {"ok": counts["drift"] == 0, "target": str(target_root), "counts": counts, "skills": items}
+
+
+__all__ = [
+    "SKILLS_MANIFEST",
+    "SKILLS_RELDIR",
+    "SkillError",
+    "SkillInfo",
+    "install_skill",
+    "list_skills",
+    "skill_status",
+]

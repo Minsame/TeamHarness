@@ -71,7 +71,15 @@ def _write(path: Path, text: str) -> Path:
 def _init_pair(remote: Path, tmp_path: Path) -> tuple[Path, Path]:
     """机器 A 先推初始提交，机器 B 再克隆，两边都带干净的 origin。"""
     machine_a = make_clone(remote, tmp_path / "machine-a", name="dev-a")
-    seed_commit(machine_a, {"harness/rules/R001.md": "---\ntitle: 初始\n---\n初始规则\n"}, message="init")
+    seed_commit(
+        machine_a,
+        {
+            "harness/rules/R001.md": "---\ntitle: 初始\n---\n初始规则\n",
+            # 旧服务端夜间测试按基座期的自动合并策略运行；严格 manual 策略由 test_vault_chain_upgrade 覆盖
+            ".teamharness/vault.yaml": "sync:\n  review_policy: auto\n",
+        },
+        message="init",
+    )
     assert git_ops.push(machine_a, set_upstream=True)
     machine_b = make_clone(remote, tmp_path / "machine-b", name="dev-b")
     return machine_a, machine_b
@@ -470,7 +478,7 @@ def test_run_sync_commits_and_pushes_then_is_idempotent(
     # 服务端审查合并请求分支后，另一台机器拉取才能看到新写入的踩坑
     from server.vault import request_review
 
-    review = request_review.review_requests(machine_b, remote="origin")
+    review = request_review.review_requests(machine_b, remote="origin", policy="auto")
     assert review["merged"] == 1
     assert (machine_b / "projects" / "demo" / "gotchas" / "G001.md").is_file()
 

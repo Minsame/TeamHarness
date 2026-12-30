@@ -89,14 +89,20 @@ def resolve_vault_root(root: Path | str | None = None) -> Path:
     return base
 
 
-def _select_project(projects: list[str], requested: str) -> tuple[str, str]:
+def _select_project(projects: list[str], requested: str, *, root: Path | str | None = None,
+                    cwd: str = "") -> tuple[str, str]:
     """定下本次续接用哪个项目，返回 (项目名, 来源)。
 
-    来源：explicit 显式指定 / auto 只有一个项目时自动选中 / none。
-    只有一个项目还要求用户写 --project 没有信息量，所以自动选中。
+    来源：explicit 显式指定 / cwd 按本地代码仓绑定匹配 / auto 只有一个项目时自动选中 / none。
     """
     if requested:
         return requested, "explicit"
+    if cwd and root is not None:
+        from server.vault.projects import find_project_by_repo
+
+        matched = find_project_by_repo(root, cwd)
+        if matched:
+            return matched, "cwd"
     if len(projects) == 1:
         return projects[0], "auto"
     return "", "none"
@@ -110,6 +116,7 @@ def vault_context(
     query: str = "",
     top_k: int = DEFAULT_TOP_K,
     surface_source: str = "",
+    cwd: str = "",
 ) -> dict[str, Any]:
     """装配完整上下文载荷（离线）。
 
@@ -119,7 +126,7 @@ def vault_context(
     base = resolve_vault_root(root)
     summary = vault_summary(base)
     projects: list[str] = list(summary.get("projects") or [])
-    selected, source = _select_project(projects, project.strip())
+    selected, source = _select_project(projects, project.strip(), root=base, cwd=cwd)
 
     if selected:
         resume_brief = build_resume(
@@ -233,6 +240,7 @@ def build_injection(
     top_k: int = DEFAULT_INJECTION_TOP_K,
     budget_chars: int = DEFAULT_INJECTION_BUDGET,
     surface_source: str = "",
+    cwd: str = "",
 ) -> str:
     """生成每轮注入文本（离线、确定性、受字数预算约束）。
 
@@ -245,7 +253,7 @@ def build_injection(
     budget = max(int(budget_chars), 200)
 
     projects: list[str] = list(vault_summary(base).get("projects") or [])
-    selected, _source = _select_project(projects, project.strip())
+    selected, _source = _select_project(projects, project.strip(), root=base, cwd=cwd)
 
     # 规则索引：指定项目时取「本项目 + 顶层」，否则全部
     index_query = query
@@ -332,6 +340,7 @@ def write_injection(
     top_k: int = DEFAULT_INJECTION_TOP_K,
     budget_chars: int = DEFAULT_INJECTION_BUDGET,
     surface_source: str = "",
+    cwd: str = "",
 ) -> Path:
     """把注入文本写到 `<vault>/.harness-cache/injection.md` 并返回路径。
 
@@ -347,6 +356,7 @@ def write_injection(
         top_k=top_k,
         budget_chars=budget_chars,
         surface_source=surface_source,
+        cwd=cwd,
     )
     target = base / INJECTION_CACHE_RELPATH
     target.parent.mkdir(parents=True, exist_ok=True)

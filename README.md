@@ -331,6 +331,19 @@ TeamHarness/
 - **前端**：Vue 3 SPA（同源挂载）
 - **桌面端**：pystray + Pillow + PyInstaller
 
+## 金库边界、入口与接入（本轮补齐）
+
+- **边界**：金库 `AGENTS.md`、`vault-recording`、`vault-curation` 均声明只适用于 TeamHarness 个人金库仓库/资产，业务代码仓库的 Git/PR/CI 不套用金库同步规则。`personal-ontology` 降为 `harness/references/personal-ontology.md` 参考文档（非 Skill）。
+- **全局入口 Skill**：`server/vault/entry_skill.py` 生成 `<全局技能目录>/teamharness-entry/SKILL.md`，正文带实时金库绝对路径并只指向 `<vault>/AGENTS.md`，不写任何项目规则；`bootstrap` 运行时与 `harness entry-skill [--target ...]` 会刷新。
+- **项目接入**：`harness project init <项目> [--repo <仓库>]` 或 `harness project join <仓库> [--name <项目>]` 建立 `projects/<项目>/project.yaml`（repo 绑定）与 `docs/{overview,progress,plan,decisions,todo}.md`，并从现有 README/git log/ROADMAP/CHANGELOG 确定性起草；join 会在业务仓库 `AGENTS.md` 的 `<!-- teamharness:start/end -->` 标记段写入金库入口（保留其它内容，重复执行幂等）。
+- **续接/上下文**：`resume` 读取 overview/progress/plan；`context/inject/resume` 支持 `--cwd` 按 `project.yaml.repo` 自动选项目（payload 的 `project_source=cwd`）。
+- **本体图谱**：项目 `docs/*.md` 作为 `doc` 节点入图（正文截断 2000 字防膨胀），`documents` 边指向项目节点，项目节点摘要取 overview；资产 `scope: [project:<p>]` 生成 `applies_to project:<p>` 边。
+- **技能安装状态**：`skill install` 写 `<target>/.harness-skills.json`（sha256/时间）；`harness skill status --target <目录>` 返回 `ok/missing/drift`。
+- **MCP**：`harness mcp print|setup --software <trae|claude_code|cursor|windsurf>|status` 生成/合并指向实时金库的 MCP 配置；打包入口 `personal-vault.exe --mcp` 启动 stdio MCP（`server.mcp_server`）。
+- **同步与审核**：`sync()` 默认拒绝推送 `main/master`（仅服务端回推显式 `allow_protected=True`）；服务端夜间拉取只拉不推、仅合并后回推允许。`.teamharness/vault.yaml` 的 `sync.review_policy` 默认 `manual`（不自动合并裸请求分支/PR，等待严格 PR 审批），基座阶段可显式设 `auto`；审查结果写 `distilled/requests/last.json` 与 `distilled/requests/client/<device>.md` 回执。
+  - shortcut: manual 模式当前只做到“不自动合并并记录回执”，尚未接入 Gitee/GitHub PR 审批状态 API 自动校验；严格 PR 上线时升级为读取平台审批状态后再合并。
+  - 平台侧仍需人工配置：远端默认分支切到 `main`、开启 `main` 分支保护（仅服务端账号可写）。
+
 ## License
 
 MIT

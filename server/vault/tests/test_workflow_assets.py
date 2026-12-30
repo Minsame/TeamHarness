@@ -117,13 +117,13 @@ def test_cli_project_and_skill_commands(
 
     target = tmp_path / "skills"
     assert main(["skill", "list", "--account", "alice"]) == 0
-    assert "rule-curation" in capsys.readouterr().out
+    assert "vault-curation" in capsys.readouterr().out
     assert (
         main(
             [
                 "skill",
                 "install",
-                "rule-curation",
+                "vault-curation",
                 "--target",
                 str(target),
                 "--account",
@@ -134,5 +134,5 @@ def test_cli_project_and_skill_commands(
         == 0
     )
     payload = __import__("json").loads(capsys.readouterr().out)
-    assert payload["name"] == "rule-curation"
-    assert (target / "rule-curation/SKILL.md").is_file()
+    assert payload["name"] == "vault-curation"
+    assert (target / "vault-curation/SKILL.md").is_file()

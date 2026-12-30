@@ -12,7 +12,12 @@ from pathlib import Path
 import pytest
 
 from server.vault import git_ops
-from server.vault.sync import CONFLICT_DIRNAME, build_plan, sync
+from server.vault.sync import CONFLICT_DIRNAME, build_plan, sync as _sync
+
+
+def sync(*args, **kwargs):
+    kwargs.setdefault('allow_protected', True)
+    return _sync(*args, **kwargs)
 from server.vault.tests.conftest import make_clone, seed_commit
 
 

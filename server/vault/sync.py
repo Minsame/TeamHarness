@@ -393,6 +393,7 @@ def sync(
     timeout: int = 300,
     push_remote: str = "",
     push_branch: str = "",
+    allow_protected: bool = False,
 ) -> SyncResult:
     """执行一次同步。
 
@@ -408,6 +409,7 @@ def sync(
         timeout: git 网络操作超时秒数。
         push_remote: 推送目标远端，空则同 remote（例如 Fork 流程的 fork）。
         push_branch: 推送目标分支，空则同 branch（例如 requests/<device_id>）。
+        allow_protected: 仅服务端合并回推 main 时显式允许；客户端默认拒绝推送 main/master。
 
     Returns:
         SyncResult，其中 ok 表示整条链路是否成功。
@@ -428,6 +430,20 @@ def sync(
     local_branch = git_ops.current_branch(base) or "main"
     target_remote = push_remote or remote
     target_branch = push_branch or local_branch
+    # 只在真会推送时拦截；预演与 push_enabled=False 不触发受保护分支保护
+    if (
+        push_enabled
+        and not dry_run
+        and target_branch in ("main", "master")
+        and not allow_protected
+    ):
+        message = (
+            f"拒绝推送受保护分支 {target_remote}/{target_branch}：客户端只推请求分支，"
+            "受保护分支只允许服务端审查合并后推送"
+        )
+        result.steps.append(SyncStep("推送", False, message))
+        result.message = message
+        return result
     custom_target = target_branch != local_branch
     result.push_remote = target_remote
     result.push_branch = target_branch

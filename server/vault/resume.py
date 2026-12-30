@@ -45,6 +45,12 @@ _STATEMENT_MAX_CHARS = 120
 # 项目文档相对路径模板
 DECISIONS_RELPATH = "projects/{project}/docs/decisions.md"
 TODO_RELPATH = "projects/{project}/docs/todo.md"
+OVERVIEW_RELPATH = "projects/{project}/docs/overview.md"
+PROGRESS_RELPATH = "projects/{project}/docs/progress.md"
+PLAN_RELPATH = "projects/{project}/docs/plan.md"
+
+# 续接简报里项目文档摘要的截断长度（保持注入可读）
+PROJECT_DOC_EXCERPT_CHARS = 1000
 
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -220,6 +226,9 @@ class ResumeBrief:
     generated_at: str = ""
     identity_excerpt: str = ""
     projects: list[str] = field(default_factory=list)
+    overview: str = ""
+    progress: str = ""
+    plan: str = ""
     decisions: list[DecisionItem] = field(default_factory=list)
     open_todos: list[TodoItem] = field(default_factory=list)
     done_todos: int = 0
@@ -235,6 +244,9 @@ class ResumeBrief:
             "generated_at": self.generated_at,
             "identity_excerpt": self.identity_excerpt,
             "projects": self.projects,
+            "overview": self.overview,
+            "progress": self.progress,
+            "plan": self.plan,
             "decisions": [
                 {"date": d.date, "text": d.text, "source": d.source} for d in self.decisions
             ],
@@ -469,6 +481,18 @@ def identity_excerpt(root: Path | str, *, max_chars: int = IDENTITY_EXCERPT_CHAR
     return body
 
 
+def _doc_excerpt(text: str) -> str:
+    """项目文档去 H1 与引用说明后截断成可注入摘要。"""
+    lines = [
+        line for line in (text or "").splitlines()
+        if not line.strip().startswith("# ") and not line.strip().startswith(">")
+    ]
+    body = "\n".join(lines).strip()
+    if len(body) > PROJECT_DOC_EXCERPT_CHARS:
+        body = body[:PROJECT_DOC_EXCERPT_CHARS].rstrip() + "\n（已截断）"
+    return body
+
+
 def _first_line(body: str, limit: int = _STATEMENT_MAX_CHARS) -> str:
     """正文第一行非空内容，压成一行。"""
     for line in (body or "").splitlines():
@@ -678,6 +702,9 @@ def build_resume(
             raise ValueError(f"项目不存在：{project}（现有项目：{'、'.join(projects) or '无'}）")
         decisions_text = _read_text(base / DECISIONS_RELPATH.format(project=project))
         todo_text = _read_text(base / TODO_RELPATH.format(project=project))
+        brief.overview = _doc_excerpt(_read_text(base / OVERVIEW_RELPATH.format(project=project)))
+        brief.progress = _doc_excerpt(_read_text(base / PROGRESS_RELPATH.format(project=project)))
+        brief.plan = _doc_excerpt(_read_text(base / PLAN_RELPATH.format(project=project)))
         source_rel = DECISIONS_RELPATH.format(project=project)
         brief.decisions = parse_decisions(decisions_text, source=source_rel, since=since_date)
         brief.open_todos, brief.done_todos = parse_todos(
@@ -733,6 +760,12 @@ def render_resume(
         lines.append(f"{hashes} 续接简报")
     lines.append("")
 
+    if brief.overview or brief.progress or brief.plan:
+        for title, content in (("项目简介", brief.overview), ("当前进度", brief.progress), ("项目计划", brief.plan)):
+            lines.append(f"{sub} {title}")
+            lines.append(content if content else "- （暂无）")
+            lines.append("")
+
     lines.append(f"{sub} 最近决策")
     if brief.decisions:
         for item in brief.decisions:
@@ -775,6 +808,10 @@ def render_resume(
 
 __all__ = [
     "DECISIONS_RELPATH",
+    "OVERVIEW_RELPATH",
+    "PLAN_RELPATH",
+    "PROGRESS_RELPATH",
+    "PROJECT_DOC_EXCERPT_CHARS",
     "DEFAULT_MEMORY_TOP_K",
     "DEFAULT_TOP_K",
     "IDENTITY_EXCERPT_CHARS",

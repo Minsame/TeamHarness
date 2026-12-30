@@ -502,7 +502,7 @@ def test_skill_template_and_materialize_source(vault_root: Path) -> None:
     skill = vault_root / CURATION_SKILL_RELPATH
     assert skill.is_file()
     content = skill.read_text(encoding="utf-8")
-    assert "name: rule-curation" in content
+    assert "name: vault-curation" in content
     assert "asset_add" in content and "rule_feedback" in content
     assert "harness/rules" in content and "harness/memory" in content
     # ensure_layout 不覆盖用户修改过的 skill

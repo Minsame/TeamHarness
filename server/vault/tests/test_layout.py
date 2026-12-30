@@ -133,9 +133,10 @@ def test_summary_counts(vault_root: Path) -> None:
     summary = vault_summary(vault_root)
 
     assert summary["harness"]["rules"] == 1
-    # 骨架自带规则提炼、个人本体架构和日常记录总入口 Skill
-    assert summary["harness"]["skills"] == 3
-    assert summary["harness_total"] == 4
+    # 骨架自带升维与日常记录两个金库 Skill（personal-ontology 降为 references 文档）
+    assert summary["harness"]["skills"] == 2
+    assert summary["harness_total"] == 3
+    assert (vault_root / "harness" / "references" / "personal-ontology.md").is_file()
     assert summary["projects"] == ["demo"]
     # 规则总数含顶层与项目内，踩坑/场景只按项目统计
     assert summary["rules_total"] == 2

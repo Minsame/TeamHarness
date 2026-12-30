@@ -14,9 +14,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from server.vault import contribution, git_ops
 
 AUDIT_DIR = Path("distilled") / "requests"
+POLICY_AUTO = "auto"
+POLICY_MANUAL = "manual"
+REVIEW_POLICIES = (POLICY_AUTO, POLICY_MANUAL)
 FORBIDDEN_PARTS = {"secret", "secrets", "credentials", "credential", "id_rsa", "id_ed25519"}
 FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
 
@@ -215,6 +220,42 @@ def _review_one(root: Path, candidate: RequestCandidate, main_sha: str) -> Revie
     return outcome
 
 
+def review_policy(root: Path | str) -> str:
+    """读取金库审查策略：默认 manual（严格 PR，不自动合并裸请求分支）。"""
+    path = Path(root) / ".teamharness" / "vault.yaml"
+    if not path.is_file():
+        return POLICY_MANUAL
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return POLICY_MANUAL
+    sync_section = data.get("sync") if isinstance(data, dict) else None
+    value = str((sync_section or {}).get("review_policy") or POLICY_MANUAL).strip()
+    return value if value in REVIEW_POLICIES else POLICY_MANUAL
+
+
+def _write_client_receipts(root: Path, report: dict[str, Any]) -> None:
+    """把审查结论按来源设备写到服务端本地回执目录，便于人工与后续拉取。"""
+    receipts = Path(root) / AUDIT_DIR / "client"
+    receipts.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for item in report.get("outcomes") or []:
+        source = item.get("source") or {}
+        device = str(source.get("device_id") or source.get("author") or "unknown")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", device) or "unknown"
+        lines = [
+            f"# 请求审查回执（{safe}）",
+            "",
+            f"- 时间：{stamp}",
+            f"- 策略：{report.get('policy', '')}",
+            f"- 分支：{item.get('branch', '')}",
+            f"- 状态：{item.get('status', '')}",
+            f"- 原因：{item.get('reason', '') or '（无）'}",
+            f"- 合并提交：{item.get('merge_commit', '') or '（无）'}",
+        ]
+        (receipts / f"{safe}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _write_audit(root: Path, report: dict[str, Any]) -> None:
     from server.vault.sync import _ensure_local_exclude
 
@@ -235,11 +276,17 @@ def review_requests(
     remote: str = "origin",
     upstream_url: str = "",
     write_audit: bool = True,
+    policy: str = "",
 ) -> dict[str, Any]:
-    """审查并合并全部外部请求，返回可写入 service detail 的报告。"""
+    """审查并合并全部外部请求，返回可写入 service detail 的报告。
+
+    policy=manual（默认）：只记录候选、不自动合并，等待严格 PR 审批；
+    policy=auto：基座阶段显式开启的自动规则合并。
+    """
     base = Path(root)
+    active_policy = policy.strip() if policy.strip() in REVIEW_POLICIES else review_policy(base)
     report: dict[str, Any] = {
-        "ok": False, "merged": 0, "rejected": 0, "skipped": 0,
+        "ok": False, "merged": 0, "rejected": 0, "skipped": 0, "policy": active_policy,
         "outcomes": [], "pr_api_error": "", "message": "",
     }
     if not git_ops.is_repo(base):
@@ -268,7 +315,14 @@ def review_requests(
             ))
             continue
         main_sha = _git(base, "rev-parse", "HEAD")
-        outcome = _review_one(base, cand, main_sha)
+        if active_policy == POLICY_MANUAL:
+            outcome = ReviewOutcome(
+                kind=cand.kind, branch=cand.branch, sha=cand.sha, source=dict(cand.source),
+                status="skipped", reason="manual_review_required",
+                changed_paths=_changed_paths(base, main_sha, cand.sha) if cand.sha else [],
+            )
+        else:
+            outcome = _review_one(base, cand, main_sha)
         if outcome.status == "merged":
             seen.add(cand.sha)
         outcomes.append(outcome)
@@ -283,11 +337,16 @@ def review_requests(
     if write_audit:
         report["audit_path"] = str(base / AUDIT_DIR / "last.json")
         _write_audit(base, report)
+        _write_client_receipts(base, report)
     return report
 
 
 __all__ = [
     "AUDIT_DIR",
+    "POLICY_AUTO",
+    "POLICY_MANUAL",
+    "REVIEW_POLICIES",
+    "review_policy",
     "FORBIDDEN_PARTS",
     "FORBIDDEN_SUFFIXES",
     "RequestCandidate",

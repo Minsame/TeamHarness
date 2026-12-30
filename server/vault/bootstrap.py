@@ -320,7 +320,21 @@ def bootstrap(
             Step("detect", True, "本机软件：" + ("、".join(found) if found else "（未探测到已知软件）"))
         )
 
-    # --- 5. materialize ---------------------------------------------------
+    # --- 5. entry skill（TH 运行时刷新带实时路径的全局入口 Skill） -------------
+    if dry_run:
+        result.steps.append(Step("entry", True, "[预演] 跳过全局入口 Skill 刷新"))
+    else:
+        try:
+            from server.vault.entry_skill import write_entry_skill
+
+            entry = write_entry_skill(root)
+            targets = [item["target"] for item in entry["actions"]]
+            detail = f"写入 {entry['written']} 处" + ("：" + "、".join(targets) if targets else "（未探测到全局技能目录）")
+            result.steps.append(Step("entry", True, detail))
+        except OSError as exc:
+            result.steps.append(Step("entry", False, f"刷新全局入口 Skill 失败：{exc}"))
+
+    # --- 6. materialize ---------------------------------------------------
     if skip_materialize:
         result.steps.append(Step("materialize", True, "已按参数跳过物化"))
     elif dry_run:
@@ -348,7 +362,7 @@ def bootstrap(
         if not report.ok:
             return result
 
-    # --- 6. context -------------------------------------------------------
+    # --- 7. context -------------------------------------------------------
     summary = vault_summary(root)
     result.summary = summary
     text = build_context(root, account=result.account, device_id=result.device_id, summary=summary)

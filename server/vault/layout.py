@@ -37,6 +37,7 @@ HARNESS_SECTIONS: tuple[str, ...] = ("rules", "memory", "skills", "tools", "prom
 VAULT_DIRS: tuple[str, ...] = (
     "harness",
     *(f"harness/{section}" for section in HARNESS_SECTIONS),
+    "harness/references",
     "projects",
     CONFIG_DIR,
 )
@@ -52,11 +53,11 @@ GITIGNORE_FILENAME = ".gitignore"
 # harness 目录的说明文件（空目录 git 不跟踪，用 README 保住结构语义）
 HARNESS_README_PATH = "harness/README.md"
 
-# 通用规则提炼 Skill：随 vault 同步并由物化阶段复制到 coding 工具记忆目录
-CURATION_SKILL_RELPATH = "harness/skills/rule-curation.md"
+# 金库升维 Skill：随 vault 同步，项目经验提炼为跨项目规则候选
+CURATION_SKILL_RELPATH = "harness/skills/vault-curation.md"
 
-# 个人本体层架构 Skill：说明 MEMORY.md 与 harness/memory 的结构、分类和维护规则
-ONTOLOGY_SKILL_RELPATH = "harness/skills/personal-ontology.md"
+# 个人本体层架构参考文档（不是 Skill）：说明 MEMORY.md 与 harness/memory 的结构与维护
+ONTOLOGY_SKILL_RELPATH = "harness/references/personal-ontology.md"
 
 # 日常记录总入口 Skill：判断该记成哪类资产，以及各自的写入/同步方式
 RECORDING_SKILL_RELPATH = "harness/skills/vault-recording.md"
@@ -151,11 +152,13 @@ HARNESS_README = """# harness/
 """
 
 CURATION_SKILL_TEMPLATE = """---
-name: rule-curation
-description: 读取个人金库规则/档案、在对话中提炼规则与踩坑、写入 vault 并记录使用效果。
+name: vault-curation
+description: TeamHarness 个人金库专用升维 Skill：项目经验提炼为规则/踩坑候选、查重、证据与行为对照；仅作用于金库资产，不适用于业务仓库 Git 流程。
 ---
 
-# 个人金库规则提炼 Skill
+# 个人金库升维 Skill
+
+> **适用范围**：只用于 TeamHarness 个人金库仓库及其资产（`harness/`、`projects/`）。业务代码仓库的分支、PR、提交、验收流程不适用本 Skill；不要把金库的请求分支/服务端审查规则套到业务仓库。
 
 ## 触发与读取位置
 
@@ -230,12 +233,9 @@ description: 读取个人金库规则/档案、在对话中提炼规则与踩坑
 - 定期用 `rule_audit` / `harness audit` 查看孤岛、效果异常、缺场景、重复与过时提醒；审计只给建议，不自动删除。
 """
 
-ONTOLOGY_SKILL_TEMPLATE = """---
-name: personal-ontology
-description: 个人本体层架构与维护规则：说明 MEMORY.md、harness/memory 分类、元数据、检索注入与夜间整理的关系。
----
+ONTOLOGY_SKILL_TEMPLATE = """# 个人本体层架构（参考文档，不是 Skill）
 
-# 个人本体层架构
+> **适用范围**：只描述 TeamHarness 个人金库的本体层结构；不适用于业务仓库，也不需要单独安装为 Skill。需要时由金库 `AGENTS.md` / `vault-recording` 按需引用。
 
 个人本体层回答“我是谁、我偏好什么、我正在关注什么”。这里定义结构、分类和维护约定，不保存具体个人事实；具体内容由本人或基于对话证据逐步补充，不要凭空编造。
 
@@ -282,12 +282,27 @@ description: 个人本体层架构与维护规则：说明 MEMORY.md、harness/m
 
 RECORDING_SKILL_TEMPLATE = """---
 name: vault-recording
-description: 个人金库日常记录总入口：判断经验、偏好、本体、技能、工具、提示词该记到哪，怎么查重、写入、同步和验证。
+description: TeamHarness 个人金库日常记录 Skill：判断何时判错、记录、升维与收尾同步，按类型写入项目/全局资产；仅作用于金库，不套用业务仓库 Git 流程。
 ---
 
 # 个人金库日常记录指引
 
+> **适用范围**：只用于 TeamHarness 个人金库仓库及其资产。业务代码仓库的 Git/PR/CI/发布流程与本 Skill 无关，禁止把金库同步规则套到业务仓库。
+
 日常对话中发现值得长期保留的内容时，先用本 Skill 判断资产类型，再按对应路径记录。不要把所有东西都写成规则，也不要把长期资产只留在对话里。
+
+## 触发时刻表（什么时候做什么）
+
+| 时机 | 动作 | 落到哪里 |
+|---|---|---|
+| 发现自己判断错 / 用户纠正 / 规则误导导致返工 | 立刻记录：先 `rule_feedback misleading/corrected`，再把可复用教训按“踩坑”写；**不要**把一次性报错或业务仓库操作规则升成全局 | 项目 `gotchas/` + `scenarios/`；必要时 `rule_submit kind=gotcha` |
+| 同一做法被重复验证有效 / 用户说“以后都这样” | 沉淀为规则候选或稳定偏好 | 项目规则 `projects/<p>/rules/`，跨项目用 `rule_submit` 候选 |
+| 用户透露稳定偏好、背景、常用语、描述对象 | 写个人档案 | `harness/memory/Mxxx.md`（全局） |
+| 项目有进展、决策、计划变化、任务收尾 | 更新项目信息（只写本项目） | `projects/<p>/docs/{progress,decisions,plan,todo}.md` |
+| 项目内经验确认可跨项目复用 | 升维：提交预升维候选，由服务端验收决定是否全局 | `rule_submit` 候选 → 夜间验收 |
+| 结束一轮工作 | 收尾自检：上面是否命中？命中则写入并按同步规则同步 | 金库 + `harness sync` |
+
+三层保障：业务仓库 `AGENTS.md` 的金库入口段（提醒先读金库） + 任务收尾自检（本时机表） + 纠错即触发（判错立刻记，不等用户提醒）。
 
 ## 什么时候值得记录
 
@@ -313,12 +328,12 @@ description: 个人金库日常记录总入口：判断经验、偏好、本体�
 | 可复用的操作流程 / 技能包 | 技能 skill | `harness/skills/<name>/SKILL.md`（可带 `references/`、`scripts/`、`assets/`） | 当前无专用写入 MCP/CLI，按目录规范手工创建/修改后随 vault 同步 |
 | 可调用脚本及其说明 | 工具 tool | `harness/tools/` | 当前无专用写入 MCP/CLI，手工放入并随 vault 同步 |
 | 提炼后的通用提示词 | 提示词 prompt | `harness/prompts/` | 当前无专用写入 MCP/CLI，手工放入并随 vault 同步 |
-| 本体层的结构、分类、读取与演化规则 | 本体架构 | `harness/skills/personal-ontology.md` | 属于架构资源，修改前确认与金库代码能力一致；不要往里写个人具体事实 |
+| 本体层的结构、分类、读取与演化规则 | 本体参考文档（非 Skill） | `harness/references/personal-ontology.md` | 属于架构资源，修改前确认与金库代码能力一致；不要往里写个人具体事实 |
 
 细分规则：
 
-- **规则 / 踩坑 / 场景**：按 `harness/skills/rule-curation.md` 的查重、升维、同轮自检和行为对照流程操作；踩坑必须附可回测场景，不能只写一段报错原文。
-- **个人本体内容**：按 `harness/skills/personal-ontology.md` 区分 `preference / profile / context / term / entity`；稳定内容进 `harness/memory/`，常驻摘要进 `MEMORY.md`，不确定的先用 `memory_remember` 写短期观察（只进本机侧车，不进 Git）。
+- **规则 / 踩坑 / 场景**：按 `harness/skills/vault-curation.md` 的查重、升维、同轮自检和行为对照流程操作；踩坑必须附可回测场景，不能只写一段报错原文。
+- **个人本体内容**：按 `harness/references/personal-ontology.md` 区分 `preference / profile / context / term / entity`；稳定内容进 `harness/memory/`，常驻摘要进 `MEMORY.md`，不确定的先用 `memory_remember` 写短期观察（只进本机侧车，不进 Git）。
 - **技能包**：新建或修改 `harness/skills/<name>/SKILL.md` 时保留 YAML frontmatter（`name`、`description` 写清触发条件），相对引用同目录的 `references/`、`scripts/`、`assets/`；不要修改各编码软件记忆目录里的物化副本。名称保持业务含义，不加具体软件名后缀。
 - **工具 / 提示词**：正文写清用途、输入输出和验证方式；脚本放对应目录并确保只依赖可公开内容，不放个人密钥。
 
@@ -347,43 +362,53 @@ description: 个人金库日常记录总入口：判断经验、偏好、本体�
 
 ENTRY_GUIDE_TEMPLATE = """# 个人金库协作入口
 
-本文件是开发软件 / 编码 Agent 进入个人金库的第一入口。用户把本目录（或 `harness/` 路径）交给你时，先读本文件，再按需读取技能文档。
+> **适用范围**：本文件及本仓库所有 Skill/规则只适用于 TeamHarness 个人金库（`harness/`、`projects/`）。业务代码仓库的 Git 分支、PR、提交、CI 流程不适用金库的同步与请求分支规则；禁止把金库规则写进全局偏好或套到其他项目。
+
+本文件是开发软件 / 编码 Agent 进入个人金库的第一入口。全局入口 Skill（`teamharness-entry`）会带实时金库路径，模型拿到路径后先读本文件，再按需安装和读取技能文档。
 
 ## 进入顺序
 
 1. 读 `harness/README.md`：了解资产布局与同步约定。
-2. 读 `harness/skills/vault-recording.md`：判断日常内容应该记成哪类资产、写到哪个路径。
-3. 做规则 / 经验提炼时读 `harness/skills/rule-curation.md`；涉及个人档案 / 本体时读 `harness/skills/personal-ontology.md`。
-4. 读 `MEMORY.md` 获取常驻本体背景；如果为空说明用户尚未填写，不要编造个人事实。
-5. 进入具体项目工作时，读 `projects/<项目>/docs/decisions.md`、`docs/todo.md` 以及该项目 `rules/`、`gotchas/`、`scenarios/`；新项目先登记（见下）。
+2. 按需安装金库 Skill（见下），至少安装 `vault-recording` 与 `vault-curation`（`harness/skills/`）；`personal-ontology` 只是 `harness/references/personal-ontology.md` 参考文档，不需要安装。
+3. 读 `harness/skills/vault-recording.md`：判断何时判错、记录、升维与收尾同步，以及写到哪个路径。
+4. 做规则 / 经验提炼时读 `harness/skills/vault-curation.md`；涉及个人档案 / 本体时参考 `harness/references/personal-ontology.md`。
+5. 读 `MEMORY.md` 获取常驻本体背景；如果为空说明用户尚未填写，不要编造个人事实。
+6. 进入具体项目工作时，先看 `projects/<项目>/project.yaml` 与 `docs/{overview,progress,plan,decisions,todo}.md`，再读该项目 `rules/`、`gotchas/`、`scenarios/`；新项目用 `harness project init/join` 接入（见下）。
 
 ## 按需安装 Skill
 
 - 目录式技能包在 `harness/skills/<name>/`：需要时把整个目录复制到当前开发软件自己的技能目录（如 `.agents/skills/<name>/`、`.trae/skills/<name>/`、`.claude/skills/<name>/`，以该软件约定为准），保留 `references/`、`scripts/`、`assets/` 的相对结构。
 - 平铺技能在 `harness/skills/<name>.md`：复制为 `<技能目录>/<name>/SKILL.md`。
-- 至少安装 `vault-recording`、`rule-curation`、`personal-ontology`；其他技能按任务需要安装。可用 `harness skill list` 查看、`harness skill install <name> --target <技能目录>` 安装。
+- 至少安装 `vault-recording`、`vault-curation`；其他技能按任务需要安装。可用 `harness skill list` 查看、`harness skill install <name> --target <技能目录>` 安装、`harness skill status --target <技能目录>` 检查漂移。
 - 各开发软件目录里的技能副本是物化产物，不要反向修改；要更新技能，先改金库源文件，再重新安装或物化。
+
+## 工具降级链（MCP → CLI → 直接读写文件）
+
+1. 优先用 MCP（`get_context` / `memory_search` / `asset_add` / `rule_submit` 等）；MCP 需要开发软件配置并启动 TH 的 MCP 入口（`harness mcp print` / `harness mcp setup` 生成配置）。
+2. MCP 不可用时用 CLI：`harness context`、`harness inject --write`、`harness project ...`、`harness asset add`、`harness rule submit`、`harness sync`。
+3. CLI 也不可用时，可直接读写本机金库 Markdown 源文件，但必须遵守路径、frontmatter、查重与证据约定，并在完成后提示用户同步。
 
 ## 记录与项目协作
 
-- 所有记录先按 `vault-recording` 的决策表确定类型和落点；规则 / 踩坑 / 场景 / 个人档案优先用 `asset_add` / `rule_submit` 或 CLI 写入本机金库；技能 / 工具 / 提示词按目录规范手工维护。
-- **项目登记**：首次使用某项目先运行 `harness project init <项目>`（或手工创建 `projects/<项目>/{rules,gotchas,scenarios,docs}` 并把项目名加入 `INDEX.md` 的 `projects` 列表）。
-- **项目规则 / 经验**：写进 `projects/<项目>/rules/`、`gotchas/`、`scenarios/`，不要直接写成全局规则；项目决策与待办写 `docs/decisions.md`、`docs/todo.md`。
+- 所有记录先按 `vault-recording` 的触发表确定类型和落点；规则 / 踩坑 / 场景 / 个人档案优先用 `asset_add` / `rule_submit` 或 CLI 写入本机金库；技能 / 工具 / 提示词按目录规范手工维护。
+- **项目接入**：首次接入已有业务仓库运行 `harness project join <仓库路径> [--name <项目>]`（或 `harness project init <项目> --repo <仓库路径>`）：建立 `projects/<项目>/project.yaml`（绑定本地代码仓）与 `docs/`（overview/progress/plan/decisions/todo），并在业务仓库 `AGENTS.md` 的 `<!-- teamharness:start/end -->` 标记段写入金库入口。
+- **项目规则 / 经验**：写进 `projects/<项目>/rules/`、`gotchas/`、`scenarios/`，不要直接写成全局规则；项目决策、计划、进度、待办写 `docs/`。
 - **资源升维**：在项目内验证可跨项目复用的经验，用 `rule_submit` / `harness rule submit` 提交预升维候选，由服务端夜间验收；跨项目直接写入 `harness/rules/` 前必须人工评审。
 - **个人本体**：稳定偏好 / 个人信息 / 常用语 / 描述对象写 `harness/memory/Mxxx.md`（全局）；跨设备常驻摘要由用户维护 `MEMORY.md`；不确定的临时信息用 `memory_remember` 写短期观察（只进本机侧车，不进 Git）。
 - 写入前先查重、带证据摘要、用 `supersedes` 替代旧口径；不写密钥、聊天原文和一次性上下文。
 
 ## 同步规则
 
-- 本机改动由桌面客户端或 `harness sync` 同步；客户端只推外部请求分支 `requests/<device_id>`（或配置的 Fork PR），不要直接向 `main` 推送或合并。
+- 本机金库改动由桌面客户端或 `harness sync` 同步；客户端只推外部请求分支 `requests/<device_id>`（或配置的 Fork PR），不要直接向 `main` 推送或合并。
 - 服务端夜间审查请求后决定接受、修改后合并或驳回，并记录来源；协作时不要绕过请求分支直接改远端主分支。
+- 以上同步规则仅针对金库仓库；业务代码仓库按该仓库自身的 Git/PR 约定执行。
 - 无法调用 MCP / CLI 时可以直接读写本机 vault 的 Markdown 源文件，但仍遵守路径、frontmatter、查重和证据约定；写完后提示用户同步。
 
 ## 当前工具入口提示
 
 - 规则 / 踩坑 / 场景 / 档案：MCP `asset_add` / `rule_submit` / `rule_feedback` 或 CLI `harness asset add`、`harness rule submit`、`harness rule feedback`。
-- 项目：`harness project init <项目>`；技能：`harness skill list`、`harness skill install <name> --target <技能目录>`。
-- 同步与状态：桌面客户端，或 `harness status` / `harness sync`。
+- 项目：`harness project init <项目> [--repo <仓库>]`、`harness project join <仓库> [--name <项目>]`；技能：`harness skill list`、`harness skill install <name> --target <技能目录>`、`harness skill status --target <技能目录>`。
+- 上下文与同步：`harness context` / `harness inject --write`、桌面客户端，或 `harness status` / `harness sync`。
 """
 
 
@@ -459,6 +484,8 @@ def vault_config_content(account: str) -> str:
             "auto_commit": True,
             # 两侧都改时保留本机版本，远端整份落到 sync-conflicts/<时间戳>/
             "conflict_policy": "local_wins",
+            # 请求审查策略：manual=严格 PR（默认，不自动合并裸请求分支）；auto=基座阶段显式开启
+            "review_policy": "manual",
         },
         "materialize": {
             # 默认不覆盖本机已有文件，保护用户手改

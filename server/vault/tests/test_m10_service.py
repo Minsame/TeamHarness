@@ -52,7 +52,10 @@ def _init_pair(remote: Path, tmp_path: Path) -> tuple[Path, Path]:
     machine_a = make_clone(remote, tmp_path / "machine-a", name="dev-a")
     seed_commit(
         machine_a,
-        {"harness/rules/R001.md": "---\ntitle: 初始\n---\n初始规则\n"},
+        {
+            "harness/rules/R001.md": "---\ntitle: 初始\n---\n初始规则\n",
+            ".teamharness/vault.yaml": "sync:\n  review_policy: auto\n",
+        },
         message="init",
     )
     assert git_ops.push(machine_a, set_upstream=True)
@@ -102,7 +105,7 @@ def test_sync_rebuilds_graph_without_committing_sidecar(
 
     # 客户端推送形成请求分支，需服务端审查合并进 main 后另一台机器才能拉到
     server = make_clone(remote_repo, tmp_path / "server", name="server")
-    report = request_review.review_requests(server, remote="origin", write_audit=False)
+    report = request_review.review_requests(server, remote="origin", write_audit=False, policy="auto")
     assert report["merged"] == 1, report
     # 服务端夜间在审查合并后由自己的收尾同步把 main 推回远端
     assert git_ops.push(server, set_upstream=True)

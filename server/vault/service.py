@@ -354,7 +354,7 @@ def run_nightly(
     stage_ctx = StageContext(root=root, llm=llm, now=now)
 
     try:
-        pre = run_stage(root, "sync", ctx=stage_ctx, remote=remote)
+        pre = run_stage(root, "sync", ctx=stage_ctx, remote=remote, push_enabled=False)
     except Exception as exc:  # noqa: BLE001 - 拉取异常转成可读失败结果
         return ServiceResult(
             ok=False,
@@ -430,7 +430,7 @@ def run_nightly(
     detail["graph"] = _refresh_graph(root)
 
     try:
-        post = run_stage(root, "sync", ctx=stage_ctx, remote=remote)
+        post = run_stage(root, "sync", ctx=stage_ctx, remote=remote, allow_protected=True)
     except Exception as exc:  # noqa: BLE001 - 回推异常按失败处理，但不丢已有结果
         _append_log(f"[push] failed {exc}")
 
