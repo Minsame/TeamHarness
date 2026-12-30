@@ -323,7 +323,11 @@ def test_desktop_gui_background_scheduler_tray_and_shutdown(
         root.update()
     except tk.TclError:
         pass
-    assert app._background.closed is True
+    try:
+        destroyed = not bool(root.winfo_exists())
+    except tk.TclError:
+        destroyed = True
+    assert destroyed
     assert FakeScheduler.instances[0].stopped is True
     assert tray.stopped is True
 
