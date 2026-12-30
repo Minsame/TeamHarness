@@ -285,14 +285,22 @@ def _head_identity(pr: dict[str, Any]) -> tuple[str, str, str]:
     return str(pr.get("source_branch") or ""), "", ""
 
 
-def _gitee_reviewers(pr: dict[str, Any]) -> list[dict[str, Any]]:
-    rows = pr.get("assignees") if isinstance(pr.get("assignees"), list) else []
-    reviewers: list[dict[str, Any]] = []
+def _gitee_members(pr: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    rows = pr.get(key) if isinstance(pr.get(key), list) else []
+    members: list[dict[str, Any]] = []
     for item in rows:
         if isinstance(item, dict):
             login = str(item.get("login") or item.get("name") or "")
-            reviewers.append({"login": login, "accepted": bool(item.get("accept"))})
-    return reviewers
+            members.append({"login": login, "accepted": bool(item.get("accept"))})
+    return members
+
+
+def _gitee_reviewers(pr: dict[str, Any]) -> list[dict[str, Any]]:
+    return _gitee_members(pr, "assignees")
+
+
+def _gitee_testers(pr: dict[str, Any]) -> list[dict[str, Any]]:
+    return _gitee_members(pr, "testers")
 
 
 def _github_reviewers(upstream_url: str, number: int | str) -> list[dict[str, Any]]:
@@ -311,12 +319,17 @@ def pull_request_review_status(
     """读取平台 PR 状态并判定审批是否满足（Gitee 看 assignees.accept，GitHub 看 reviews）。"""
     platform = platform_of(upstream_url)
     pr = get_pull_request(upstream_url, number)
+    testers: list[dict[str, Any]] = []
+    declared_testers = 0
     if platform == "gitee":
         reviewers = _gitee_reviewers(pr)
+        testers = _gitee_testers(pr)
         try:
             declared = int(pr.get("assignees_number") or 0)
+            declared_testers = int(pr.get("testers_number") or 0)
         except (TypeError, ValueError):
             declared = 0
+            declared_testers = 0
     else:
         reviewers = _github_reviewers(upstream_url, number)
         declared = 0
@@ -325,6 +338,8 @@ def pull_request_review_status(
     except (TypeError, ValueError):
         required = max(1, declared)
     approved_count = sum(1 for item in reviewers if item.get("accepted"))
+    required_testers = max(1, declared_testers) if testers else 0
+    tested_count = sum(1 for item in testers if item.get("accepted"))
     state = str(pr.get("state") or "").lower()
     draft = bool(pr.get("draft"))
     mergeable = pr.get("mergeable")
@@ -334,6 +349,8 @@ def pull_request_review_status(
         reason = "draft_pr"
     elif approved_count < required:
         reason = f"approval_pending({approved_count}/{required})" if reviewers else "no_reviewer_assigned"
+    elif required_testers and tested_count < required_testers:
+        reason = f"testing_pending({tested_count}/{required_testers})"
     elif mergeable is False:
         reason = "not_mergeable"
     else:
@@ -343,6 +360,7 @@ def pull_request_review_status(
         "platform": platform, "number": number, "state": state, "draft": draft,
         "mergeable": mergeable, "head_ref": ref, "head_owner": owner, "head_sha": head_sha,
         "reviewers": reviewers, "approved_count": approved_count, "required": required,
+        "testers": testers, "tested_count": tested_count, "required_testers": required_testers,
         "approved": reason == "approved", "reason": reason,
     }
 

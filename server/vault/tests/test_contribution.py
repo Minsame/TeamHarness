@@ -333,6 +333,35 @@ def test_gitee_pull_request_payload_and_review_status(monkeypatch: pytest.Monkey
     assert merge_call["payload"]["merge_method"] == "merge"
 
 
+def test_gitee_testers_must_accept_before_approved(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITEE_TOKEN", "gitee-token")
+    pr = {
+        "number": 13, "state": "open", "draft": False, "mergeable": True,
+        "assignees_number": 1, "assignees": [{"login": "alice", "accept": True}],
+        "testers_number": 1, "testers": [{"login": "alice", "accept": False}],
+        "head": {"ref": "requests/dev", "sha": "abc123", "repo": {"full_name": "owner/repo"}},
+    }
+
+    def fake_request(method, endpoint, *, token, payload=None, platform):  # noqa: ANN001
+        return pr
+
+    monkeypatch.setattr(contribution, "_request_json", fake_request)
+    pending = contribution.pull_request_review_status(
+        "https://gitee.com/owner/repo.git", 13, required_approvals=1
+    )
+    assert pending["approved"] is False
+    assert pending["approved_count"] == 1 and pending["required"] == 1
+    assert pending["tested_count"] == 0 and pending["required_testers"] == 1
+    assert pending["reason"] == "testing_pending(0/1)"
+
+    pr["testers"] = [{"login": "alice", "accept": True}]
+    passed = contribution.pull_request_review_status(
+        "https://gitee.com/owner/repo.git", 13, required_approvals=1
+    )
+    assert passed["approved"] is True and passed["reason"] == "approved"
+    assert passed["tested_count"] == 1 and passed["required_testers"] == 1
+
+
 def test_github_review_status_uses_latest_review_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "gh-token")
     pr = {
