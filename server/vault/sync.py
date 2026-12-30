@@ -251,8 +251,9 @@ def _reconcile_diverged_target(
         detail = f"已合并远端请求分支 {target_sha[:8]} 的历史与独有改动"
     if not merged:
         return False, f"合并远端请求分支 {target_sha[:8]} 历史失败"
-    if _commit_merged_target(base, target_sha, result.disabled_projects):
-        result.committed = True
+    if not _commit_merged_target(base, target_sha, result.disabled_projects):
+        return False, f"提交请求分支 {target_sha[:8]} 合并结果失败"
+    result.committed = True
     result.steps.append(SyncStep("合并请求分支", True, detail))
     return True, ""
 
@@ -287,8 +288,7 @@ def _apply_target_change(
             target.unlink()
     else:
         content = git_ops.read_file_at(base, target_sha, rel_path)
-        if content:
-            _write_text(base / rel_path, content)
+        _write_text(base / rel_path, content)
     result.taken_from_remote.append(rel_path)
 
 
@@ -305,11 +305,7 @@ def _same_content(
     remote_text = git_ops.read_file_at(base, remote_ref, rel_path)
     if not remote_text or not local_path.is_file():
         return False
-    try:
-        local_text = local_path.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return local_text == remote_text
+    return local_path.read_text(encoding="utf-8") == remote_text
 
 
 def _commit_merged_target(base: Path, remote_sha: str, disabled: list[str]) -> bool:
