@@ -247,6 +247,7 @@ def test_desktop_gui_background_scheduler_tray_and_shutdown(
             self.started = False
             self.stopped = False
             self._running = False
+            self.status_last_error = ""
             FakeScheduler.instances.append(self)
 
         def start(self) -> None:
@@ -264,7 +265,7 @@ def test_desktop_gui_background_scheduler_tray_and_shutdown(
                 "next_run_at": "",
                 "next_run_label": "",
                 "last_result": None,
-                "last_error": "",
+                "last_error": self.status_last_error,
             }
 
     class FakeTray:
@@ -315,6 +316,12 @@ def test_desktop_gui_background_scheduler_tray_and_shutdown(
     app._scheduler_queue.put({"kind": "sync", "ok": True, "message": "后台完成"})
     app._poll_background_queue()
     assert "后台同步：成功" in app.result_box.get("1.0", "end")
+
+    FakeScheduler.instances[0].status_last_error = "推送失败：non-fast-forward"
+    app._update_scheduler_display()
+    assert "最近失败：推送失败：non-fast-forward" in app.schedule_status_var.get()
+    assert str(app.schedule_status_label.cget("foreground")) == "#dc2626"
+    assert "后台任务失败：推送失败" in FakeTray.instances[0].tooltips[-1]
 
     tray = FakeTray.instances[0]
     assert set(tray.actions) == {"show", "hide", "sync", "nightly", "quit"}

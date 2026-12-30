@@ -340,7 +340,7 @@ def changed_status(path: Path | str, base: str, target: str) -> dict[str, str]:
     """
     if not is_repo(path) or not base or not target:
         return {}
-    completed = run_git(["diff", "--name-status", "-z", base, target], cwd=path)
+    completed = run_git(["diff", "--name-status", "--no-renames", "-z", base, target], cwd=path)
     if completed.returncode != 0:
         return {}
 

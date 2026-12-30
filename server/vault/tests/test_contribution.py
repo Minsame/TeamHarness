@@ -262,6 +262,43 @@ def test_sync_uses_remote_main_when_local_branch_differs_and_never_force_pushes(
 
 
 @requires_git
+def test_sync_reconciles_diverged_request_branch_without_force(
+    remote_repo: Path, tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_origin(remote_repo, tmp_path, {"AGENTS.md": "v1\n", "README.md": "base\n"})
+    machine = make_clone(remote_repo, tmp_path / "machine", name="dev-a")
+    assert main(["login", "alice", "--local-root", str(machine)]) == 0
+    req_branch = contribution.request_branch(load_profile("alice").device_id)
+
+    old_req = make_clone(remote_repo, tmp_path / "old-request", name="dev-a")
+    seed_commit(old_req, {"AGENTS.md": "remote-only\n", "README.md": "remote-conflict\n"})
+    assert git_ops.push(old_req, branch="main", target_branch=req_branch)
+    main_before = git_ops.rev_parse(remote_repo, "refs/heads/main")
+    _write(machine / "README.md", "local-conflict\n")
+    _write(machine / "harness" / "rules" / "R001.md", "local rule\n")
+
+    push_calls: list[dict[str, object]] = []
+    real_push = git_ops.push
+
+    def spy_push(*args, **kwargs):  # noqa: ANN002, ANN003
+        push_calls.append(dict(kwargs))
+        return real_push(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "push", spy_push)
+    result = service.run_sync("alice")
+
+    assert result.ok is True, result.detail
+    assert (machine / "AGENTS.md").read_text(encoding="utf-8") == "remote-only\n"
+    assert (machine / "README.md").read_text(encoding="utf-8") == "local-conflict\n"
+    assert (machine / "harness" / "rules" / "R001.md").is_file()
+    assert all(not call.get("force") for call in push_calls)
+    assert git_ops.rev_parse(remote_repo, f"refs/heads/{req_branch}") == git_ops.head_sha(machine)
+    assert git_ops.rev_parse(remote_repo, "refs/heads/main") == main_before
+    conflict = Path(result.detail["sync"]["conflict_dir"])
+    assert (conflict / "README.md").read_text(encoding="utf-8") == "remote-conflict\n"
+
+
+@requires_git
 def test_sync_fast_forwards_remote_tree_empty_commit(
     remote_repo: Path, tmp_path: Path, app_home: Path
 ) -> None:

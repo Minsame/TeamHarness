@@ -575,13 +575,14 @@ class DesktopApp:
             ttk.Entry(row, textvariable=self.nightly_at_var, width=8).pack(side="left")
 
         self.schedule_status_var = tk.StringVar(value="")
-        ttk.Label(
+        self.schedule_status_label = ttk.Label(
             frame,
             textvariable=self.schedule_status_var,
             foreground="#1f5fbf",
             wraplength=760,
             justify="left",
-        ).pack(anchor="w", pady=(10, 0))
+        )
+        self.schedule_status_label.pack(anchor="w", pady=(10, 0))
         ttk.Label(
             frame,
             text="后台任务由本程序运行时执行；隐藏到托盘可继续运行，关闭窗口或托盘退出即停止，不注册系统计划任务。",
@@ -973,15 +974,25 @@ class DesktopApp:
         if not hasattr(self, "schedule_status_var"):
             return
         status = self._background.snapshot()
+        last_error = str(status.get("last_error") or "").strip()
         if status.get("running"):
             text = "后台调度：运行中（关闭窗口或托盘退出将停止）"
             label = str(status.get("next_run_label") or "").strip()
             if label:
                 text += f"；下次夜间整理：{label}"
-            self._background.set_tooltip("个人金库 - 后台调度运行中")
+            if last_error:
+                text += f"；最近失败：{last_error}"
+                self._background.set_tooltip(f"个人金库 - 后台任务失败：{last_error}")
+            else:
+                self._background.set_tooltip("个人金库 - 后台调度运行中")
         else:
             text = "后台调度：未启动（完成引导并初始化金库后随程序启动）"
+            if last_error:
+                text += f"；最近失败：{last_error}"
             self._background.set_tooltip("个人金库")
+        self.schedule_status_label.configure(
+            foreground="#dc2626" if last_error else "#1f5fbf"
+        )
         self.schedule_status_var.set(text)
 
     def _on_hide_to_tray(self) -> None:

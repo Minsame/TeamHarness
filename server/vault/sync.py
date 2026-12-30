@@ -185,7 +185,13 @@ def _push_with_error(
     target_branch: str = "",
     set_upstream: bool = False,
     force: bool = False,
+    result: SyncResult | None = None,
 ) -> tuple[bool, str]:
+    dest_branch = target_branch or branch
+    if result is not None and dest_branch not in ("main", "master"):
+        merged, detail = _reconcile_diverged_target(base, remote, dest_branch, result)
+        if not merged:
+            return False, detail or "请求分支历史合并失败"
     errors: list[str] = []
     kwargs = {
         "remote": remote,
@@ -199,6 +205,119 @@ def _push_with_error(
         kwargs["force"] = True
     pushed = git_ops.push(base, **kwargs)
     return pushed, _git_error_detail(errors)
+
+
+def _reconcile_diverged_target(
+    base: Path,
+    remote: str,
+    target_branch: str,
+    result: SyncResult,
+) -> tuple[bool, str]:
+    """把领先/分叉的远端请求分支历史并进本地，避免 non-fast-forward 拒绝。
+
+    请求分支可能留着旧客户端提交，而本地 main 已被重置或快进到别的历史。
+    不能强推覆盖远端提交；这里按与 main 相同的规则做逐文件三向裁决：
+    远端独有改动取远端，双方都改保留本地并留档，再用 -s ours 记入第二父提交。
+    """
+    target_ref = _remote_ref(remote, target_branch)
+    target_sha = git_ops.rev_parse(base, target_ref)
+    head_sha = git_ops.head_sha(base)
+    if not target_sha or not head_sha or target_sha == head_sha:
+        return True, ""
+    if _is_ancestor(base, target_sha, head_sha):
+        return True, ""
+    base_sha = git_ops.merge_base(base, head_sha, target_sha)
+    conflict_dir = Path(result.conflict_dir) if result.conflict_dir else (
+        base / CONFLICT_DIRNAME / _timestamp()
+    )
+    if not base_sha:
+        archived = _archive_whole_tree(base, target_sha, conflict_dir)
+        result.conflict_dir = str(conflict_dir)
+        result.archived.append("<请求分支整棵树>")
+        merged = _merge_history_keep_local(base, target_sha, unrelated=True)
+        detail = f"无共同历史，远端请求分支 {archived} 个文件已留档"
+    else:
+        result.conflict_dir = str(conflict_dir)
+        local_changes = git_ops.changed_status(base, base_sha, head_sha)
+        target_changes = git_ops.changed_status(base, base_sha, target_sha)
+        for rel_path, status in target_changes.items():
+            if rel_path in local_changes:
+                _keep_local_target_change(
+                    base, target_sha, rel_path, status, conflict_dir, result
+                )
+            else:
+                _apply_target_change(base, target_sha, rel_path, status, result)
+        merged = _merge_history_keep_local(base, target_sha)
+        detail = f"已合并远端请求分支 {target_sha[:8]} 的历史与独有改动"
+    if not merged:
+        return False, f"合并远端请求分支 {target_sha[:8]} 历史失败"
+    if _commit_merged_target(base, target_sha, result.disabled_projects):
+        result.committed = True
+    result.steps.append(SyncStep("合并请求分支", True, detail))
+    return True, ""
+
+
+def _keep_local_target_change(
+    base: Path,
+    target_sha: str,
+    rel_path: str,
+    status: str,
+    conflict_dir: Path,
+    result: SyncResult,
+) -> None:
+    result.kept_local.append(rel_path)
+    if status == _DELETED:
+        conflict_dir.mkdir(parents=True, exist_ok=True)
+        _write_text(
+            conflict_dir / f"{rel_path}.remote-deleted",
+            "远端请求分支已删除此文件，本机改动被保留。\n",
+        )
+        result.archived.append(rel_path)
+    elif not _same_content(base / rel_path, target_sha, base, rel_path):
+        if _archive_remote_version(base, target_sha, rel_path, conflict_dir):
+            result.archived.append(rel_path)
+
+
+def _apply_target_change(
+    base: Path, target_sha: str, rel_path: str, status: str, result: SyncResult
+) -> None:
+    if status == _DELETED:
+        target = base / rel_path
+        if target.exists():
+            target.unlink()
+    else:
+        content = git_ops.read_file_at(base, target_sha, rel_path)
+        if content:
+            _write_text(base / rel_path, content)
+    result.taken_from_remote.append(rel_path)
+
+
+def _is_ancestor(base: Path, ancestor: str, descendant: str) -> bool:
+    completed = git_ops.run_git(
+        ["merge-base", "--is-ancestor", ancestor, descendant], cwd=base
+    )
+    return completed.returncode == 0
+
+
+def _same_content(
+    local_path: Path, remote_ref: str, base: Path, rel_path: str
+) -> bool:
+    remote_text = git_ops.read_file_at(base, remote_ref, rel_path)
+    if not remote_text or not local_path.is_file():
+        return False
+    try:
+        local_text = local_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return local_text == remote_text
+
+
+def _commit_merged_target(base: Path, remote_sha: str, disabled: list[str]) -> bool:
+    return git_ops.commit_all(
+        base,
+        f"harness sync: 合并请求分支历史 {remote_sha[:8]}",
+        exclude_projects=disabled,
+    )
 
 
 def build_plan(
@@ -530,6 +649,7 @@ def sync(
             branch=local_branch,
             target_branch=target_branch,
             set_upstream=not custom_target,
+            result=result,
         )
         result.pushed = pushed
         result.steps.append(
@@ -593,7 +713,7 @@ def sync(
         if push_enabled:
             pushed, push_err = _push_with_error(
                 base, remote=target_remote, branch=local_branch,
-                target_branch=target_branch,
+                target_branch=target_branch, result=result,
             )
             result.pushed = pushed
             result.steps.append(
@@ -628,7 +748,7 @@ def sync(
             return result
         pushed, push_err = _push_with_error(
             base, remote=target_remote, branch=local_branch,
-            target_branch=target_branch,
+            target_branch=target_branch, result=result,
         )
         result.pushed = pushed
         result.steps.append(
@@ -738,7 +858,7 @@ def sync(
     if push_enabled:
         pushed, push_err = _push_with_error(
             base, remote=target_remote, branch=local_branch,
-            target_branch=target_branch,
+            target_branch=target_branch, result=result,
         )
         result.pushed = pushed
         result.steps.append(
