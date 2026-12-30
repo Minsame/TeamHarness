@@ -186,19 +186,20 @@ uv run --extra tray pyinstaller deploy/vault_desktop.spec --noconfirm --clean
 # 产物：dist/personal-vault/personal-vault.exe（约 35 MB 目录，zip 后更小）
 ```
 
-- **首次启动分步引导**：缺少配置或旧配置尚未完成引导时进入四步向导（选择使用方式 → 填写本机档案 / Git 仓库地址 / 本机保存位置 / 贡献方式 → 初始化或跳过 → 完成进入主界面）。第 4 步默认勾选“安装自动任务”，完成时按模式注册计划任务（客户端登录后后台同步，服务端另含每日夜间整理），由系统计划任务无窗口执行、无需常开窗口；安装失败会提示并可在“同步与计划”页重试。旧 `desktop.yaml` 会自动回填已有字段；完成后写入 `onboarding_completed: true`，后续启动直接进入主界面。主界面顶部「使用引导」可随时重新打开，返回主界面不丢原配置；`基本配置` 页也可随时修改贡献方式。
+- **首次启动分步引导**：缺少配置或旧配置尚未完成引导时进入四步向导（选择使用方式 → 填写本机档案 / Git 仓库地址 / 本机保存位置 / 贡献方式 → 初始化或跳过 → 完成进入主界面）。第 4 步说明后台调度规则：后台同步与夜间整理只在本程序运行时执行，隐藏到托盘可继续运行，关闭窗口或托盘退出即停止，不注册 Windows 计划任务；完成时尝试清理旧版遗留计划任务。旧 `desktop.yaml` 会自动回填已有字段；完成后写入 `onboarding_completed: true`，后续启动直接进入主界面。主界面顶部「使用引导」可随时重新打开，返回主界面不丢原配置；`基本配置` 页也可随时修改贡献方式。
+- **应用内后台调度与托盘**：程序启动且金库目录就绪后，按配置执行一次启动同步；服务端模式按 `nightly_at` 在程序运行期间触发平台夜间整理。主界面顶部和「同步与计划」页可「隐藏到托盘」；托盘菜单包含打开主界面 / 隐藏到托盘 / 立即同步 / 立即夜间整理（仅服务端）/ 退出并停止后台任务。关闭主窗口等同于完全退出，会停止后台调度与托盘；「同步与计划」保留「清理旧版计划任务」入口。无托盘依赖或环境不可用时降级为窗口内后台调度，关闭窗口同样退出。
 - **外部贡献方式（客户端永不直推 main）**：两种方式都先形成带来源的请求，由服务端夜间审查后决定接受、修改合并或驳回：
   - **直接推送请求分支**（默认）：客户端把自己的提交推到上游仓库的 `requests/<device_id>`；配置了 `GITHUB_TOKEN`/`GH_TOKEN` 或 `GITEE_TOKEN` 时会幂等创建同仓库 PR（已有同源开放 PR 直接复用），否则给出 PR 手动创建链接并提示原因。贡献者需要对自己的 SSH 公钥/令牌有上游仓库推送权限（协作者）。
   - **Fork 仓库并提交 PR**：填写 Fork 仓库地址或贡献者账号，客户端推到自己的 Fork 同名请求分支；配置令牌时自动创建 PR，否则给出 compare 手动创建链接。贡献者只需自己的仓库与账号。
   - 令牌只从环境变量读取，不写配置。`manual`（默认严格 PR）策略下：裸请求分支不合并；开放 PR 先读平台审批状态（Gitee 读审查人 `assignees[].accept`/`assignees_number` 与测试人 `testers[].accept`/`testers_number`，GitHub 读最新 review 的 `APPROVED`，至少 `sync.required_approvals` 人通过），审查或测试未通过则跳过并写原因；审批通过且敏感路径/陈旧冲突校验通过后，调用平台 PR 合并 API（Gitee/GitHub 均为 `PUT .../pulls/{number}/merge`）合入 `main`，再把服务端本机快进到新 `main`。`auto` 为基座阶段显式开启的本地自动合并。敏感路径（`secret/`、`.env`、私钥、`distilled/`）和与 `main` 新改动重叠的请求一律拒绝；审计写入 `distilled/requests/`。平台侧建议把 `main` 设为保护分支（仅服务端管理员可推送/合并 PR）。
 - **本机使用 / 常开整理两种入口**：在引导第 1 步或重新打开引导时选择，底层对应原来的客户端 / 服务端模式。本机使用只做同步、物化和状态查看；常开整理额外负责夜间提炼、合并规则和个人画像。
-- **账号默认取当前电脑名**：账号只是本机 profile 名称（隔离 device_id、默认 vault 目录与本地观察库），不是 Git 账号或密码；多台机器可各用各的电脑名，同一个 vault 仍可同步。操作失败时界面会弹出并展示具体原因（例如目录非空、不是 Git 仓库、计划任务安装失败、物化错误），底部结果区同时保留完整明细。
-- **状态页先给健康结论和下一步动作**：就绪面板依次提示金库初始化、远端配置、SSH 公钥、模型配置、计划任务、最近运行结果、冲突留档和编码工具探测；正常 / 注意 / 异常分色，异常项直接提供初始化、查看公钥、配置模型、安装任务、重试同步、夜间整理、物化或查看冲突按钮。
+- **账号默认取当前电脑名**：账号只是本机 profile 名称（隔离 device_id、默认 vault 目录与本地观察库），不是 Git 账号或密码；多台机器可各用各的电脑名，同一个 vault 仍可同步。操作失败时界面会弹出并展示具体原因（例如目录非空、不是 Git 仓库、后台同步失败、物化错误），底部结果区同时保留完整明细。
+- **状态页先给健康结论和下一步动作**：就绪面板依次提示金库初始化、远端配置、SSH 公钥、模型配置、应用内后台调度、最近运行结果、冲突留档和编码工具探测；正常 / 注意 / 异常分色，异常项直接提供初始化、查看公钥、配置模型、重试同步、夜间整理、物化或查看冲突按钮。
 - **SSH 公钥辅助与同步稳定性**：填写 `git@...` / `ssh://...` 仓库地址并首次保存时，程序自动检查本机 `~/.ssh`（优先 `id_ed25519`，其次 `id_ecdsa` / `id_rsa`）；没有密钥就生成 ed25519 密钥（`HARNESS_SSH_DIR` 可覆盖目录），并弹窗显示公钥和复制按钮，照提示添加到 Gitee / GitHub / GitLab 账号即可。之后可随时点「基本配置 → SSH 公钥」再次查看 / 复制；拉取仓库遇到 `Permission denied (publickey)` 时会给出中文说明并自动弹出公钥窗口。git 子进程默认禁用交互式账号提示、首次连接自动接受新主机指纹（`StrictHostKeyChecking=accept-new`，已有配置可覆盖），避免后台任务因提示卡住；fetch / push 失败会在结果里带出具体 git 原因；执行同步 / 物化 / 安装任务期间动作按钮会暂时禁用，结束后自动恢复。
 - **服务端模式模型配置**：提供 OpenAI、DeepSeek、Moonshot、通义千问、vLLM 等兼容接口和 Anthropic Claude 预设，选择后自动填入常用接口地址和模型名；密钥只写本地 `%APPDATA%\harness\llm.env`，界面不回显完整密钥，可点「测试连接」发起一次最小请求验证账号、地址和模型是否可用。未配置模型时夜间整理只做确定性预筛。
-- 配置文件 `%APPDATA%\harness\desktop.yaml`（`HARNESS_HOME` 可覆盖）；界面按「基本配置 / 同步与计划 / 模型配置（仅常开整理）/ 状态与日志」标签分区，顶部有「使用引导」和右上角问号说明。
-- 立即同步 / 立即夜间整理与计划任务走同一个 `service.run_once` 入口，同样写 `logs/service.log` 与 `service/last-run.json`；打包后的 exe 由计划任务以 `personal-vault.exe --run-service run ...` 无窗口运行。
-- 只支持 Windows 计划任务；其他系统仍可用 CLI `harness service` 之外的命令手动 sync / nightly，或自行配置 cron 调用 `harness service run`。
+- 配置文件 `%APPDATA%\harness\desktop.yaml`（`HARNESS_HOME` 可覆盖）；界面按「基本配置 / 同步与计划 / 模型配置（仅常开整理）/ 状态与日志」标签分区，顶部有「使用引导」「隐藏到托盘」和右上角问号说明。
+- 应用内调度、立即同步 / 立即夜间整理与命令行 `harness service run` 走同一个 `service.run_once` 入口，同样写 `logs/service.log` 与 `service/last-run.json`；打包后的 exe 仍保留 `--run-service` 兼容入口，但桌面端不再自动安装或依赖计划任务。
+- 托盘依赖 `pystray` + `Pillow`（打包 spec 已包含），Windows 下开箱可用；缺少依赖时降级为窗口内后台调度。命令行 `harness service install / uninstall` 仍保留用于显式创建或清理旧式计划任务，桌面端首次完成引导和「同步与计划」页可清理旧版 `HarnessVaultSync / HarnessVaultNightly` 残留。
 
 ### 旧仓库迁移
 
@@ -247,7 +248,7 @@ harness dossier demo --account alice            # 起草项目档案（有模型
 harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/（只覆盖托管且未被手改的文件）
 ```
 
-需要每天自动跑「拉取 → 分析 → 合入回推」时，用 `harness service install --mode nightly --account alice --at 03:00 --env-file <模型配置>` 注册计划任务（见上文「后台同步服务」）。
+需要每天自动跑「拉取 → 分析 → 合入回推」时，推荐在常开主机运行桌面程序并选择服务端模式（应用内调度按 `nightly_at` 执行，关闭窗口/退出即停止）；也仍可用 `harness service install --mode nightly --account alice --at 03:00 --env-file <模型配置>` 显式注册计划任务（见上文「后台同步服务」）。
 
 模型通过 `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` 配置；不配置时 `analyze` 只做确定性预筛，`dossier` 出确定性草稿。
 

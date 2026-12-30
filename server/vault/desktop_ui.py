@@ -12,6 +12,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 from server.vault import contribution, desktop, rule_health, service
+from server.vault.desktop_background import DesktopBackground
 
 
 class _Tooltip:
@@ -50,10 +51,28 @@ class _Tooltip:
 
 
 class DesktopApp:
-    def __init__(self, root: tk.Tk, config: desktop.DesktopConfig | None = None) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        config: desktop.DesktopConfig | None = None,
+        *,
+        enable_background: bool = False,
+    ) -> None:
         self.root = root
         self.config = config
         self.mode = config.mode if config else ""
+        self._enable_background = bool(enable_background)
+        self._scheduler_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._background = DesktopBackground(
+            root,
+            enabled=self._enable_background,
+            get_config=lambda: self.config,
+            result_queue=self._scheduler_queue,
+            actions={"sync": self._on_sync, "nightly": self._on_nightly},
+            on_tray_unavailable=lambda: messagebox.showinfo(
+                "隐藏到托盘", "当前环境托盘不可用；关闭窗口将直接退出并停止后台任务。"
+            ),
+        )
         self.root.title("个人金库")
         self.root.geometry("920x680")
         self.root.minsize(760, 560)
@@ -70,6 +89,8 @@ class DesktopApp:
             self._show_onboarding()
         else:
             self._show_main()
+        if self._enable_background:
+            self.root.after(300, self._poll_background_queue)
 
     def _clear(self) -> None:
         self._action_buttons = []
@@ -102,7 +123,6 @@ class DesktopApp:
         self.wizard_fork_url_var = tk.StringVar(value=base.fork_url)
         self.wizard_contributor_var = tk.StringVar(value=base.contributor_account)
         self.wizard_status_var = tk.StringVar(value="")
-        self.wizard_auto_schedule_var = tk.BooleanVar(value=True)
 
     def _show_onboarding(self) -> None:
         self._clear()
@@ -232,7 +252,7 @@ class DesktopApp:
             ("本机保存位置", cfg.local_root or desktop.default_local_root(cfg.account)),
             ("贡献方式", contribution.MODE_LABELS.get(cfg.contribution_mode, cfg.contribution_mode)),
             ("初始化", "已完成" if self._wizard_bootstrapped else "稍后处理"),
-            ("自动任务", "完成时安装" if self.wizard_auto_schedule_var.get() else "暂不安装"),
+            ("后台调度", "程序运行时生效"),
         )
         if cfg.contribution_mode == contribution.MODE_FORK:
             rows = (*rows[:5], ("Fork 信息", cfg.fork_url or cfg.contributor_account or ""), *rows[5:])
@@ -243,18 +263,14 @@ class DesktopApp:
             ttk.Label(summary, text=value, wraplength=620, justify="left").grid(
                 row=row, column=1, sticky="w", pady=4
             )
-        ttk.Checkbutton(
-            body,
-            text="安装自动任务（登录后后台同步；服务端模式另含每日夜间整理）",
-            variable=self.wizard_auto_schedule_var,
-        ).pack(anchor="w", pady=(14, 0))
         ttk.Label(
             body,
-            text="自动任务由系统计划任务无窗口运行，不需要一直打开本窗口；之后也可在“同步与计划”里安装或卸载。",
+            text="后台同步和夜间整理由本程序运行时执行，不会注册 Windows 计划任务；"
+            "隐藏到托盘可继续运行，关闭窗口或托盘退出即停止。",
             foreground="#5f6368",
             wraplength=760,
             justify="left",
-        ).pack(anchor="w", pady=(4, 0))
+        ).pack(anchor="w", pady=(14, 0))
         buttons = ttk.Frame(body)
         buttons.pack(fill="x", pady=(18, 0))
         ttk.Button(buttons, text="上一步", command=self._wizard_prev).pack(side="left")
@@ -393,26 +409,16 @@ class DesktopApp:
         self._main_config = copy.deepcopy(cfg)
         self._wizard_from_main = False
         self._show_main()
-        schedule_note = ""
-        if self.wizard_auto_schedule_var.get():
-            try:
-                installed = desktop.install_schedules(cfg)
-                if installed.get("ok"):
-                    names = "、".join(
-                        str(item.get("task_name") or "")
-                        for item in installed.get("tasks", [])
-                        if item.get("task_name")
-                    )
-                    schedule_note = f"；自动任务已安装（{names}）" if names else "；自动任务已安装"
-                else:
-                    schedule_note = "；自动任务未全部安装，可在“同步与计划”重试"
-                    messagebox.showwarning("自动任务", schedule_note.strip("；"))
-            except Exception as exc:  # noqa: BLE001 - 任务安装失败不应阻断完成引导
-                schedule_note = f"；自动任务安装失败：{exc}"
-                messagebox.showwarning(
-                    "自动任务", f"自动任务安装失败：{exc}\n可在“同步与计划”里重新安装"
-                )
-        self._append_result("首次引导已完成" + schedule_note)
+        cleanup_note = ""
+        try:
+            cleaned = desktop.cleanup_legacy_schedules()
+            if cleaned.get("removed"):
+                cleanup_note = f"；已清理旧版计划任务（{'、'.join(cleaned['removed'])}）"
+            elif not cleaned.get("ok"):
+                cleanup_note = "；旧版计划任务清理失败，可在“同步与计划”重试"
+        except Exception as exc:  # noqa: BLE001 - 清理旧任务失败不应阻断完成引导
+            cleanup_note = f"；旧版计划任务清理异常：{exc}"
+        self._append_result("首次引导已完成" + cleanup_note)
 
     def _wizard_skip(self) -> None:
         if self._wizard_from_main:
@@ -453,13 +459,16 @@ class DesktopApp:
             font=("", 14, "bold"),
         ).pack(side="left")
         ttk.Button(top, text="使用引导", command=self._open_onboarding_from_main).pack(side="right")
+        ttk.Button(top, text="隐藏到托盘", command=self._on_hide_to_tray).pack(
+            side="right", padx=(0, 8)
+        )
         help_label = tk.Label(top, text="?", foreground="#1f5fbf", cursor="question_arrow")
         help_label.pack(side="right", padx=8)
         _Tooltip(
             help_label,
             "客户端只负责同步、物化到本机 coding 工具和查看状态；"
-            "服务端还负责模型配置与每日夜间整理。账号是本机档案标识（默认取电脑名），"
-            "不是 Git 账号或密码。配置保存在本机用户目录。",
+            "服务端还负责模型配置与每日夜间整理。后台同步和夜间整理只在本程序运行时执行，"
+            "关闭窗口或托盘退出即停止；账号是本机档案标识（默认取电脑名），不是 Git 账号或密码。",
         )
 
         self.notebook = ttk.Notebook(self._container)
@@ -475,6 +484,7 @@ class DesktopApp:
         self.result_box.pack(fill="x", pady=(8, 0))
         self.result_box.insert("1.0", "就绪")
         self.result_box.configure(state="disabled")
+        self._restart_background()
 
     def _open_onboarding_from_main(self) -> None:
         self._main_config = copy.deepcopy(self.config)
@@ -550,26 +560,43 @@ class DesktopApp:
         frame = self._add_tab("同步与计划")
         cfg = self.config or desktop.DesktopConfig()
         self.sync_enabled_var = tk.BooleanVar(value=cfg.sync_enabled)
-        ttk.Checkbutton(frame, text="登录时自动同步", variable=self.sync_enabled_var).pack(anchor="w", pady=4)
+        ttk.Checkbutton(frame, text="启动时自动同步", variable=self.sync_enabled_var).pack(anchor="w", pady=4)
         self.nightly_enabled_var: tk.BooleanVar | None = None
         self.nightly_at_var: tk.StringVar | None = None
         if cfg.mode == desktop.MODE_SERVER:
             row = ttk.Frame(frame)
             row.pack(anchor="w", pady=4)
             self.nightly_enabled_var = tk.BooleanVar(value=cfg.nightly_enabled)
-            ttk.Checkbutton(row, text="每日夜间整理", variable=self.nightly_enabled_var).pack(side="left")
+            ttk.Checkbutton(
+                row, text="应用运行期间每日夜间整理", variable=self.nightly_enabled_var
+            ).pack(side="left")
             ttk.Label(row, text="时间").pack(side="left", padx=(16, 6))
             self.nightly_at_var = tk.StringVar(value=cfg.nightly_at or service.DEFAULT_NIGHTLY_AT)
             ttk.Entry(row, textvariable=self.nightly_at_var, width=8).pack(side="left")
 
+        self.schedule_status_var = tk.StringVar(value="")
+        ttk.Label(
+            frame,
+            textvariable=self.schedule_status_var,
+            foreground="#1f5fbf",
+            wraplength=760,
+            justify="left",
+        ).pack(anchor="w", pady=(10, 0))
+        ttk.Label(
+            frame,
+            text="后台任务由本程序运行时执行；隐藏到托盘可继续运行，关闭窗口或托盘退出即停止，不注册系统计划任务。",
+            foreground="#5f6368",
+            wraplength=760,
+            justify="left",
+        ).pack(anchor="w", pady=(4, 0))
         buttons = ttk.Frame(frame)
         buttons.pack(anchor="w", pady=(16, 0))
         self._action_button(buttons, "保存配置", self._on_save).pack(side="left")
         self._action_button(buttons, "立即同步", self._on_sync).pack(side="left", padx=8)
-        self._action_button(buttons, "安装计划任务", self._on_install_schedule).pack(side="left")
-        self._action_button(buttons, "卸载计划任务", self._on_uninstall_schedule).pack(side="left", padx=8)
+        self._action_button(buttons, "清理旧版计划任务", self._on_cleanup_legacy_schedules).pack(side="left")
         if cfg.mode == desktop.MODE_SERVER:
-            self._action_button(buttons, "立即夜间整理", self._on_nightly).pack(side="left")
+            self._action_button(buttons, "立即夜间整理", self._on_nightly).pack(side="left", padx=8)
+        self._update_scheduler_display()
 
     def _build_model_tab(self) -> None:
         frame = self._add_tab("模型配置")
@@ -665,8 +692,6 @@ class DesktopApp:
             self._on_show_ssh_key()
         elif action == "model":
             self.notebook.select(2)
-        elif action == "install":
-            self._on_install_schedule()
         elif action == "sync":
             self._on_sync()
         elif action == "nightly":
@@ -741,6 +766,7 @@ class DesktopApp:
         if cfg is not None:
             first_ssh_url = desktop.is_ssh_url(cfg.vault_url) and cfg.vault_url != previous_url
             self._ensure_ssh_for_url(cfg.vault_url, show_existing=first_ssh_url)
+            self._restart_background()
 
     def _ensure_ssh_for_url(self, url: str, *, show_existing: bool = False) -> bool:
         if not desktop.is_ssh_url(url):
@@ -851,6 +877,8 @@ class DesktopApp:
             self._append_result(
                 f"{label}：{status}\n{summary}\n\n明细：\n{self._format_result(payload)}"
             )
+            if label == "初始化 / 拉取仓库" and ok:
+                self._restart_background()
             if not ok:
                 messagebox.showerror(f"{label}失败", summary)
                 if "SSH 公钥未通过认证" in summary:
@@ -928,14 +956,8 @@ class DesktopApp:
             return
         self._run_async("立即同步", lambda: desktop.sync_now(cfg))
 
-    def _on_install_schedule(self) -> None:
-        cfg = self._save_config_internal()
-        if cfg is None:
-            return
-        self._run_async("安装计划任务", lambda: desktop.install_schedules(cfg))
-
-    def _on_uninstall_schedule(self) -> None:
-        self._run_async("卸载计划任务", lambda: desktop.uninstall_schedules())
+    def _on_cleanup_legacy_schedules(self) -> None:
+        self._run_async("清理旧版计划任务", desktop.cleanup_legacy_schedules)
 
     def _on_nightly(self) -> None:
         cfg = self._save_config_internal()
@@ -943,18 +965,66 @@ class DesktopApp:
             return
         self._run_async("立即夜间整理", lambda: desktop.nightly_now(cfg))
 
+    def _restart_background(self) -> None:
+        self._background.restart()
+        self._update_scheduler_display()
+
+    def _update_scheduler_display(self) -> None:
+        if not hasattr(self, "schedule_status_var"):
+            return
+        status = self._background.snapshot()
+        if status.get("running"):
+            text = "后台调度：运行中（关闭窗口或托盘退出将停止）"
+            label = str(status.get("next_run_label") or "").strip()
+            if label:
+                text += f"；下次夜间整理：{label}"
+            self._background.set_tooltip("个人金库 - 后台调度运行中")
+        else:
+            text = "后台调度：未启动（完成引导并初始化金库后随程序启动）"
+            self._background.set_tooltip("个人金库")
+        self.schedule_status_var.set(text)
+
+    def _on_hide_to_tray(self) -> None:
+        self._background.hide_to_tray()
+
+    def _poll_background_queue(self) -> None:
+        if self._background.closed:
+            return
+        while True:
+            try:
+                payload = self._scheduler_queue.get_nowait()
+            except queue.Empty:
+                break
+            label = "后台夜间整理" if payload.get("kind") == "nightly" else "后台同步"
+            ok, summary = desktop.summarize_result(payload)
+            self._append_result(f"{label}：{'成功' if ok else '失败'}\n{summary}")
+        self._update_scheduler_display()
+        if not self._background.closed:
+            try:
+                self.root.after(500, self._poll_background_queue)
+            except tk.TclError:
+                pass
+
+    def shutdown(self) -> None:
+        """完全退出：停止应用内调度与托盘并关闭窗口。"""
+        self._background.shutdown()
+
     def _refresh_status(self) -> None:
         cfg = None
         try:
             cfg = desktop.load_config()
         except desktop.DesktopError:
             cfg = self.config
+        if cfg is None:
+            cfg = self.config
         try:
-            snapshot = desktop.status_snapshot(cfg, query_tasks=True)
+            snapshot = desktop.status_snapshot(cfg, query_tasks=False)
+            snapshot["scheduler"] = self._background.snapshot()
         except Exception as exc:  # noqa: BLE001
             self._append_result(f"状态读取失败：{type(exc).__name__}: {exc}")
             return
         self._refresh_readiness(snapshot)
+        self._update_scheduler_display()
         self._set_text(self.log_box, snapshot.get("log_tail") or "（暂无日志）")
         conflicts = snapshot.get("conflicts") or []
         if conflicts:
@@ -991,8 +1061,12 @@ def run_desktop() -> int:
     except desktop.DesktopError as exc:
         messagebox.showerror("配置读取失败", str(exc))
         config = None
-    DesktopApp(root, config=config)
-    root.mainloop()
+    app = DesktopApp(root, config=config, enable_background=True)
+    root.protocol("WM_DELETE_WINDOW", app.shutdown)
+    try:
+        root.mainloop()
+    finally:
+        app.shutdown()
     return 0
 
 

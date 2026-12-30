@@ -759,18 +759,24 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         assert find_button(app._container, "下一步") is not None
         find_button(app._container, "下一步").invoke()
         assert "首次使用引导 · 第 4 步，共 4 步" in collect_texts(app._container)
-        assert any("安装自动任务" in text for text in collect_texts(app._container))
-        installed_schedules: list[object] = []
+        assert any("程序运行时生效" in text for text in collect_texts(app._container))
+        assert not any("安装自动任务" in text for text in collect_texts(app._container))
+        legacy_cleanups: list[bool] = []
         monkeypatch.setattr(
             desktop,
-            "install_schedules",
-            lambda cfg: (
-                installed_schedules.append(cfg),
-                {"ok": True, "tasks": [{"task_name": "Harness-Vault-Sync"}]},
+            "cleanup_legacy_schedules",
+            lambda: (
+                legacy_cleanups.append(True),
+                {
+                    "ok": True,
+                    "removed": [],
+                    "failures": [],
+                    "message": "未发现旧版计划任务",
+                },
             )[1],
         )
         find_button(app._container, "完成并进入主界面").invoke()
-        assert installed_schedules and installed_schedules[0].account == "alice"
+        assert legacy_cleanups
         assert app.config.onboarding_completed is True
         loaded = desktop.load_config()
         assert loaded is not None and loaded.onboarding_completed is True
@@ -786,7 +792,10 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
             if hasattr(child, "cget") and child.winfo_class() == "TButton"
         ]
         assert "使用引导" in top_buttons
+        assert "隐藏到托盘" in top_buttons
         assert "返回模式选择" not in top_buttons
+        assert find_button(app._container, "清理旧版计划任务") is not None
+        assert find_button(app._container, "安装计划任务") is None
 
         # 已完成引导后重启：直接进入主界面
         restart = tk.Toplevel(root)

@@ -1,10 +1,12 @@
 """个人金库轻量桌面程序的控制器（不依赖 GUI，可单独测试）。
 
 两种运行模式：
-- client：只做 vault 配置、同步、物化、状态 / 日志 / 冲突查看、登录时同步计划任务；
-  不配置模型，不注册夜间整理任务。
-- server：在 client 能力之外，配置模型环境文件并注册每日夜间整理任务。
+- client：做 vault 配置、同步、物化、状态 / 日志 / 冲突查看；
+  不配置模型，不启用夜间整理。
+- server：在 client 能力之外，配置模型环境文件并启用夜间整理。
 
+后台同步与夜间整理默认由桌面程序运行时在应用内调度，不再注册 Windows 计划任务；
+保留 install_schedules/uninstall_schedules 仅供旧版兼容与清理。
 GUI 只负责收集参数和展示结果；所有路径、配置校验收口在这里。
 """
 
@@ -25,6 +27,11 @@ from urllib.parse import urlparse
 import yaml
 
 from server.vault import contribution, service
+from server.vault.desktop_legacy import (
+    cleanup_legacy_schedules,
+    install_schedules,
+    uninstall_schedules,
+)
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.layout import vault_summary
 from server.vault.materialize import detect_softwares, materialize
@@ -777,45 +784,6 @@ def nightly_now(
     return result.to_dict()
 
 
-def install_schedules(
-    config: DesktopConfig,
-    *,
-    runner: Any | None = None,
-) -> dict[str, Any]:
-    """按模式注册计划任务：客户端只装登录同步；服务端另装夜间整理。"""
-    apply_profile(config)
-    tasks: list[dict[str, Any]] = []
-    if config.sync_enabled:
-        tasks.append(
-            service.install_task(
-                service.MODE_SYNC,
-                account=config.account,
-                local_root=config.local_root,
-                runner=runner,
-            ).to_dict()
-        )
-    if config.mode == MODE_SERVER and config.nightly_enabled:
-        tasks.append(
-            service.install_task(
-                service.MODE_NIGHTLY,
-                account=config.account,
-                local_root=config.local_root,
-                at=config.nightly_at,
-                env_file=config.env_file,
-                runner=runner,
-            ).to_dict()
-        )
-    return {"ok": bool(tasks) and all(bool(item.get("ok")) for item in tasks), "tasks": tasks}
-
-
-def uninstall_schedules(*, runner: Any | None = None) -> dict[str, Any]:
-    tasks = [
-        service.uninstall_task(mode, runner=runner).to_dict()
-        for mode in (service.MODE_SYNC, service.MODE_NIGHTLY)
-    ]
-    return {"ok": all(bool(item.get("ok")) for item in tasks), "tasks": tasks}
-
-
 def list_conflicts(root: Path | str) -> list[dict[str, Any]]:
     """列出 sync-conflicts/ 下的冲突留档目录。"""
     base = Path(root) / "sync-conflicts"
@@ -851,7 +819,7 @@ def status_snapshot(
     query_tasks: bool = True,
     log_lines: int = 40,
 ) -> dict[str, Any]:
-    """汇总当前模式、账号、vault、计划任务、最近运行与冲突。"""
+    """汇总当前模式、账号、vault、调度状态、最近运行与冲突。"""
     cfg = config if config is not None else load_config()
     active = get_active_account()
     profile = load_profile(cfg.account) if cfg and cfg.account else None
@@ -894,6 +862,11 @@ def status_snapshot(
             "harness": summary.get("harness", {}),
         },
         "tasks": tasks,
+        "scheduler": {
+            "running": False,
+            "mode": cfg.mode if cfg else "",
+            "note": "后台调度仅在桌面程序运行期间执行，关闭窗口或退出即停止",
+        },
         "last_run": service.last_run(),
         "conflicts": list_conflicts(root) if root_exists and root is not None else [],
         "log_tail": tail_log(log_lines),
@@ -905,33 +878,33 @@ def status_snapshot(
 
 
 def _schedule_checks(cfg: DesktopConfig, snap: dict[str, Any]) -> list[dict[str, Any]]:
-    desired: list[str] = []
-    if cfg.sync_enabled:
-        desired.append(service.MODE_SYNC)
-    if cfg.mode == MODE_SERVER and cfg.nightly_enabled:
-        desired.append(service.MODE_NIGHTLY)
-    checks: list[dict[str, Any]] = []
-    for mode in desired:
-        task = snap.get("tasks", {}).get(mode) or service.query_task(mode).to_dict()
-        if not task.get("ok"):
-            checks.append({
-                "id": f"task-{mode}",
-                "level": "warn",
-                "title": "自动任务尚未安装",
-                "detail": task.get("message") or "计划任务未注册，登录后不会自动执行。",
-                "action": "install",
-                "action_label": "安装计划任务",
-            })
-        else:
-            checks.append({
-                "id": f"task-{mode}",
-                "level": "ok",
-                "title": "自动任务已注册",
-                "detail": task.get("message") or "计划任务已存在。",
-                "action": "",
-                "action_label": "",
-            })
-    return checks
+    wants_sync = bool(cfg.sync_enabled)
+    wants_nightly = cfg.mode == MODE_SERVER and bool(cfg.nightly_enabled)
+    if not wants_sync and not wants_nightly:
+        return []
+    status = snap.get("scheduler") if isinstance(snap.get("scheduler"), dict) else {}
+    if status.get("running"):
+        detail = "应用内后台调度运行中；隐藏到托盘可继续运行，关闭窗口或托盘退出会停止任务。"
+        if wants_nightly:
+            next_label = str(status.get("next_run_label") or status.get("next_run_at") or "").strip()
+            if next_label:
+                detail += f" 下次夜间整理：{next_label}。"
+        return [{
+            "id": "scheduler",
+            "level": "ok",
+            "title": "应用内后台调度运行中",
+            "detail": detail,
+            "action": "",
+            "action_label": "",
+        }]
+    return [{
+        "id": "scheduler",
+        "level": "warn",
+        "title": "应用内后台调度未启动",
+        "detail": "后台同步/夜间整理只在程序运行时执行，关闭窗口或退出即停止；不会写入 Windows 计划任务。",
+        "action": "",
+        "action_label": "",
+    }]
 
 
 def readiness_checks(
