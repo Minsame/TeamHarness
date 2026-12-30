@@ -44,6 +44,8 @@ dev = [
 pgvector = ["pgvector>=0.2.5"]
 # 可选：libgit2 本地仓库 Provider
 libgit2 = ["pygit2>=1.14"]
+# 可选：MCP stdio 入口依赖（server.mcp_server；2.x 改了 lowlevel Server API，需固定 1.x）
+mcp = ["mcp>=1.0,<2"]
 # 可选：Windows 桌面端（系统托盘 GUI + 内嵌服务）
 tray = [
     "pystray>=0.19",

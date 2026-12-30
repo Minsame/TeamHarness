@@ -339,7 +339,7 @@ TeamHarness/
 - **续接/上下文**：`resume` 读取 overview/progress/plan；`context/inject/resume` 支持 `--cwd` 按 `project.yaml.repo` 自动选项目（payload 的 `project_source=cwd`）。
 - **本体图谱**：项目 `docs/*.md` 作为 `doc` 节点入图（正文截断 2000 字防膨胀），`documents` 边指向项目节点，项目节点摘要取 overview；资产 `scope: [project:<p>]` 生成 `applies_to project:<p>` 边。
 - **技能安装状态**：`skill install` 写 `<target>/.harness-skills.json`（sha256/时间）；`harness skill status --target <目录>` 返回 `ok/missing/drift`。
-- **MCP**：`harness mcp print|setup --software <trae|claude_code|cursor|windsurf>|status` 生成/合并指向实时金库的 MCP 配置；打包入口 `personal-vault.exe --mcp` 启动 stdio MCP（`server.mcp_server`）。
+- **MCP**：`harness mcp print|setup --software <trae|claude_code|cursor|windsurf>|status` 生成/合并指向实时金库的 MCP 配置；打包入口 `personal-vault.exe --mcp` 启动 stdio MCP（`server.mcp_server`，构建前需安装 `mcp>=1.0,<2`，2.x 的 lowlevel Server API 不兼容）。
 - **同步与审核**：`sync()` 默认拒绝推送 `main/master`（仅服务端回推显式 `allow_protected=True`）；服务端夜间拉取只拉不推、仅合并后回推允许。`.teamharness/vault.yaml` 的 `sync.review_policy` 默认 `manual`（不自动合并裸请求分支/PR，等待严格 PR 审批），基座阶段可显式设 `auto`；审查结果写 `distilled/requests/last.json` 与 `distilled/requests/client/<device>.md` 回执。
   - shortcut: manual 模式当前只做到“不自动合并并记录回执”，尚未接入 Gitee/GitHub PR 审批状态 API 自动校验；严格 PR 上线时升级为读取平台审批状态后再合并。
   - 平台侧仍需人工配置：远端默认分支切到 `main`、开启 `main` 分支保护（仅服务端账号可写）。
