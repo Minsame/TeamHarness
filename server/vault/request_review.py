@@ -50,6 +50,7 @@ class ReviewOutcome:
     merge_commit: str = ""
     base_sha: str = ""
     changed_paths: list[str] = field(default_factory=list)
+    review: dict[str, Any] = field(default_factory=dict)
 
 
 def is_forbidden_path(path: str) -> bool:
@@ -147,6 +148,8 @@ def _pr_candidates(root: Path, upstream_url: str, remote: str) -> tuple[list[Req
             fetch_ok = _git_ok(root, "fetch", remote, sha)
             ref_name = sha
         fetched_sha = _git(root, "rev-parse", f"{ref_name}^{{commit}}") if fetch_ok else ""
+        if not fetched_sha and ref:
+            fetched_sha = _git(root, "rev-parse", f"refs/remotes/{remote}/{ref}^{{commit}}")
         sha = fetched_sha or sha
         user = pr.get("user") if isinstance(pr.get("user"), dict) else {}
         candidates.append(RequestCandidate(
@@ -157,6 +160,7 @@ def _pr_candidates(root: Path, upstream_url: str, remote: str) -> tuple[list[Req
                 "title": pr.get("title") or "",
                 "author": user.get("login") or "",
                 "fork_owner": owner,
+                "head_ref": ref,
                 "fetched": bool(fetched_sha),
             },
         ))
@@ -180,7 +184,10 @@ def _merge_message(candidate: RequestCandidate, sha: str, author: str) -> str:
     return "\n".join(lines)
 
 
-def _review_one(root: Path, candidate: RequestCandidate, main_sha: str) -> ReviewOutcome:
+def _validate_candidate(
+    root: Path, candidate: RequestCandidate, main_sha: str
+) -> tuple[ReviewOutcome, bool]:
+    """校验候选提交的通用规则（祖先/禁改路径/与 main 改动重叠）。"""
     outcome = ReviewOutcome(
         kind=candidate.kind, branch=candidate.branch, sha=candidate.sha,
         source=dict(candidate.source), status="rejected",
@@ -188,27 +195,35 @@ def _review_one(root: Path, candidate: RequestCandidate, main_sha: str) -> Revie
     sha = candidate.sha
     if not sha:
         outcome.reason = "missing_commit"
-        return outcome
+        return outcome, False
     if _git_ok(root, "merge-base", "--is-ancestor", sha, main_sha):
         outcome.status = "skipped"
         outcome.reason = "already_merged"
-        return outcome
+        return outcome, False
     base = _git(root, "merge-base", main_sha, sha)
     if not base:
         outcome.reason = "unrelated_history"
-        return outcome
+        return outcome, False
     outcome.base_sha = base
     changed = _changed_paths(root, base, sha)
     outcome.changed_paths = changed
     forbidden = [p for p in changed if is_forbidden_path(p)]
     if forbidden:
         outcome.reason = "forbidden_paths: " + ", ".join(forbidden[:5])
-        return outcome
+        return outcome, False
     main_changed = set(_changed_paths(root, base, main_sha))
     overlap = sorted(main_changed.intersection(changed))
     if overlap:
         outcome.reason = "stale_conflict: " + ", ".join(overlap[:5])
+        return outcome, False
+    return outcome, True
+
+
+def _review_one(root: Path, candidate: RequestCandidate, main_sha: str) -> ReviewOutcome:
+    outcome, ready = _validate_candidate(root, candidate, main_sha)
+    if not ready:
         return outcome
+    sha = candidate.sha
     author = _author(root, sha)
     message = _merge_message(candidate, sha, author)
     if not _git_ok(root, "merge", "--no-ff", "--no-edit", "-m", message, sha):
@@ -232,6 +247,95 @@ def review_policy(root: Path | str) -> str:
     sync_section = data.get("sync") if isinstance(data, dict) else None
     value = str((sync_section or {}).get("review_policy") or POLICY_MANUAL).strip()
     return value if value in REVIEW_POLICIES else POLICY_MANUAL
+
+
+def review_required_approvals(root: Path | str) -> int:
+    """读取严格 PR 模式的最少审批人数，缺省/非法时按 1。"""
+    path = Path(root) / ".teamharness" / "vault.yaml"
+    if not path.is_file():
+        return 1
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return 1
+    sync_section = data.get("sync") if isinstance(data, dict) else None
+    raw = (sync_section or {}).get("required_approvals", 1)
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _local_follow_platform_merge(root: Path, remote: str) -> tuple[bool, str, str]:
+    """平台合并 PR 后把本机 main 快进到远端最新提交。"""
+    errors: list[str] = []
+    if not git_ops.fetch(root, remote=remote, error_out=errors):
+        return False, "", errors[-1] if errors else "fetch 失败"
+    remote_sha = _git(root, "rev-parse", f"refs/remotes/{remote}/{contribution.REVIEW_BRANCH}")
+    if not remote_sha:
+        return False, "", f"远端缺少 {contribution.REVIEW_BRANCH}"
+    if git_ops.is_dirty(root):
+        return False, remote_sha, "工作区不干净，未本地快进"
+    if not git_ops.reset_hard_to(root, remote_sha):
+        return False, remote_sha, "本地快进 reset 失败"
+    return True, remote_sha, ""
+
+
+def _strict_pr_outcome(
+    root: Path, candidate: RequestCandidate, upstream_url: str,
+    required_approvals: int, remote: str,
+) -> ReviewOutcome:
+    """manual/严格 PR：只有平台审批通过的开 PR 才经平台 API 合并。"""
+    outcome = ReviewOutcome(
+        kind=candidate.kind, branch=candidate.branch, sha=candidate.sha,
+        source=dict(candidate.source), status="skipped", reason="manual_review_required",
+    )
+    if candidate.kind != "pr":
+        return outcome
+    number = candidate.source.get("pr_number")
+    if not number:
+        outcome.reason = "manual_review_required: missing_pr_number"
+        return outcome
+    try:
+        review = contribution.pull_request_review_status(
+            upstream_url, number, required_approvals=required_approvals
+        )
+    except contribution.ContributionError as exc:
+        outcome.reason = f"review_api_unavailable: {exc}"
+        return outcome
+    outcome.review = review
+    if not review.get("approved"):
+        outcome.reason = f"approval_pending: {review.get('reason', 'not_approved')}"
+        return outcome
+    main_sha = _git(root, "rev-parse", "HEAD")
+    validated, ready = _validate_candidate(root, candidate, main_sha)
+    validated.review = review
+    if not ready:
+        return validated
+    title = f"merge vault request: {candidate.branch}"
+    desc = (
+        f"来源 PR #{number}\n来源分支：{candidate.branch}\n"
+        f"审批通过：{review.get('approved_count')}/{review.get('required')}\nServer-Modified: no"
+    )
+    try:
+        merged = contribution.merge_pull_request(
+            upstream_url, number, title=title, description=desc
+        )
+    except contribution.ContributionError as exc:
+        outcome.status = "rejected"
+        outcome.reason = f"platform_merge_failed: {exc}"
+        return outcome
+    if not merged.get("merged", True):
+        outcome.status = "rejected"
+        outcome.reason = "platform_merge_not_completed"
+        return outcome
+    ok, remote_sha, sync_err = _local_follow_platform_merge(root, remote)
+    outcome.status = "merged"
+    outcome.merge_commit = str(merged.get("sha") or remote_sha or "")
+    outcome.reason = "approved_pr_merged" if ok else f"approved_pr_merged; local_sync_failed: {sync_err}"
+    outcome.changed_paths = validated.changed_paths
+    outcome.base_sha = validated.base_sha
+    return outcome
 
 
 def _write_client_receipts(root: Path, report: dict[str, Any]) -> None:
@@ -277,17 +381,20 @@ def review_requests(
     upstream_url: str = "",
     write_audit: bool = True,
     policy: str = "",
+    required_approvals: int = 0,
 ) -> dict[str, Any]:
     """审查并合并全部外部请求，返回可写入 service detail 的报告。
 
-    policy=manual（默认）：只记录候选、不自动合并，等待严格 PR 审批；
-    policy=auto：基座阶段显式开启的自动规则合并。
+    policy=manual（默认）：裸请求分支不合并；开放 PR 读取平台审批状态，
+    审批通过且路径/冲突校验通过后调用平台 PR 合并 API；
+    policy=auto：基座阶段显式开启的自动规则合并（本地 merge）。
     """
     base = Path(root)
     active_policy = policy.strip() if policy.strip() in REVIEW_POLICIES else review_policy(base)
+    active_required = required_approvals if required_approvals > 0 else review_required_approvals(base)
     report: dict[str, Any] = {
         "ok": False, "merged": 0, "rejected": 0, "skipped": 0, "policy": active_policy,
-        "outcomes": [], "pr_api_error": "", "message": "",
+        "required_approvals": active_required, "outcomes": [], "pr_api_error": "", "message": "",
     }
     if not git_ops.is_repo(base):
         report["message"] = "不是 git 仓库"
@@ -304,6 +411,10 @@ def review_requests(
     url = upstream_url or git_ops.remote_url(base, remote=remote)
     branch_cands = _branch_candidates(base, remote)
     pr_cands, pr_err = _pr_candidates(base, url, remote)
+    if active_policy == POLICY_MANUAL and contribution.platform_of(url) in ("github", "gitee"):
+        if not contribution.get_platform_token(url):
+            names = "/".join(contribution.token_env_names(url))
+            pr_err = pr_err or f"missing_platform_token: 未配置 {names}，无法读取平台 PR 审批状态"
     report["pr_api_error"] = pr_err
     outcomes: list[ReviewOutcome] = []
     seen: set[str] = set()
@@ -314,14 +425,10 @@ def review_requests(
                 status="skipped", reason="duplicate_candidate",
             ))
             continue
-        main_sha = _git(base, "rev-parse", "HEAD")
         if active_policy == POLICY_MANUAL:
-            outcome = ReviewOutcome(
-                kind=cand.kind, branch=cand.branch, sha=cand.sha, source=dict(cand.source),
-                status="skipped", reason="manual_review_required",
-                changed_paths=_changed_paths(base, main_sha, cand.sha) if cand.sha else [],
-            )
+            outcome = _strict_pr_outcome(base, cand, url, active_required, remote)
         else:
+            main_sha = _git(base, "rev-parse", "HEAD")
             outcome = _review_one(base, cand, main_sha)
         if outcome.status == "merged":
             seen.add(cand.sha)
@@ -347,6 +454,7 @@ __all__ = [
     "POLICY_MANUAL",
     "REVIEW_POLICIES",
     "review_policy",
+    "review_required_approvals",
     "FORBIDDEN_PARTS",
     "FORBIDDEN_SUFFIXES",
     "RequestCandidate",

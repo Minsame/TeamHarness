@@ -102,11 +102,13 @@ def manual_pr_url(upstream_url: str, fork_url: str, branch: str, *, base: str = 
     up = public_url(upstream_url)
     try:
         fork = parse_repo_url(fork_url)
+        info = parse_repo_url(upstream_url)
     except ContributionError:
         return f"{up}#{branch}"
+    head = branch if fork["owner"].lower() == info["owner"].lower() else f"{fork['owner']}:{branch}"
     if platform_of(upstream_url) == "gitee":
-        return f"{up}/compare/{base}...{fork['owner']}:{branch}"
-    return f"{up}/compare/{base}...{fork['owner']}:{branch}?expand=1"
+        return f"{up}/compare/{base}...{head}"
+    return f"{up}/compare/{base}...{head}?expand=1"
 
 
 def token_env_names(url: str) -> tuple[str, ...]:
@@ -192,7 +194,10 @@ def create_pull_request(
     try:
         base, info = _api_base(upstream_url)
         fork_owner = parse_repo_url(fork_url)["owner"]
-        head = f"{fork_owner}:{branch}" if platform == "github" else branch
+        if platform == "github":
+            head = f"{fork_owner}:{branch}"
+        else:
+            head = branch if fork_owner.lower() == info["owner"].lower() else f"{fork_owner}:{branch}"
         endpoint = f"{base}/repos/{info['owner']}/{info['name']}/pulls"
         payload = {
             "title": title or f"vault: 来自 {contributor or fork_owner} 的同步请求 ({branch})",
@@ -200,9 +205,6 @@ def create_pull_request(
             "base": REVIEW_BRANCH,
             "body": body or f"来源设备分支：{branch}\n贡献者：{contributor or fork_owner}",
         }
-        if platform == "gitee":
-            payload["head"] = branch
-            payload["fork_owner"] = fork_owner
         created = _request_json("POST", endpoint, token=token, payload=payload, platform=platform)
         return {
             "created": True,
@@ -230,6 +232,194 @@ def list_open_pull_requests(upstream_url: str) -> list[dict[str, Any]]:
     if not isinstance(data, list):
         raise ContributionError("PR 列表响应不是数组")
     return data
+
+
+def _require_platform_token(upstream_url: str) -> str:
+    token = get_platform_token(upstream_url)
+    if not token:
+        names = "/".join(token_env_names(upstream_url))
+        raise ContributionError(f"未配置平台令牌（{names}），无法调用 PR 审批/合并 API")
+    return token
+
+
+def get_pull_request(upstream_url: str, number: int | str) -> dict[str, Any]:
+    """读取单个 PR 的最新详情（包含审批人 accept 状态）。"""
+    token = _require_platform_token(upstream_url)
+    platform = platform_of(upstream_url)
+    base, info = _api_base(upstream_url)
+    endpoint = f"{base}/repos/{info['owner']}/{info['name']}/pulls/{number}"
+    if platform == "gitee":
+        endpoint += f"?access_token={token}"
+    data = _request_json("GET", endpoint, token=token, platform=platform)
+    if not isinstance(data, dict):
+        raise ContributionError("PR 详情响应不是对象")
+    return data
+
+
+def _github_review_states(upstream_url: str, number: int | str) -> list[dict[str, Any]]:
+    token = _require_platform_token(upstream_url)
+    base, info = _api_base(upstream_url)
+    endpoint = (
+        f"{base}/repos/{info['owner']}/{info['name']}/pulls/{number}/reviews?per_page=100"
+    )
+    data = _request_json("GET", endpoint, token=token, platform="github")
+    if not isinstance(data, list):
+        raise ContributionError("PR 审查列表响应不是数组")
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _head_identity(pr: dict[str, Any]) -> tuple[str, str, str]:
+    head = pr.get("head")
+    if isinstance(head, dict):
+        ref = str(head.get("ref") or "")
+        sha = str(head.get("sha") or "")
+        repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
+        owner = str(repo.get("full_name") or "").split("/")[0]
+        if not owner:
+            label = str(head.get("label") or "")
+            owner = label.split(":")[0] if ":" in label else ""
+        return ref, owner, sha
+    if isinstance(head, str):
+        ref = head.split(":", 1)[-1]
+        return ref, "", ""
+    return str(pr.get("source_branch") or ""), "", ""
+
+
+def _gitee_reviewers(pr: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = pr.get("assignees") if isinstance(pr.get("assignees"), list) else []
+    reviewers: list[dict[str, Any]] = []
+    for item in rows:
+        if isinstance(item, dict):
+            login = str(item.get("login") or item.get("name") or "")
+            reviewers.append({"login": login, "accepted": bool(item.get("accept"))})
+    return reviewers
+
+
+def _github_reviewers(upstream_url: str, number: int | str) -> list[dict[str, Any]]:
+    latest: dict[str, bool] = {}
+    for item in _github_review_states(upstream_url, number):
+        login = str((item.get("user") or {}).get("login") or "") if isinstance(item.get("user"), dict) else ""
+        if not login:
+            continue
+        latest[login] = str(item.get("state") or "").upper() == "APPROVED"
+    return [{"login": login, "accepted": accepted} for login, accepted in latest.items()]
+
+
+def pull_request_review_status(
+    upstream_url: str, number: int | str, *, required_approvals: int = 1
+) -> dict[str, Any]:
+    """读取平台 PR 状态并判定审批是否满足（Gitee 看 assignees.accept，GitHub 看 reviews）。"""
+    platform = platform_of(upstream_url)
+    pr = get_pull_request(upstream_url, number)
+    if platform == "gitee":
+        reviewers = _gitee_reviewers(pr)
+        try:
+            declared = int(pr.get("assignees_number") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+    else:
+        reviewers = _github_reviewers(upstream_url, number)
+        declared = 0
+    try:
+        required = max(1, int(required_approvals or 1), declared)
+    except (TypeError, ValueError):
+        required = max(1, declared)
+    approved_count = sum(1 for item in reviewers if item.get("accepted"))
+    state = str(pr.get("state") or "").lower()
+    draft = bool(pr.get("draft"))
+    mergeable = pr.get("mergeable")
+    if state and state != "open":
+        reason = "pr_not_open"
+    elif draft:
+        reason = "draft_pr"
+    elif approved_count < required:
+        reason = f"approval_pending({approved_count}/{required})" if reviewers else "no_reviewer_assigned"
+    elif mergeable is False:
+        reason = "not_mergeable"
+    else:
+        reason = "approved"
+    ref, owner, head_sha = _head_identity(pr)
+    return {
+        "platform": platform, "number": number, "state": state, "draft": draft,
+        "mergeable": mergeable, "head_ref": ref, "head_owner": owner, "head_sha": head_sha,
+        "reviewers": reviewers, "approved_count": approved_count, "required": required,
+        "approved": reason == "approved", "reason": reason,
+    }
+
+
+def merge_pull_request(
+    upstream_url: str, number: int | str, *, title: str = "", description: str = ""
+) -> dict[str, Any]:
+    """通过平台 PR 合并 API 合并已审批 PR；失败抛 ContributionError。"""
+    token = _require_platform_token(upstream_url)
+    platform = platform_of(upstream_url)
+    base, info = _api_base(upstream_url)
+    endpoint = f"{base}/repos/{info['owner']}/{info['name']}/pulls/{number}/merge"
+    if platform == "github":
+        payload: dict[str, Any] = {"merge_method": "merge"}
+        if title:
+            payload["commit_title"] = title
+        if description:
+            payload["commit_message"] = description
+    else:
+        payload = {"merge_method": "merge", "prune_source_branch": False}
+        if title:
+            payload["title"] = title
+        if description:
+            payload["description"] = description
+    data = _request_json("PUT", endpoint, token=token, payload=payload, platform=platform)
+    if not isinstance(data, dict):
+        data = {}
+    sha = str(data.get("sha") or data.get("merge_commit_sha") or data.get("commit_sha") or "")
+    return {"merged": bool(data.get("merged", True)), "sha": sha, "raw": data}
+
+
+def find_open_pull_request(
+    upstream_url: str, branch: str, *, head_owner: str = ""
+) -> dict[str, Any] | None:
+    """在开放 PR 中查找指定源分支，用于避免重复建 PR。"""
+    for pr in list_open_pull_requests(upstream_url):
+        if not isinstance(pr, dict):
+            continue
+        ref, owner, _sha = _head_identity(pr)
+        if ref != branch:
+            continue
+        if head_owner and owner and owner.lower() != head_owner.lower():
+            continue
+        return pr
+    return None
+
+
+def ensure_pull_request(
+    upstream_url: str,
+    fork_url: str,
+    branch: str,
+    *,
+    contributor: str = "",
+    title: str = "",
+    body: str = "",
+) -> dict[str, Any]:
+    """幂等创建 PR：已有同源开放 PR 直接复用，否则创建或给出手动链接。"""
+    owner = ""
+    try:
+        owner = parse_repo_url(fork_url)["owner"]
+    except ContributionError:
+        owner = ""
+    existing = find_open_pull_request(upstream_url, branch, head_owner=owner)
+    if existing:
+        return {
+            "created": False,
+            "existing": True,
+            "number": existing.get("number") or existing.get("id") or "",
+            "url": existing.get("html_url") or existing.get("url") or manual_pr_url(
+                upstream_url, fork_url, branch
+            ),
+            "manual_url": manual_pr_url(upstream_url, fork_url, branch),
+        }
+    return create_pull_request(
+        upstream_url, fork_url, branch,
+        contributor=contributor, title=title, body=body,
+    )
 
 
 def ensure_fork_remote(root: Path | str, fork_url: str, *, remote: str = "fork") -> bool:
@@ -282,15 +472,20 @@ __all__ = [
     "MODE_LABELS",
     "REQUEST_PREFIX",
     "create_pull_request",
+    "ensure_pull_request",
     "derive_fork_url",
     "ensure_fork_remote",
+    "find_open_pull_request",
     "get_platform_token",
+    "get_pull_request",
     "list_open_pull_requests",
     "manual_pr_url",
+    "merge_pull_request",
     "normalize_mode",
     "parse_repo_url",
     "platform_of",
     "public_url",
+    "pull_request_review_status",
     "request_branch",
     "token_env_names",
 ]

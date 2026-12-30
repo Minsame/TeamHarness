@@ -210,3 +210,127 @@ def test_review_auto_merges_when_explicit(tmp_path: Path) -> None:
     assert report["policy"] == "auto"
     assert report["merged"] == 1
     assert (work / "new.md").is_file()
+
+
+def _open_pr(branch: str, number: int = 7, head_sha: str = "") -> list[dict]:
+    return [{
+        "number": number, "title": "vault request",
+        "html_url": f"https://gitee.com/owner/repo/pulls/{number}",
+        "head": {"ref": branch, "sha": head_sha, "repo": {"full_name": "owner/repo"}},
+        "user": {"login": "dev"},
+    }]
+
+
+def _platform_merge(remote: Path, branch: str, tmp_path: Path) -> str:
+    """模拟平台 PR 合并：在临时 clone 里 merge 源分支并推回 bare 远端 main。"""
+    merger = tmp_path / f"platform-{branch.replace('/', '-')}"
+    subprocess.run(
+        ["git", "clone", "-b", "main", str(remote), str(merger)],
+        check=True, capture_output=True, text=True,
+    )
+    _git(merger, "config", "user.email", "platform@example.com")
+    _git(merger, "config", "user.name", "platform")
+    _git(merger, "fetch", "origin", branch)
+    _git(merger, "merge", "--no-ff", "--no-edit", f"origin/{branch}")
+    _git(merger, "push", "origin", "main")
+    return _git(merger, "rev-parse", "HEAD")
+
+
+def _strict_review_mocks(
+    monkeypatch, remote: Path, tmp_path: Path, *,
+    approved: bool, merge_error: str = "", calls: list | None = None,
+) -> None:
+    state = {
+        "platform": "gitee", "number": 7, "state": "open", "approved": approved,
+        "approved_count": 1 if approved else 0, "required": 1,
+        "reason": "approved" if approved else "approval_pending(0/1)", "reviewers": [],
+    }
+    monkeypatch.setattr(
+        "server.vault.contribution.list_open_pull_requests",
+        lambda url: _open_pr("requests/dev"),
+    )
+    monkeypatch.setattr(
+        "server.vault.contribution.pull_request_review_status",
+        lambda url, number, required_approvals=1: dict(state),
+    )
+
+    def fake_merge(url, number, *, title="", description=""):  # noqa: ANN001
+        if calls is not None:
+            calls.append(number)
+        if merge_error:
+            raise request_review.contribution.ContributionError(merge_error)
+        sha = _platform_merge(remote, "requests/dev", tmp_path)
+        return {"merged": True, "sha": sha}
+
+    monkeypatch.setattr("server.vault.contribution.merge_pull_request", fake_merge)
+
+
+def test_review_strict_pr_pending_approval_is_skipped(tmp_path: Path, monkeypatch) -> None:
+    remote, work = _review_repo(tmp_path)
+    calls: list = []
+    _strict_review_mocks(monkeypatch, remote, tmp_path, approved=False, calls=calls)
+    report = request_review.review_requests(work)
+    pr_item = next(item for item in report["outcomes"] if item["kind"] == "pr")
+    assert pr_item["status"] == "skipped"
+    assert "approval_pending" in pr_item["reason"]
+    assert calls == []
+    assert report["merged"] == 0
+
+
+def test_review_strict_pr_approved_merges_via_platform_api(tmp_path: Path, monkeypatch) -> None:
+    remote, work = _review_repo(tmp_path)
+    calls: list = []
+    _strict_review_mocks(monkeypatch, remote, tmp_path, approved=True, calls=calls)
+    before = _git(remote, "rev-parse", "refs/heads/main")
+    report = request_review.review_requests(work)
+    pr_item = next(item for item in report["outcomes"] if item["kind"] == "pr")
+    assert pr_item["status"] == "merged", pr_item
+    assert calls == [7]
+    assert pr_item["review"]["approved"] is True
+    assert report["merged"] == 1
+    remote_main = _git(remote, "rev-parse", "refs/heads/main")
+    assert remote_main != before
+    assert _git(work, "rev-parse", "HEAD") == remote_main
+    assert (work / "new.md").is_file()
+
+
+def test_review_strict_pr_rejects_forbidden_before_merge(tmp_path: Path, monkeypatch) -> None:
+    remote, work = _review_repo(tmp_path)
+    _git(work, "checkout", "requests/dev")
+    (work / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "add secret")
+    _git(work, "push", "origin", "requests/dev")
+    _git(work, "checkout", "main")
+    calls: list = []
+    _strict_review_mocks(monkeypatch, remote, tmp_path, approved=True, calls=calls)
+    report = request_review.review_requests(work)
+    pr_item = next(item for item in report["outcomes"] if item["kind"] == "pr")
+    assert pr_item["status"] == "rejected"
+    assert "forbidden_paths" in pr_item["reason"]
+    assert calls == []
+    assert report["merged"] == 0
+
+
+def test_review_strict_pr_platform_merge_failure_is_rejected(tmp_path: Path, monkeypatch) -> None:
+    remote, work = _review_repo(tmp_path)
+    calls: list = []
+    _strict_review_mocks(
+        monkeypatch, remote, tmp_path, approved=True, calls=calls, merge_error="HTTP 403"
+    )
+    report = request_review.review_requests(work)
+    pr_item = next(item for item in report["outcomes"] if item["kind"] == "pr")
+    assert pr_item["status"] == "rejected"
+    assert "platform_merge_failed" in pr_item["reason"]
+    assert report["ok"] is False
+    assert calls == [7]
+
+
+def test_review_required_approvals_config(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    config = root / ".teamharness" / "vault.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("sync:\n  required_approvals: 2\n", encoding="utf-8")
+    assert request_review.review_required_approvals(root) == 2
+    config.write_text("sync:\n  required_approvals: bad\n", encoding="utf-8")
+    assert request_review.review_required_approvals(root) == 1

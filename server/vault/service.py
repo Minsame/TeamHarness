@@ -288,25 +288,31 @@ def run_sync(
     }
     if mode == contribution.MODE_FORK:
         patch["fork_url"] = fork_resolved or git_ops.remote_url(root, remote="fork")
-        if result.ok and fork_resolved:
-            pr = contribution.create_pull_request(
-                upstream_url, fork_resolved, target_branch,
-                contributor=contributor,
+    pr_url = ""
+    if result.ok and target_branch.startswith(contribution.REQUEST_PREFIX):
+        pr_fork_url = fork_resolved if mode == contribution.MODE_FORK else upstream_url
+        if pr_fork_url:
+            pr = contribution.ensure_pull_request(
+                upstream_url, pr_fork_url, target_branch,
+                contributor=contributor or profile.device_id,
                 title=f"vault: 来自 {contributor or profile.device_id} 的同步请求",
                 body=f"来源设备：{profile.device_id}\n请求分支：{target_branch}",
             )
             patch["pull_request"] = pr
+            pr_url = str(pr.get("url") or "")
             if pr.get("created"):
-                message += f"；已创建 PR：{pr.get('url', '')}"
+                message += f"；已创建 PR：{pr_url}"
+            elif pr.get("existing"):
+                message += f"；已有开放 PR：{pr_url}"
             else:
                 message += (
                     f"；PR 未自动创建：{pr.get('reason', '')}"
                     f"；手动创建：{pr.get('manual_url', '')}"
                 )
-        elif fork_resolved:
-            patch["manual_url"] = contribution.manual_pr_url(
-                upstream_url, fork_resolved, target_branch
-            )
+    elif mode == contribution.MODE_FORK and fork_resolved:
+        patch["manual_url"] = contribution.manual_pr_url(
+            upstream_url, fork_resolved, target_branch
+        )
     detail: dict[str, Any] = {
         "root": str(root), "sync": result.to_dict(), "contribution": patch,
     }

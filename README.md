@@ -188,9 +188,9 @@ uv run --extra tray pyinstaller deploy/vault_desktop.spec --noconfirm --clean
 
 - **首次启动分步引导**：缺少配置或旧配置尚未完成引导时进入四步向导（选择使用方式 → 填写本机档案 / Git 仓库地址 / 本机保存位置 / 贡献方式 → 初始化或跳过 → 完成进入主界面）。第 4 步默认勾选“安装自动任务”，完成时按模式注册计划任务（客户端登录后后台同步，服务端另含每日夜间整理），由系统计划任务无窗口执行、无需常开窗口；安装失败会提示并可在“同步与计划”页重试。旧 `desktop.yaml` 会自动回填已有字段；完成后写入 `onboarding_completed: true`，后续启动直接进入主界面。主界面顶部「使用引导」可随时重新打开，返回主界面不丢原配置；`基本配置` 页也可随时修改贡献方式。
 - **外部贡献方式（客户端永不直推 main）**：两种方式都先形成带来源的请求，由服务端夜间审查后决定接受、修改合并或驳回：
-  - **直接推送请求分支**（默认）：客户端把自己的提交推到上游仓库的 `requests/<device_id>`；贡献者需要对自己的 SSH 公钥/令牌有上游仓库推送权限（协作者）。
-  - **Fork 仓库并提交 PR**：填写 Fork 仓库地址或贡献者账号，客户端推到自己的 Fork 同名请求分支；配置了 `GITHUB_TOKEN`/`GH_TOKEN` 或 `GITEE_TOKEN` 时自动创建 PR，否则给出 compare 手动创建链接。贡献者只需自己的仓库与账号。
-  - 令牌只从环境变量读取，不写配置；服务端夜间审查 `requests/*` 分支与开放 PR，跳过已合并请求，拒绝敏感路径（`secret/`、`.env`、私钥、`distilled/`）和与 `main` 新改动重叠的陈旧请求，干净请求以 `--no-ff` 合并并在提交尾注写明来源（设备、Git 作者、请求分支/PR、原提交、服务端是否修改），审计写入 `distilled/requests/`。建议在代码托管平台把 `main` 设为受保护分支仅服务端可写。
+  - **直接推送请求分支**（默认）：客户端把自己的提交推到上游仓库的 `requests/<device_id>`；配置了 `GITHUB_TOKEN`/`GH_TOKEN` 或 `GITEE_TOKEN` 时会幂等创建同仓库 PR（已有同源开放 PR 直接复用），否则给出 PR 手动创建链接并提示原因。贡献者需要对自己的 SSH 公钥/令牌有上游仓库推送权限（协作者）。
+  - **Fork 仓库并提交 PR**：填写 Fork 仓库地址或贡献者账号，客户端推到自己的 Fork 同名请求分支；配置令牌时自动创建 PR，否则给出 compare 手动创建链接。贡献者只需自己的仓库与账号。
+  - 令牌只从环境变量读取，不写配置。`manual`（默认严格 PR）策略下：裸请求分支不合并；开放 PR 先读平台审批状态（Gitee 读 `assignees[].accept` 与 `assignees_number`，GitHub 读最新 review 的 `APPROVED`，至少 `sync.required_approvals` 人通过），审批未通过则跳过并写原因；审批通过且敏感路径/陈旧冲突校验通过后，调用平台 PR 合并 API（Gitee/GitHub 均为 `PUT .../pulls/{number}/merge`）合入 `main`，再把服务端本机快进到新 `main`。`auto` 为基座阶段显式开启的本地自动合并。敏感路径（`secret/`、`.env`、私钥、`distilled/`）和与 `main` 新改动重叠的请求一律拒绝；审计写入 `distilled/requests/`。平台侧建议把 `main` 设为保护分支（仅服务端管理员可推送/合并 PR）。
 - **本机使用 / 常开整理两种入口**：在引导第 1 步或重新打开引导时选择，底层对应原来的客户端 / 服务端模式。本机使用只做同步、物化和状态查看；常开整理额外负责夜间提炼、合并规则和个人画像。
 - **账号默认取当前电脑名**：账号只是本机 profile 名称（隔离 device_id、默认 vault 目录与本地观察库），不是 Git 账号或密码；多台机器可各用各的电脑名，同一个 vault 仍可同步。操作失败时界面会弹出并展示具体原因（例如目录非空、不是 Git 仓库、计划任务安装失败、物化错误），底部结果区同时保留完整明细。
 - **状态页先给健康结论和下一步动作**：就绪面板依次提示金库初始化、远端配置、SSH 公钥、模型配置、计划任务、最近运行结果、冲突留档和编码工具探测；正常 / 注意 / 异常分色，异常项直接提供初始化、查看公钥、配置模型、安装任务、重试同步、夜间整理、物化或查看冲突按钮。
@@ -340,9 +340,9 @@ TeamHarness/
 - **本体图谱**：项目 `docs/*.md` 作为 `doc` 节点入图（正文截断 2000 字防膨胀），`documents` 边指向项目节点，项目节点摘要取 overview；资产 `scope: [project:<p>]` 生成 `applies_to project:<p>` 边。
 - **技能安装状态**：`skill install` 写 `<target>/.harness-skills.json`（sha256/时间）；`harness skill status --target <目录>` 返回 `ok/missing/drift`。
 - **MCP**：`harness mcp print|setup --software <trae|claude_code|cursor|windsurf>|status` 生成/合并指向实时金库的 MCP 配置；打包入口 `personal-vault.exe --mcp` 启动 stdio MCP（`server.mcp_server`，构建前需安装 `mcp>=1.0,<2`，2.x 的 lowlevel Server API 不兼容）。
-- **同步与审核**：`sync()` 默认拒绝推送 `main/master`（仅服务端回推显式 `allow_protected=True`）；服务端夜间拉取只拉不推、仅合并后回推允许。`.teamharness/vault.yaml` 的 `sync.review_policy` 默认 `manual`（不自动合并裸请求分支/PR，等待严格 PR 审批），基座阶段可显式设 `auto`；审查结果写 `distilled/requests/last.json` 与 `distilled/requests/client/<device>.md` 回执。
-  - shortcut: manual 模式当前只做到“不自动合并并记录回执”，尚未接入 Gitee/GitHub PR 审批状态 API 自动校验；严格 PR 上线时升级为读取平台审批状态后再合并。
-  - 平台侧仍需人工配置：远端默认分支切到 `main`、开启 `main` 分支保护（仅服务端账号可写）。
+- **同步与审核**：`sync()` 默认拒绝推送 `main/master`（仅服务端回推显式 `allow_protected=True`）；服务端夜间拉取只拉不推、仅合并后回推允许。`.teamharness/vault.yaml` 的 `sync.review_policy` 默认 `manual`（严格 PR），`sync.required_approvals` 默认 1；基座阶段可显式设 `auto`。审查结果写 `distilled/requests/last.json` 与 `distilled/requests/client/<device>.md` 回执。
+  - **严格 PR 上线行为**：需要服务端环境变量 `GITEE_TOKEN`/`GITEE_ACCESS_TOKEN`（或 `GITHUB_TOKEN`/`GH_TOKEN`）才能调用平台审批/合并 API；缺令牌时报告 `pr_api_error=missing_platform_token` 且不合并任何请求。审批未满足的 PR 以 `approval_pending: ...` 跳过，审批通过但校验失败或平台合并失败以 `rejected` 记录。合并成功后会本地 fetch + reset 快进到远端 `main`；`service.run_nightly` 的收尾同步仍用显式 `allow_protected=True` 回推服务端生成的整理结果，因此平台保护规则需允许服务端管理员账号推送 `main`。
+  - shortcut: GitHub 审批只按最新 review 的 `APPROVED` 计数，不读取分支保护“必需审查人数”配置（用 `sync.required_approvals` 代替）；Gitee 以 PR 详情里的 `assignees[].accept`/`assignees_number` 为准。平台侧仍需配置：远端默认分支切到 `main`、开启 `main` 分支保护（可推送/合并仅仓库管理员即服务端账号）。
 
 ## License
 

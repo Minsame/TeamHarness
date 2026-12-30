@@ -107,6 +107,9 @@ def test_service_run_sync_pushes_request_branch_not_main(
     assert git_ops.rev_parse(remote_repo, "refs/heads/main") == main_before
     assert git_ops.rev_parse(remote_repo, f"refs/heads/{branch}") == git_ops.head_sha(machine_a)
     assert first.detail["contribution"]["mode"] == contribution.MODE_DIRECT
+    pr = first.detail["contribution"]["pull_request"]
+    assert pr["created"] is False and pr["manual_url"].endswith(f"#{branch}")
+    assert "PR 未自动创建" in first.message
 
     again = service.run_sync("alice")
     assert again.ok is True and again.detail["sync"]["pushed"] is False
@@ -278,3 +281,103 @@ def test_sync_fast_forwards_remote_tree_empty_commit(
     assert result.detail["sync"]["fast_forwarded"] is True
     assert git_ops.head_sha(machine) == server_main
     assert git_ops.rev_parse(remote_repo, "refs/heads/main") == server_main
+
+
+def test_gitee_pull_request_payload_and_review_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GITEE_TOKEN", "GITEE_ACCESS_TOKEN"):
+        monkeypatch.setenv(name, "gitee-token")
+    captured: list[dict[str, object]] = []
+    pr = {
+        "number": 12, "state": "open", "draft": False, "mergeable": True,
+        "assignees_number": 1,
+        "assignees": [{"login": "alice", "accept": True}],
+        "head": {"ref": "requests/dev", "sha": "abc123", "repo": {"full_name": "owner/repo"}},
+    }
+
+    def fake_request(method, endpoint, *, token, payload=None, platform):  # noqa: ANN001
+        captured.append({"method": method, "endpoint": endpoint, "payload": payload})
+        if endpoint.endswith("/pulls/12/merge"):
+            return {"merged": True, "sha": "merge-sha"}
+        if "/pulls/12" in endpoint:
+            return pr
+        return {"number": 9, "html_url": "https://gitee.com/owner/repo/pulls/9"}
+
+    monkeypatch.setattr(contribution, "_request_json", fake_request)
+    same = contribution.create_pull_request(
+        "git@gitee.com:owner/repo.git", "git@gitee.com:owner/repo.git", "requests/dev"
+    )
+    assert same["created"] is True
+    assert captured[-1]["payload"]["head"] == "requests/dev"
+    assert "fork_owner" not in captured[-1]["payload"]
+    fork = contribution.create_pull_request(
+        "https://gitee.com/owner/repo.git", "https://gitee.com/friend/repo.git", "requests/dev"
+    )
+    assert fork["created"] is True
+    assert captured[-1]["payload"]["head"] == "friend:requests/dev"
+
+    state = contribution.pull_request_review_status(
+        "https://gitee.com/owner/repo.git", 12, required_approvals=1
+    )
+    assert state["approved"] is True and state["approved_count"] == 1
+    assert state["head_ref"] == "requests/dev" and state["head_sha"] == "abc123"
+    strict = contribution.pull_request_review_status(
+        "https://gitee.com/owner/repo.git", 12, required_approvals=2
+    )
+    assert strict["approved"] is False and strict["reason"] == "approval_pending(1/2)"
+    merged = contribution.merge_pull_request(
+        "https://gitee.com/owner/repo.git", 12, title="merge pr", description="desc"
+    )
+    assert merged["merged"] is True and merged["sha"] == "merge-sha"
+    merge_call = captured[-1]
+    assert merge_call["method"] == "PUT" and str(merge_call["endpoint"]).endswith("/pulls/12/merge")
+    assert merge_call["payload"]["merge_method"] == "merge"
+
+
+def test_github_review_status_uses_latest_review_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-token")
+    pr = {
+        "number": 7, "state": "open", "draft": False, "mergeable": True,
+        "head": {"ref": "requests/dev", "sha": "sha7", "repo": {"full_name": "friend/repo"}},
+    }
+    reviews = [
+        {"user": {"login": "alice"}, "state": "APPROVED"},
+        {"user": {"login": "alice"}, "state": "CHANGES_REQUESTED"},
+        {"user": {"login": "bob"}, "state": "APPROVED"},
+    ]
+
+    def fake_request(method, endpoint, *, token, payload=None, platform):  # noqa: ANN001
+        if endpoint.endswith("/reviews?per_page=100"):
+            return reviews
+        return pr
+
+    monkeypatch.setattr(contribution, "_request_json", fake_request)
+    state = contribution.pull_request_review_status(
+        "https://github.com/owner/repo.git", 7, required_approvals=1
+    )
+    assert state["approved"] is True and state["approved_count"] == 1
+    assert {item["login"]: item["accepted"] for item in state["reviewers"]} == {
+        "alice": False, "bob": True,
+    }
+    strict = contribution.pull_request_review_status(
+        "https://github.com/owner/repo.git", 7, required_approvals=2
+    )
+    assert strict["approved"] is False and strict["reason"] == "approval_pending(1/2)"
+
+
+def test_ensure_pull_request_reuses_open_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-token")
+    existing = {
+        "number": 3, "html_url": "https://github.com/owner/repo/pull/3",
+        "head": {"ref": "requests/dev", "repo": {"full_name": "friend/repo"}},
+    }
+    monkeypatch.setattr(contribution, "list_open_pull_requests", lambda url: [existing])
+    called = {"create": False}
+    monkeypatch.setattr(
+        contribution, "create_pull_request",
+        lambda *a, **k: called.__setitem__("create", True) or {},
+    )
+    res = contribution.ensure_pull_request(
+        "https://github.com/owner/repo.git", "https://github.com/friend/repo.git", "requests/dev"
+    )
+    assert res["existing"] is True and res["number"] == 3
+    assert called["create"] is False

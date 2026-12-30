@@ -486,6 +486,8 @@ def vault_config_content(account: str) -> str:
             "conflict_policy": "local_wins",
             # 请求审查策略：manual=严格 PR（默认，不自动合并裸请求分支）；auto=基座阶段显式开启
             "review_policy": "manual",
+            # 严格 PR 合并前要求的平台审批通过人数（Gitee assignees.accept / GitHub APPROVED）
+            "required_approvals": 1,
         },
         "materialize": {
             # 默认不覆盖本机已有文件，保护用户手改
