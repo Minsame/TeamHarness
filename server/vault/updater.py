@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 from server.vault.paths import app_home
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 DEFAULT_REPO = "Minsame/TeamHarness"
 ASSET_NAME = "personal-vault-windows.zip"
 MANIFEST_NAME = "latest.json"
