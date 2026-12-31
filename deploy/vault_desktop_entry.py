@@ -34,7 +34,9 @@ def _desktop_startup() -> None:
     from server.vault.layout import repair_core_files
 
     try:
-        updater.ensure_cli_shim()
+        shim = updater.ensure_cli_shim()
+        if shim.get("path_error"):
+            service._append_log(f"[startup] cli_path_failed {shim['path_error']}")
     except Exception as exc:  # noqa: BLE001 - 入口维护失败不能阻止桌面启动
         service._append_log(f"[startup] cli_shim_failed {exc}")
     try:

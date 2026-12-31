@@ -5,7 +5,7 @@
 
 边界：
 - 只更新 `personal-vault.exe`、`harness.exe` 与 `_internal`，不碰金库目录、profile、缓存。
-- 启动时维护 `%USERPROFILE%\\.local\\bin\\harness.cmd`，让 CLI 入口进入 PATH。
+- 启动时维护 `%USERPROFILE%\\.local\\bin\\harness.cmd`，并将该目录自动写入用户 PATH 与当前进程 PATH。
 - 不注册系统计划任务或服务；检查由桌面端应用内调度器触发。
 - 不保存私有仓库凭据；公开 Release 使用匿名读取。
 """
@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 from server.vault.paths import app_home
 
-APP_VERSION = "0.1.4"
+APP_VERSION = "0.1.5"
 DEFAULT_REPO = "Minsame/TeamHarness"
 ASSET_NAME = "personal-vault-windows.zip"
 MANIFEST_NAME = "latest.json"
@@ -38,6 +38,11 @@ EXPECTED_EXE = "personal-vault.exe"
 CLI_EXE = "harness.exe"
 CLI_SHIM_NAME = "harness.cmd"
 CLI_SHIM_DIR = Path.home() / ".local" / "bin"
+USER_PATH_KEY = r"Environment"
+USER_PATH_VALUE = "Path"
+WM_SETTINGCHANGE = 0x001A
+HWND_BROADCAST = 0xFFFF
+SMTO_ABORTIFHUNG = 0x0002
 REQUEST_TIMEOUT = 30
 DOWNLOAD_CHUNK = 64 * 1024
 MAX_BACKUPS = 2
@@ -311,8 +316,109 @@ def _backup_current(install_dir: Path, backup_root: Path) -> Path:
     return backup_dir
 
 
+def _normalize_path_entry(entry: str) -> str:
+    value = entry.strip().strip('"')
+    if not value:
+        return ""
+    return os.path.normcase(os.path.normpath(os.path.expandvars(value)))
+
+
+def _path_contains(raw_path: str, target: Path | str) -> bool:
+    wanted = _normalize_path_entry(str(target))
+    return any(_normalize_path_entry(part) == wanted for part in raw_path.split(os.pathsep) if part.strip())
+
+
+def _append_path_entry(raw_path: str, target: Path | str) -> str:
+    base = raw_path.rstrip(";")
+    return f"{base};{target}" if base.strip() else str(target)
+
+
+def _read_user_path() -> tuple[str, int]:
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, USER_PATH_KEY, 0, winreg.KEY_READ) as key:
+            value, value_type = winreg.QueryValueEx(key, USER_PATH_VALUE)
+            return str(value), int(value_type)
+    except FileNotFoundError:
+        return "", winreg.REG_EXPAND_SZ
+
+
+def _write_user_path(value: str, value_type: int) -> None:
+    import winreg
+
+    reg_type = value_type if value_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) else winreg.REG_EXPAND_SZ
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, USER_PATH_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, USER_PATH_VALUE, 0, reg_type, value)
+
+
+def _broadcast_environment_change() -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    result = ctypes.c_size_t()
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+    user32.SendMessageTimeoutW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        "Environment",
+        SMTO_ABORTIFHUNG,
+        5000,
+        ctypes.byref(result),
+    )
+
+
+def _ensure_user_path(target_dir: Path) -> dict[str, Any]:
+    target = str(target_dir)
+    updated = False
+    configured = False
+    error = ""
+    try:
+        raw, value_type = _read_user_path()
+    except OSError as exc:
+        error = f"读取用户 PATH 失败：{exc}"
+    else:
+        configured = _path_contains(raw, target)
+        if not configured:
+            try:
+                raw = _append_path_entry(raw, target)
+                _write_user_path(raw, value_type)
+                updated = True
+                configured = True
+            except OSError as exc:
+                error = f"写入用户 PATH 失败：{exc}"
+        if updated:
+            try:
+                _broadcast_environment_change()
+            except Exception as exc:  # noqa: BLE001 - 注册表已写入，广播失败不撤销
+                error = f"广播 PATH 变更失败：{exc}"
+    current = os.environ.get("PATH", "")
+    process_updated = False
+    if not _path_contains(current, target):
+        os.environ["PATH"] = _append_path_entry(current, target)
+        process_updated = True
+    return {
+        "user_path_updated": updated,
+        "user_path_configured": configured,
+        "process_path_updated": process_updated,
+        "on_path": _path_contains(os.environ.get("PATH", ""), target),
+        "path_error": error,
+    }
+
+
 def ensure_cli_shim(shim_dir: Path | None = None) -> dict[str, Any]:
-    """在用户 PATH 目录维护 harness.cmd，指向当前安装目录的 harness.exe。"""
+    """维护 harness.cmd，并把其目录自动写入用户 PATH 与当前进程 PATH。"""
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return {"ok": True, "status": "skipped", "message": "仅 Windows 冻结包需要 CLI 入口"}
     install_dir = Path(sys.executable).resolve().parent
@@ -331,9 +437,8 @@ def ensure_cli_shim(shim_dir: Path | None = None) -> dict[str, Any]:
     status = "unchanged" if previous == content else ("updated" if previous else "created")
     if status != "unchanged":
         shim_path.write_text(content, encoding="utf-8", newline="")
-    path_entries = [entry.strip().rstrip("\\/").lower() for entry in os.environ.get("PATH", "").split(os.pathsep)]
-    on_path = str(target_dir).rstrip("\\/").lower() in path_entries
-    return {"ok": True, "status": status, "path": str(shim_path), "on_path": on_path}
+    path_state = _ensure_user_path(target_dir)
+    return {"ok": True, "status": status, "path": str(shim_path), **path_state}
 
 
 def _write_pending(update_root: Path, payload: dict[str, Any]) -> Path:

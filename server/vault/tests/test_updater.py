@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import urllib.request
 import zipfile
@@ -57,6 +58,29 @@ def sample_zip(*, include_cli: bool = True) -> bytes:
             archive.writestr("harness.exe", b"new-cli")
         archive.writestr("_internal/runtime.txt", b"runtime")
     return buffer.getvalue()
+
+
+class FakeUserPath:
+    """记录用户 PATH 读写与广播调用，避免测试改真实注册表。"""
+
+    def __init__(self, raw: str = "", value_type: int = 2) -> None:
+        self.raw = raw
+        self.value_type = value_type
+        self.writes: list[tuple[str, int]] = []
+        self.broadcasts = 0
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(updater, "_read_user_path", lambda: (self.raw, self.value_type))
+        monkeypatch.setattr(updater, "_write_user_path", self.write)
+        monkeypatch.setattr(updater, "_broadcast_environment_change", self.broadcast)
+
+    def write(self, value: str, value_type: int) -> None:
+        self.writes.append((value, value_type))
+        self.raw = value
+        self.value_type = value_type
+
+    def broadcast(self) -> None:
+        self.broadcasts += 1
 
 
 def manifest_dict(version: str = "0.2.0", *, sha256: str = "", size: int = 0) -> dict[str, Any]:
@@ -227,16 +251,105 @@ def test_ensure_cli_shim_creates_and_updates(
     (install_dir / "harness.exe").write_bytes(b"cli")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(install_dir / "personal-vault.exe"))
+    monkeypatch.setenv("PATH", r"C:\Windows")
     shim_dir = tmp_path / "bin"
+    store = FakeUserPath(r"C:\Existing;", value_type=1)
+    store.install(monkeypatch)
 
     first = updater.ensure_cli_shim(shim_dir)
     content = (shim_dir / "harness.cmd").read_text(encoding="utf-8")
     assert first["status"] == "created"
     assert str(install_dir / "harness.exe") in content
     assert "%*" in content
+    assert first["user_path_updated"] is True
+    assert first["user_path_configured"] is True
+    assert first["on_path"] is True
+    assert first["path_error"] == ""
+    assert store.writes == [(rf"C:\Existing;{shim_dir}", 1)]
+    assert store.broadcasts == 1
+    assert str(shim_dir).lower() in os.environ["PATH"].lower().split(os.pathsep)
 
     second = updater.ensure_cli_shim(shim_dir)
     assert second["status"] == "unchanged"
+    assert second["user_path_updated"] is False
+    assert second["user_path_configured"] is True
+    assert len(store.writes) == 1
+    assert store.broadcasts == 1
+
+
+def test_ensure_cli_shim_recognizes_expanded_and_quoted_user_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    (install_dir / "harness.exe").write_bytes(b"cli")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(install_dir / "personal-vault.exe"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("PATH", r"C:\Windows")
+    shim_dir = tmp_path / ".local" / "bin"
+    store = FakeUserPath('"%USERPROFILE%\\.LOCAL\\bin\\";C:\\Other')
+    store.install(monkeypatch)
+
+    result = updater.ensure_cli_shim(shim_dir)
+    assert result["user_path_updated"] is False
+    assert result["user_path_configured"] is True
+    assert result["on_path"] is True
+    assert store.writes == []
+    assert store.broadcasts == 0
+    assert str(shim_dir).lower() in os.environ["PATH"].lower().split(os.pathsep)
+
+
+def test_ensure_cli_shim_reports_user_path_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    (install_dir / "harness.exe").write_bytes(b"cli")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(install_dir / "personal-vault.exe"))
+    monkeypatch.setenv("PATH", r"C:\Windows")
+    shim_dir = tmp_path / "bin"
+    store = FakeUserPath(r"C:\Existing")
+    store.install(monkeypatch)
+
+    def fail_write(_value: str, _value_type: int) -> None:
+        raise OSError("registry denied")
+
+    monkeypatch.setattr(updater, "_write_user_path", fail_write)
+    result = updater.ensure_cli_shim(shim_dir)
+    assert result["status"] == "created"
+    assert (shim_dir / "harness.cmd").is_file()
+    assert result["user_path_updated"] is False
+    assert result["user_path_configured"] is False
+    assert "registry denied" in result["path_error"]
+    assert store.broadcasts == 0
+    assert str(shim_dir).lower() in os.environ["PATH"].lower().split(os.pathsep)
+
+
+def test_ensure_cli_shim_reports_user_path_read_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    (install_dir / "harness.exe").write_bytes(b"cli")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(install_dir / "personal-vault.exe"))
+    monkeypatch.setenv("PATH", r"C:\Windows")
+    shim_dir = tmp_path / "bin"
+    store = FakeUserPath(r"C:\Existing")
+    store.install(monkeypatch)
+
+    def fail_read() -> tuple[str, int]:
+        raise OSError("registry unreadable")
+
+    monkeypatch.setattr(updater, "_read_user_path", fail_read)
+    result = updater.ensure_cli_shim(shim_dir)
+    assert result["status"] == "created"
+    assert result["user_path_updated"] is False
+    assert "registry unreadable" in result["path_error"]
+    assert store.writes == []
+    assert str(shim_dir).lower() in os.environ["PATH"].lower().split(os.pathsep)
 
 
 def test_hash_mismatch_rejects_package(tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,3 +399,27 @@ def test_manifest_rejects_non_http_url() -> None:
     manifest["asset"]["url"] = "file:///C:/tmp/package.zip"
     with pytest.raises(updater.UpdaterError, match="http/https"):
         updater._manifest_from_data(manifest)
+
+
+def test_desktop_startup_logs_cli_path_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+
+    from server.vault import service
+
+    entry_path = Path(__file__).resolve().parents[3] / "deploy" / "vault_desktop_entry.py"
+    spec = importlib.util.spec_from_file_location("vault_desktop_entry_test", entry_path)
+    assert spec is not None and spec.loader is not None
+    entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry)
+
+    logs: list[str] = []
+    monkeypatch.setattr(desktop, "load_config", lambda: None)
+    monkeypatch.setattr(service, "_append_log", logs.append)
+    monkeypatch.setattr(updater, "ensure_cli_shim", lambda: {"ok": True, "path_error": "registry denied"})
+    entry._desktop_startup()
+    assert logs == ["[startup] cli_path_failed registry denied"]
+
+    logs.clear()
+    monkeypatch.setattr(updater, "ensure_cli_shim", lambda: {"ok": True, "path_error": ""})
+    entry._desktop_startup()
+    assert logs == []
