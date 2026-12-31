@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 from server.vault.paths import app_home
 
-APP_VERSION = "0.1.5"
+APP_VERSION = "0.1.6"
 DEFAULT_REPO = "Minsame/TeamHarness"
 ASSET_NAME = "personal-vault-windows.zip"
 MANIFEST_NAME = "latest.json"
@@ -368,7 +368,7 @@ def _broadcast_environment_change() -> None:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     user32.SendMessageTimeoutW.restype = ctypes.c_size_t
-    user32.SendMessageTimeoutW(
+    sent = user32.SendMessageTimeoutW(
         HWND_BROADCAST,
         WM_SETTINGCHANGE,
         0,
@@ -377,6 +377,8 @@ def _broadcast_environment_change() -> None:
         5000,
         ctypes.byref(result),
     )
+    if not sent:
+        raise OSError("SendMessageTimeoutW 广播失败")
 
 
 def _ensure_user_path(target_dir: Path) -> dict[str, Any]:

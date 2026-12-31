@@ -20,6 +20,7 @@ TeamHarness 现在是一个**个人金库（vault）**：你在不同编码软�
 # 在仓库根目录安装（建议 uv）
 uv sync
 # 安装后提供 harness 命令；也可以 python -m server.vault.cli 调用
+# Windows 桌面客户端启动时会自动写入 %USERPROFILE%\.local\bin\harness.cmd，并把该目录持久化到当前用户 PATH（HKCU\Environment\Path），新开终端即可直接使用 harness
 
 # 1. 登记账号与本机 vault 目录（不拉仓库）
 harness login alice --vault-url ssh://git@10.8.0.2:2222/alice/vault.git --local-root D:/vault

@@ -448,3 +448,107 @@ def test_desktop_startup_logs_cli_path_error(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(updater, "ensure_cli_shim", lambda: {"ok": True, "path_error": ""})
     entry._desktop_startup()
     assert logs == []
+
+
+def _load_desktop_entry():
+    import importlib.util
+
+    entry_path = Path(__file__).resolve().parents[3] / "deploy" / "vault_desktop_entry.py"
+    spec = importlib.util.spec_from_file_location("vault_desktop_entry_test", entry_path)
+    assert spec is not None and spec.loader is not None
+    entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry)
+    return entry
+
+
+def test_desktop_startup_logs_cli_shim_exception_and_continues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.vault import layout, service
+
+    entry = _load_desktop_entry()
+    logs: list[str] = []
+
+    def fail_shim() -> dict[str, str]:
+        raise OSError("shim boom")
+
+    monkeypatch.setattr(updater, "ensure_cli_shim", fail_shim)
+    monkeypatch.setattr(desktop, "load_config", lambda: {"vault_url": "x"})
+    monkeypatch.setattr(desktop, "vault_root_of", lambda _config: Path("C:/vault"))
+    monkeypatch.setattr(layout, "repair_core_files", lambda _root: ["AGENTS.md"])
+    monkeypatch.setattr(service, "_append_log", logs.append)
+
+    entry._desktop_startup()
+    assert logs == ["[startup] cli_shim_failed shim boom", "[startup] repaired_core_files AGENTS.md"]
+
+
+def test_run_dispatches_desktop_startup_only_for_desktop_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    entry = _load_desktop_entry()
+    calls: list[str] = []
+    monkeypatch.setattr(entry, "_desktop_startup", lambda: calls.append("startup"))
+    monkeypatch.setattr(
+        "server.vault.desktop.main",
+        lambda args: calls.append(f"desktop:{','.join(args)}") or 0,
+    )
+
+    assert entry._run([], executable="C:/install/personal-vault.exe") == 0
+    assert entry._run(["--headless-status"], executable="C:/install/personal-vault.exe") == 0
+    assert calls == ["startup", "desktop:", "startup", "desktop:--headless-status"]
+
+    calls.clear()
+    assert entry._run(["--version"], executable="C:/install/harness.exe") == 0
+    assert entry._run(["--version"], executable="C:/install/personal-vault.exe") == 0
+    assert calls == []
+
+    fake_mcp = types.ModuleType("server.mcp_server.__main__")
+    fake_mcp.main = lambda: calls.append("mcp")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "server.mcp_server.__main__", fake_mcp)
+    assert entry._run(["--mcp"], executable="C:/install/personal-vault.exe") == 0
+    assert calls == ["mcp"]
+
+
+def test_user_path_registry_round_trip_in_temp_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name != "nt":
+        pytest.skip("仅 Windows 注册表适用")
+    import winreg
+    import uuid
+
+    key_path = rf"Software\TeamHarnessPathTest-{uuid.uuid4().hex}"
+    monkeypatch.setattr(updater, "USER_PATH_KEY", key_path)
+    assert updater._read_user_path() == ("", winreg.REG_EXPAND_SZ)
+
+    handle = winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path)
+    winreg.CloseKey(handle)
+    try:
+        updater._write_user_path(r"C:\Existing", winreg.REG_SZ)
+        assert updater._read_user_path() == (r"C:\Existing", winreg.REG_SZ)
+        updater._write_user_path(r"C:\Existing", winreg.REG_DWORD)
+        assert updater._read_user_path() == (r"C:\Existing", winreg.REG_EXPAND_SZ)
+    finally:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path)
+
+
+def test_broadcast_environment_change_checks_return_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    import types
+
+    sent: list[int] = []
+
+    def fake_send(*_args):
+        return sent.pop(0)
+
+    user32 = types.SimpleNamespace(SendMessageTimeoutW=fake_send)
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(user32=user32), raising=False)
+
+    sent[:] = [1]
+    updater._broadcast_environment_change()
+
+    sent[:] = [0]
+    with pytest.raises(OSError, match="广播失败"):
+        updater._broadcast_environment_change()
