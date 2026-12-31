@@ -346,6 +346,30 @@ def test_refresh_token_status_reports_read_error(monkeypatch: pytest.MonkeyPatch
     assert var.value == "平台令牌读取失败：denied"
 
 
+def test_platform_env_bom_and_unreadable_file_errors(
+    app_home: Path, isolated_platform_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = platform_tokens.platform_env_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xef\xbb\xbfGITEE_TOKEN=bom-token\n")
+    assert platform_tokens.read_platform_tokens()["GITEE_TOKEN"] == "bom-token"
+    os.environ.pop("GITEE_TOKEN", None)
+    assert service.apply_env_file(target) == 1
+    assert os.environ["GITEE_TOKEN"] == "bom-token"
+    original_read_text = Path.read_text
+
+    def broken_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == target:
+            raise PermissionError("denied")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", broken_read_text)
+    with pytest.raises(service.ServiceError, match="环境文件读取失败"):
+        service.apply_env_file(target)
+    with pytest.raises(desktop.DesktopError, match="平台令牌读取失败"):
+        platform_tokens.read_platform_tokens()
+
+
 def test_service_run_once_applies_platform_env(
     app_home: Path, isolated_platform_env: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
