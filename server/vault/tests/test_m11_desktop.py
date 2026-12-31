@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -21,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from server.vault import desktop, service
+from server.vault import contribution, desktop, desktop_config_ui, platform_tokens, service
 from server.vault.assets import add_asset
 from server.vault.layout import CURATION_SKILL_RELPATH
 from server.vault.materialize import ACTION_COPIED, ACTION_SKIPPED, TARGET_SUBDIR
@@ -70,6 +71,22 @@ def _server_config(**overrides: Any) -> desktop.DesktopConfig:
     }
     values.update(overrides)
     return desktop.DesktopConfig(**values)
+
+
+@pytest.fixture
+def isolated_platform_env() -> Any:
+    """隔离测试期间修改的进程令牌环境变量。"""
+    saved = {key: os.environ.get(key) for key in platform_tokens.PLATFORM_TOKEN_KEYS}
+    for key in platform_tokens.PLATFORM_TOKEN_KEYS:
+        os.environ.pop(key, None)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +233,134 @@ class _FakeModelProvider:
 
     def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
         return {"model": self.kwargs["model"]}
+
+
+def test_platform_tokens_roundtrip_apply_and_clear(
+    app_home: Path, isolated_platform_env: Any
+) -> None:
+    assert platform_tokens.read_platform_tokens() == {"GITEE_TOKEN": "", "GITHUB_TOKEN": ""}
+    assert platform_tokens.save_platform_tokens(gitee_token="") is None
+    target = platform_tokens.save_platform_tokens(gitee_token=" gitee-secret ")
+    assert target == platform_tokens.platform_env_file()
+    assert platform_tokens.read_platform_tokens() == {
+        "GITEE_TOKEN": "gitee-secret",
+        "GITHUB_TOKEN": "",
+    }
+    assert os.environ["GITEE_TOKEN"] == "gitee-secret"
+    assert "GITEE_TOKEN=gitee-secret" in target.read_text(encoding="utf-8")
+
+    desktop.save_config(_client_config())
+    config_text = desktop.config_path().read_text(encoding="utf-8")
+    assert "gitee-secret" not in config_text
+    assert "GITHUB_TOKEN" not in config_text
+
+    # 留空沿用已有，新增 GitHub 令牌
+    platform_tokens.save_platform_tokens(gitee_token="", github_token="gh-secret")
+    assert platform_tokens.read_platform_tokens() == {
+        "GITEE_TOKEN": "gitee-secret",
+        "GITHUB_TOKEN": "gh-secret",
+    }
+    assert os.environ["GITHUB_TOKEN"] == "gh-secret"
+
+    # 覆盖 Gitee，GitHub 留空保留
+    platform_tokens.save_platform_tokens(gitee_token="new-gitee", github_token="")
+    assert platform_tokens.read_platform_tokens() == {
+        "GITEE_TOKEN": "new-gitee",
+        "GITHUB_TOKEN": "gh-secret",
+    }
+    assert os.environ["GITEE_TOKEN"] == "new-gitee"
+
+    with pytest.raises(desktop.DesktopError, match="空白或控制字符"):
+        platform_tokens.save_platform_tokens(gitee_token="bad\ntoken")
+
+    assert platform_tokens.clear_platform_tokens() is True
+    assert not platform_tokens.platform_env_file().exists()
+    assert "GITEE_TOKEN" not in os.environ
+    assert "GITHUB_TOKEN" not in os.environ
+    assert platform_tokens.clear_platform_tokens() is False
+
+
+def test_invalid_token_does_not_save_desktop_config(
+    app_home: Path, isolated_platform_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.vault import desktop_ui
+
+    class _Var:
+        def __init__(self, value: str = "") -> None:
+            self.value = value
+
+        def get(self) -> str:
+            return self.value
+
+    app = object.__new__(desktop_ui.DesktopApp)
+    app.mode = desktop.MODE_CLIENT
+    app.config = desktop.DesktopConfig(
+        account="alice", mode=desktop.MODE_CLIENT, vault_url="https://example.com/old.git"
+    )
+    app.account_var = _Var("alice")
+    app.vault_url_var = _Var("https://example.com/new.git")
+    app.local_root_var = _Var("")
+    app.remote_var = _Var("origin")
+    app.softwares_var = _Var("")
+    app.contribution_mode_var = _Var(contribution.MODE_DIRECT)
+    app.fork_url_var = _Var("")
+    app.contributor_account_var = _Var("")
+    app.gitee_token_var = _Var("bad token")
+    app.github_token_var = _Var("")
+    messages: list[str] = []
+    errors: list[tuple[str, str]] = []
+    app._set_form_message = lambda text, **kwargs: messages.append(text)
+    app._append_result = lambda text: messages.append(text)
+    monkeypatch.setattr(
+        desktop_ui.messagebox,
+        "showerror",
+        lambda title, text: errors.append((title, text)),
+    )
+    assert desktop_ui.DesktopApp._save_config_internal(app) is None
+    assert desktop.load_config() is None
+    assert app.config.vault_url == "https://example.com/old.git"
+    assert not platform_tokens.platform_env_file().exists()
+    assert messages and "配置保存失败" in messages[0]
+    assert errors and "不能包含空白或控制字符" in errors[0][1]
+
+
+def test_refresh_token_status_reports_read_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Var:
+        def __init__(self) -> None:
+            self.value = ""
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+        def get(self) -> str:
+            return self.value
+
+    var = _Var()
+    app = type("_App", (), {"token_status_var": var})()
+    monkeypatch.setattr(
+        platform_tokens,
+        "read_platform_tokens",
+        lambda: (_ for _ in ()).throw(desktop.DesktopError("平台令牌读取失败：denied")),
+    )
+    desktop_config_ui._refresh_token_status(app)
+    assert var.value == "平台令牌读取失败：denied"
+
+
+def test_service_run_once_applies_platform_env(
+    app_home: Path, isolated_platform_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform_tokens.save_platform_tokens(gitee_token="env-token")
+    os.environ["GITEE_TOKEN"] = "old-token"
+    captured: dict[str, str] = {}
+
+    def fake_run_sync(*args: Any, **kwargs: Any) -> service.ServiceResult:
+        captured["token"] = os.environ.get("GITEE_TOKEN", "")
+        return service.ServiceResult(ok=True, mode=service.MODE_SYNC, message="ok")
+
+    monkeypatch.setattr(service, "run_sync", fake_run_sync)
+    result = service.run_once(service.MODE_SYNC)
+    assert result.ok is True
+    assert captured["token"] == "env-token"
 
 
 class _FailingModelProvider:
@@ -681,7 +826,10 @@ def test_desktop_bootstrap_asset_sync_and_materialize_flow(
 
 
 def test_desktop_gui_tabs_back_entry_and_mode_switch(
-    app_home: Path, vault_root: Path, monkeypatch: pytest.MonkeyPatch
+    app_home: Path,
+    vault_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_platform_env: Any,
 ) -> None:
     tk = pytest.importorskip("tkinter")
     try:
@@ -785,6 +933,16 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         assert tab_titles == ["基本配置", "同步与计划", "状态与日志"]
         assert "模型配置" not in tab_titles
         assert app.account_var.get() == "alice"
+        app.gitee_token_var.set("ui-gitee-token")
+        app._on_save()
+        assert platform_tokens.read_platform_tokens()["GITEE_TOKEN"] == "ui-gitee-token"
+        assert os.environ.get("GITEE_TOKEN") == "ui-gitee-token"
+        assert "已配置" in app.token_status_var.get()
+        monkeypatch.setattr(desktop_ui.messagebox, "askyesno", lambda *args, **kwargs: True)
+        desktop_config_ui._clear_tokens(app)
+        assert platform_tokens.read_platform_tokens()["GITEE_TOKEN"] == ""
+        assert "GITEE_TOKEN" not in os.environ
+        assert "未配置" in app.token_status_var.get()
         assert len(app.ready_frame.winfo_children()) >= 1
         top = app._container.winfo_children()[0]
         top_buttons = [

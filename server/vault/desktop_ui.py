@@ -11,7 +11,7 @@ import traceback
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
-from server.vault import contribution, desktop, rule_health, service, updater
+from server.vault import contribution, desktop, desktop_config_ui, rule_health, service, updater
 from server.vault.desktop_background import DesktopBackground
 
 
@@ -520,47 +520,7 @@ class DesktopApp:
         return var
 
     def _build_config_tab(self) -> None:
-        frame = self._add_tab("基本配置")
-        frame.columnconfigure(1, weight=1)
-        cfg = self.config or desktop.DesktopConfig()
-        self.account_var = self._field(frame, 0, "本机档案名", cfg.account)
-        self.vault_url_var = self._field(frame, 1, "Git 仓库地址", cfg.vault_url)
-        self.local_root_var = self._field(frame, 2, "本机保存位置", cfg.local_root)
-        self.remote_var = self._field(frame, 3, "Git 远端名", cfg.remote or "origin")
-        self.softwares_var = self._field(frame, 4, "物化软件（留空自动探测）", ",".join(cfg.softwares))
-        ttk.Label(frame, text="贡献方式").grid(row=5, column=0, sticky="w", pady=5)
-        self.contribution_mode_var = tk.StringVar(
-            value=cfg.contribution_mode or contribution.MODE_DIRECT
-        )
-        mode_row = ttk.Frame(frame)
-        mode_row.grid(row=5, column=1, sticky="w", pady=5, padx=(10, 0))
-        for idx, mode_key in enumerate(contribution.MODES):
-            ttk.Radiobutton(
-                mode_row, text=contribution.MODE_LABELS[mode_key], value=mode_key,
-                variable=self.contribution_mode_var,
-            ).pack(side="left", padx=(0 if idx == 0 else 18, 0))
-        self.fork_url_var = self._field(frame, 6, "Fork 仓库地址（可选）", cfg.fork_url)
-        self.contributor_account_var = self._field(frame, 7, "贡献者账号（可选）", cfg.contributor_account)
-        ttk.Label(frame, text="留空仓库地址可先在本机试用；本机保存位置留空则使用默认目录。", foreground="#5f6368").grid(
-            row=9, column=0, columnspan=2, sticky="w", pady=(8, 0)
-        )
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=8, column=0, columnspan=2, sticky="w", pady=(16, 0))
-        self.save_button = self._action_button(buttons, "保存配置", self._on_save)
-        self.save_button.pack(side="left")
-        self.ssh_button = self._action_button(buttons, "SSH 公钥", self._on_show_ssh_key)
-        self.ssh_button.pack(side="left", padx=(8, 0))
-        _Tooltip(self.ssh_button, "查看或生成本机 SSH 公钥，复制后添加到代码托管平台账号")
-        self.bootstrap_button = self._action_button(buttons, "初始化 / 拉取仓库", self._on_bootstrap)
-        self.bootstrap_button.pack(side="left", padx=8)
-        self.materialize_button = self._action_button(buttons, "物化到本机", self._on_materialize)
-        self.materialize_button.pack(side="left")
-        self.form_message_var = tk.StringVar(value="")
-        self.form_message_label = ttk.Label(
-            frame, textvariable=self.form_message_var, foreground="#5f6368",
-            wraplength=760, justify="left",
-        )
-        self.form_message_label.grid(row=10, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        desktop_config_ui.build_config_tab(self)
 
     def _build_schedule_tab(self) -> None:
         frame = self._add_tab("同步与计划")
@@ -774,7 +734,18 @@ class DesktopApp:
         if label is not None:
             label.configure(foreground="#dc2626" if error else "#15803d")
 
+    def _reject_config_save(self, exc: Exception) -> None:
+        message = f"配置保存失败：{exc}"
+        self._set_form_message(message, error=True)
+        self._append_result(message)
+        messagebox.showerror("配置错误", str(exc))
+
     def _save_config_internal(self) -> desktop.DesktopConfig | None:
+        try:
+            desktop_config_ui.validate_tokens_from_ui(self)
+        except desktop.DesktopError as exc:
+            self._reject_config_save(exc)
+            return None
         cfg = self._collect_config()
         if cfg is None:
             return None
@@ -786,14 +757,12 @@ class DesktopApp:
             return None
         try:
             saved = desktop.save_config(cfg)
+            token_note = desktop_config_ui.save_platform_tokens_from_ui(self)
         except (desktop.DesktopError, ValueError) as exc:
-            message = f"配置保存失败：{exc}"
-            self._set_form_message(message, error=True)
-            self._append_result(message)
-            messagebox.showerror("配置错误", str(exc))
+            self._reject_config_save(exc)
             return None
         self.config = saved
-        message = f"配置已保存：{desktop.config_path()}"
+        message = f"配置已保存：{desktop.config_path()}{token_note}"
         self._set_form_message(message)
         self._append_result(message)
         return saved

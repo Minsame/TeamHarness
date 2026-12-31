@@ -27,11 +27,8 @@ from urllib.parse import urlparse
 import yaml
 
 from server.vault import contribution, failures, service, skills
-from server.vault.desktop_legacy import (
-    cleanup_legacy_schedules,
-    install_schedules,
-    uninstall_schedules,
-)
+from server.vault import platform_tokens
+from server.vault.desktop_legacy import cleanup_legacy_schedules, install_schedules, uninstall_schedules
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.layout import vault_summary
 from server.vault.materialize import detect_softwares, materialize
@@ -1106,6 +1103,7 @@ def _ensure_std_streams() -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """桌面程序入口；`--run-service` 时复用后台任务 CLI（计划任务无窗口调用）。"""
     _ensure_std_streams()
+    platform_tokens.apply_startup_tokens()
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "--run-service":
         return service.main(args[1:])

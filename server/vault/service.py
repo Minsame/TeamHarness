@@ -40,6 +40,8 @@ NIGHTLY_TASK_NAME = "HarnessVaultNightly"
 
 DEFAULT_NIGHTLY_AT = "03:00"
 DEFAULT_SYNC_DELAY_SECONDS = 60
+PLATFORM_ENV_FILENAME = "platform.env"
+PLATFORM_TOKEN_KEYS = ("GITEE_TOKEN", "GITHUB_TOKEN")
 
 # 「本地仓库没有配置远端」不是错误：单机也能跑分析，只是没有可推拉的对象
 _NO_REMOTE_MARK = "没有配置远端"
@@ -147,23 +149,40 @@ def last_run() -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
-def apply_env_file(path: Path | str) -> int:
+def platform_env_path() -> Path:
+    """桌面客户端保存平台令牌的本地环境文件（不进入金库）。"""
+    return app_home() / PLATFORM_ENV_FILENAME
+
+
+def apply_env_file(
+    path: Path | str,
+    *,
+    overwrite: bool = False,
+    allowed_keys: Sequence[str] | None = None,
+) -> int:
     """把 KEY=VALUE 形式的环境文件读入 os.environ。
 
-    已存在的环境变量不覆盖：计划任务继承的系统环境优先。
+    默认已存在的环境变量不覆盖；overwrite=True 时用文件值覆盖。
     返回实际写入的键数量。
     """
     target = Path(path)
     if not target.is_file():
         raise ServiceError(f"环境文件不存在：{target}")
+    try:
+        content = target.read_text(encoding="utf-8").lstrip("\ufeff")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ServiceError(f"环境文件读取失败：{target}：{exc}") from exc
+    allowed = set(allowed_keys) if allowed_keys is not None else None
     applied = 0
-    for raw in target.read_text(encoding="utf-8").splitlines():
+    for raw in content.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
-        if not key or key in os.environ:
+        if not key or (allowed is not None and key not in allowed):
+            continue
+        if key in os.environ and not overwrite:
             continue
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
@@ -171,6 +190,14 @@ def apply_env_file(path: Path | str) -> int:
         os.environ[key] = value
         applied += 1
     return applied
+
+
+def apply_platform_env(path: Path | str | None = None) -> int:
+    """加载桌面设置页保存的平台令牌；文件不存在视为未配置。"""
+    target = Path(path) if path is not None else platform_env_path()
+    if not target.is_file():
+        return 0
+    return apply_env_file(target, overwrite=True, allowed_keys=PLATFORM_TOKEN_KEYS)
 
 
 def try_build_llm() -> tuple[object | None, str]:
@@ -652,6 +679,7 @@ def run_once(
         return ServiceResult(ok=False, mode=str(mode), message=f"未知模式：{mode}")
 
     try:
+        apply_platform_env()
         if env_file:
             apply_env_file(env_file)
     except ServiceError as exc:
@@ -976,6 +1004,9 @@ __all__ = [
     "ServiceResult",
     "TaskResult",
     "apply_env_file",
+    "apply_platform_env",
+    "platform_env_path",
+    "PLATFORM_ENV_FILENAME",
     "build_create_args",
     "build_task_command",
     "default_task_name",
