@@ -462,24 +462,75 @@ def _load_desktop_entry():
 
 
 def test_desktop_startup_logs_cli_shim_exception_and_continues(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from server.vault import layout, service
+    from server.vault.git_ops import init_repo
 
     entry = _load_desktop_entry()
     logs: list[str] = []
+    vault = tmp_path / "vault"
+    init_repo(vault)
 
     def fail_shim() -> dict[str, str]:
         raise OSError("shim boom")
 
     monkeypatch.setattr(updater, "ensure_cli_shim", fail_shim)
     monkeypatch.setattr(desktop, "load_config", lambda: {"vault_url": "x"})
-    monkeypatch.setattr(desktop, "vault_root_of", lambda _config: Path("C:/vault"))
+    monkeypatch.setattr(desktop, "vault_root_of", lambda _config: vault)
     monkeypatch.setattr(layout, "repair_core_files", lambda _root: ["AGENTS.md"])
     monkeypatch.setattr(service, "_append_log", logs.append)
 
     entry._desktop_startup()
     assert logs == ["[startup] cli_shim_failed shim boom", "[startup] repaired_core_files AGENTS.md"]
+
+
+def test_desktop_startup_does_not_poison_uninitialized_vault(
+    app_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.vault import service
+
+    entry = _load_desktop_entry()
+    vault = tmp_path / "vault"
+    cfg = desktop.DesktopConfig(
+        mode=desktop.MODE_CLIENT,
+        account="alice",
+        local_root=str(vault),
+    )
+    desktop.save_config(cfg)
+    monkeypatch.setattr(updater, "ensure_cli_shim", lambda: {"ok": True, "path_error": ""})
+    monkeypatch.setattr(service, "_append_log", lambda _message: None)
+
+    entry._desktop_startup()
+
+    assert not vault.exists()
+    result = desktop.bootstrap_from_config(cfg, softwares=[])
+    assert result["ok"] is True
+    assert (vault / ".git").exists()
+
+
+def test_desktop_startup_leaves_non_repo_directory_untouched(
+    app_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.vault import service
+
+    entry = _load_desktop_entry()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "existing.txt").write_text("keep me", encoding="utf-8")
+    cfg = desktop.DesktopConfig(
+        mode=desktop.MODE_CLIENT,
+        account="alice",
+        local_root=str(vault),
+    )
+    desktop.save_config(cfg)
+    monkeypatch.setattr(updater, "ensure_cli_shim", lambda: {"ok": True, "path_error": ""})
+    monkeypatch.setattr(service, "_append_log", lambda _message: None)
+
+    entry._desktop_startup()
+
+    assert [p.name for p in vault.iterdir()] == ["existing.txt"]
+    assert (vault / "existing.txt").read_text(encoding="utf-8") == "keep me"
 
 
 def test_run_dispatches_desktop_startup_only_for_desktop_entry(

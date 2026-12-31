@@ -29,8 +29,9 @@ def _attach_parent_console() -> None:
 
 
 def _desktop_startup() -> None:
-    """桌面启动前维护 CLI 入口，并自动修复缺失/为空的 vault 核心引导文件。"""
+    """桌面启动前维护 CLI 入口，并自动修复已有仓库中缺失/为空的 vault 核心引导文件。"""
     from server.vault import desktop, service, updater
+    from server.vault.git_ops import is_repo
     from server.vault.layout import repair_core_files
 
     try:
@@ -42,9 +43,11 @@ def _desktop_startup() -> None:
     try:
         config = desktop.load_config()
         if config is not None:
-            repaired = repair_core_files(desktop.vault_root_of(config))
-            if repaired:
-                service._append_log(f"[startup] repaired_core_files {','.join(repaired)}")
+            root = desktop.vault_root_of(config)
+            if is_repo(root):
+                repaired = repair_core_files(root)
+                if repaired:
+                    service._append_log(f"[startup] repaired_core_files {','.join(repaired)}")
     except Exception as exc:  # noqa: BLE001 - 文档修复失败不能阻止桌面启动
         service._append_log(f"[startup] repair_core_files_failed {exc}")
 
