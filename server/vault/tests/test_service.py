@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from server.vault import git_ops, service
+from server.vault import changes, git_ops, service
 from server.vault.cli import main
 from server.vault.tests.conftest import make_clone, seed_commit
 
@@ -462,6 +462,13 @@ def test_run_sync_commits_and_pushes_then_is_idempotent(
     machine_a, machine_b = _init_pair(remote_repo, tmp_path)
     _register("alice", machine_a)
     _write(machine_a / "projects" / "demo" / "gotchas" / "G001.md", "---\ntitle: 踩坑\n---\n旧接口参数顺序变了\n")
+    changes.record_change(
+        machine_a,
+        targets=["projects/demo/gotchas/G001.md"],
+        reason="记录接口变更踩坑",
+        scenario="接口参数顺序调整后回归",
+        action="create",
+    )
 
     main_before = git_ops.rev_parse(remote_repo, "refs/heads/main")
     first = service.run_sync("alice")
@@ -479,7 +486,7 @@ def test_run_sync_commits_and_pushes_then_is_idempotent(
     from server.vault import request_review
 
     review = request_review.review_requests(machine_b, remote="origin", policy="auto")
-    assert review["merged"] == 1
+    assert review["merged"] == 1, json.dumps(review, ensure_ascii=False)
     assert (machine_b / "projects" / "demo" / "gotchas" / "G001.md").is_file()
 
     # 同一请求分支已包含本地提交时再跑一次：不应产生新提交或重复推送
@@ -505,6 +512,70 @@ def test_run_sync_via_run_once_writes_logs(
     assert saved is not None and saved["mode"] == "sync" and saved["ok"] is True
     assert saved["at"]
     assert "[sync] ok=True" in service.log_path().read_text(encoding="utf-8")
+
+
+@requires_git
+def test_run_sync_auto_harvests_noted_skill_before_commit(
+    remote_repo: Path, tmp_path: Path, app_home: Path
+) -> None:
+    from server.vault import failures, skills
+
+    machine_a, _ = _init_pair(remote_repo, tmp_path)
+    _register("alice", machine_a)
+    skill_source = machine_a / "harness" / "skills" / "demo" / "SKILL.md"
+    _write(skill_source, "---\nname: demo\n---\n旧内容\n")
+    target = tmp_path / "tool-skills"
+    skills.install_skill(machine_a, "demo", target)
+    _write(target / "demo" / "SKILL.md", "---\nname: demo\n---\n自动回传的新内容\n")
+    skills.write_skill_note(
+        machine_a, "demo", reason="模型修正技能", scenario="同步前自动收集",
+        source_tool="tool-skills", targets=[str(target)],
+    )
+
+    result = service.run_sync("alice")
+
+    assert result.ok is True, result.message
+    assert [item["name"] for item in result.detail["skill_harvest"]["imported"]] == ["demo"]
+    assert "自动回传的新内容" in skill_source.read_text(encoding="utf-8")
+    assert changes.list_changes(machine_a, target="harness/skills/demo/SKILL.md")["total"] == 1
+    assert failures.list_failures(machine_a)["total"] == 0
+    assert "pending_skill_changes" not in result.detail or result.detail["pending_skill_changes"]["count"] == 0
+
+
+@requires_git
+def test_run_sync_records_missing_note_failure_and_closes_after_note(
+    remote_repo: Path, tmp_path: Path, app_home: Path
+) -> None:
+    from server.vault import failures, skills
+
+    machine_a, _ = _init_pair(remote_repo, tmp_path)
+    _register("alice", machine_a)
+    skill_source = machine_a / "harness" / "skills" / "demo" / "SKILL.md"
+    _write(skill_source, "---\nname: demo\n---\n旧内容\n")
+    target = tmp_path / "tool-skills"
+    skills.install_skill(machine_a, "demo", target)
+    _write(target / "demo" / "SKILL.md", "---\nname: demo\n---\n待补便签的新内容\n")
+
+    first = service.run_sync("alice")
+
+    assert first.ok is True, first.message
+    assert first.detail["skill_harvest"]["missing_records"][0]["name"] == "demo"
+    assert "旧内容" in skill_source.read_text(encoding="utf-8")
+    open_failures = failures.list_failures(machine_a, source="skills")["items"]
+    assert [item["error_code"] for item in open_failures] == ["skill_missing_change_note"]
+    assert open_failures[0]["action_key"].startswith("skill_missing_note:")
+    assert open_failures[0]["action_key"].endswith(":demo")
+
+    skills.write_skill_note(
+        machine_a, "demo", reason="补写技能变更原因", scenario="上次同步缺便签后补记",
+        source_tool="tool-skills", targets=[str(target)],
+    )
+    second = service.run_sync("alice")
+
+    assert second.ok is True, second.message
+    assert [item["name"] for item in second.detail["skill_harvest"]["imported"]] == ["demo"]
+    assert "待补便签的新内容" in skill_source.read_text(encoding="utf-8")
+    assert failures.list_failures(machine_a, source="skills")["total"] == 0
 
 
 def test_run_sync_without_login_returns_failure(app_home: Path) -> None:
@@ -851,3 +922,66 @@ def test_ensure_std_streams_handles_pythonw(monkeypatch: pytest.MonkeyPatch) -> 
     assert sys.stdout is not None and sys.stderr is not None
     print("后台任务也能安全输出")
     assert sys.stdout.reconfigure is not None
+
+
+@requires_git
+def test_run_sync_persists_traceback_when_stage_raises(
+    remote_repo: Path, tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.vault import failures, pipeline
+
+    machine_a, _ = _init_pair(remote_repo, tmp_path)
+    _register("alice", machine_a)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("stage boom")
+
+    monkeypatch.setattr(pipeline, "run_stage", _boom)
+    result = service.run_sync("alice")
+
+    assert result.ok is False and "stage boom" in result.message
+    assert "RuntimeError: stage boom" in result.detail["traceback"]
+    items = failures.list_failures(machine_a, source="service")["items"]
+    assert items and "RuntimeError: stage boom" in items[0]["details"]["traceback"]
+
+
+@requires_git
+def test_run_sync_records_missing_change_record_without_crashing(
+    remote_repo: Path, tmp_path: Path, app_home: Path
+) -> None:
+    from server.vault import failures
+
+    machine_a, _ = _init_pair(remote_repo, tmp_path)
+    _register("alice", machine_a)
+    _write(machine_a / "harness" / "rules" / "R001.md", "# 改了但没有记录原因和场景\n")
+
+    result = service.run_sync("alice")
+
+    assert "AttributeError" not in result.message
+    items = failures.list_failures(machine_a, source="changes")["items"]
+    assert [item["action_key"] for item in items] == ["missing_record:harness/rules/R001.md"]
+    assert items[0]["error_code"] == "missing_change_record"
+
+
+def test_refresh_skill_versions_failure_is_resolved_after_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, app_home: Path
+) -> None:
+    from server.vault import failures
+
+    root = tmp_path / "vault"
+    root.mkdir()
+
+    def _boom(_root):
+        raise RuntimeError("版本扫描失败")
+
+    monkeypatch.setattr(service.skill_versions, "refresh_version_cache", _boom)
+    first = service._refresh_skill_versions(root)
+    assert first["ok"] is False
+    items = failures.list_failures(root, source="skills")["items"]
+    assert [item["action_key"] for item in items] == ["skill_version_scan"]
+
+    monkeypatch.setattr(service.skill_versions, "refresh_version_cache", lambda root: {})
+    monkeypatch.setattr(service.skill_versions, "version_summary", lambda report: {"skills": []})
+    second = service._refresh_skill_versions(root)
+    assert second["ok"] is True
+    assert failures.list_failures(root, source="skills")["total"] == 0

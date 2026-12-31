@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from server.vault import failures, skill_versions
 from server.vault.layout import vault_summary
 from server.vault.resume import (
     DEFAULT_TOP_K,
@@ -147,6 +148,8 @@ def vault_context(
         {"category": name, "items": [ref.to_dict() for ref in items]}
         for name, items in group_refs([*resume_brief.memories, *resume_brief.rules])
     ]
+    failure_summary = failures.open_summary(base, limit=10)
+    version_summary = skill_versions.version_summary(skill_versions.load_version_cache(base))
     payload: dict[str, Any] = {
         "version": CONTEXT_VERSION,
         "vault_root": str(base),
@@ -158,6 +161,8 @@ def vault_context(
         "rule_index": rule_index,
         "memory_index": memory_index,
         "index": unified_index,
+        "failures": failure_summary,
+        "skill_versions": version_summary,
         "counts": {
             "projects": len(projects),
             "rules": summary.get("rules_total", 0),
@@ -165,6 +170,8 @@ def vault_context(
             "scenarios": summary.get("scenario_total", 0),
             "memories": int((summary.get("harness") or {}).get("memory", 0)),
             "harness_total": summary.get("harness_total", 0),
+            "open_failures": int(failure_summary["total"]),
+            "skill_version_issues": len(version_summary.get("skills") or []),
         },
     }
     payload["markdown"] = render_context(payload, resume_brief=resume_brief)
@@ -205,6 +212,23 @@ def render_context(payload: dict[str, Any], *, resume_brief: ResumeBrief | None 
     if selected:
         lines.append(f"- 当前续接项目：{selected}")
     lines.append("")
+
+    failure_summary = payload.get("failures") or {}
+    failure_items = failure_summary.get("items") or []
+    if failure_items:
+        lines.extend(["## 待处理失败（失败收件箱；修完请 resolve 对应编号）", ""])
+        lines.append(f"- 未解决共 {failure_summary.get('total', len(failure_items))} 条，优先处理以下记录：")
+        lines.extend(failures.render_lines(failure_items, limit=10))
+        lines.append("")
+
+    version_lines = skill_versions.render_version_lines(payload.get("skill_versions") or {})
+    if version_lines:
+        lines.extend([
+            "## 技能版本提醒（工具侧副本与金库不一致或有重复；改技能前先核对，见 harness skill versions）",
+            "",
+        ])
+        lines.extend(version_lines)
+        lines.append("")
 
     identity = (payload.get("identity_excerpt") or "").strip()
     lines.extend(["## 本体背景（来自 MEMORY.md）", ""])
@@ -277,6 +301,23 @@ def build_injection(
 
     header = "# TeamHarness 上下文（本地金库，离线）"
     add(header)
+    failure_summary = failures.open_summary(base, limit=5)
+    if failure_summary["items"]:
+        add("## 待处理失败（先读并修复；修完 resolve 对应编号）")
+        for line in failures.render_lines(failure_summary["items"], limit=5):
+            add(line)
+        if failure_summary["total"] > len(failure_summary["items"]):
+            kept.append(
+                f"- （其余 {failure_summary['total'] - len(failure_summary['items'])} 条失败省略，"
+                "用 harness error list 查看）"
+            )
+    version_lines = skill_versions.render_version_lines(
+        skill_versions.version_summary(skill_versions.load_version_cache(base)), limit=5
+    )
+    if version_lines:
+        add("## 技能版本提醒（改技能前先核对版本，避免覆盖旧副本）")
+        for line in version_lines:
+            add(line)
     if identity:
         add("## 本体背景")
         for line in identity.splitlines():

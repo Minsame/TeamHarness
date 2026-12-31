@@ -1,0 +1,11 @@
+#!/bin/sh
+# TeamHarness 提交前门禁：只检查暂存的 .py（ruff + 结构约束 + 存量基线）。
+# 跳过仅用于紧急场景：git commit --no-verify（需在提交说明里写明原因）。
+if [ -x ".venv/Scripts/python.exe" ]; then
+  PY=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+  PY=".venv/bin/python"
+else
+  PY="python3"
+fi
+exec "$PY" tools/spec_check.py --staged

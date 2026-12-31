@@ -66,6 +66,22 @@ filterwarnings = [
     "ignore::DeprecationWarning",
 ]
 
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = [
+    ".venv",
+    ".codegraph",
+    "build",
+    "dist",
+    "node_modules",
+    "teamharness.egg-info",
+    "migrations",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
 [tool.coverage.run]
 source = ["server"]
 omit = ["*/tests/*", "*/__init__.py"]

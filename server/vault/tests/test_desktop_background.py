@@ -101,10 +101,13 @@ def test_scheduler_runs_startup_sync_and_nightly_without_real_wait() -> None:
     _wait_until(lambda: not scheduler.status()["running"])
     scheduler.stop()
 
-    assert [item["kind"] for item in results] == ["sync", "nightly"]
+    kinds = [item["kind"] for item in results]
+    assert kinds[0] == "sync"
+    assert kinds[-1] == "nightly"
+    assert kinds.count("update") == 2
     assert waits and waits[0] == pytest.approx(3600.0)
     status = scheduler.status()
-    assert status["next_run_label"].startswith("2026-12-31")
+    assert status["next_run_label"] == ""
 
 
 def test_scheduler_sync_failure_still_schedules_nightly() -> None:
@@ -175,7 +178,61 @@ def test_scheduler_client_mode_only_syncs() -> None:
     assert done.wait(2.0)
     _wait_until(lambda: not scheduler.status()["running"])
     scheduler.stop()
-    assert waits == []
+    assert waits == [pytest.approx(21600.0)]
+
+
+def test_scheduler_runs_startup_update() -> None:
+    config = desktop.DesktopConfig(
+        mode=desktop.MODE_CLIENT,
+        account="alice",
+        sync_enabled=False,
+        auto_update_enabled=True,
+    )
+    update_calls: list[desktop.DesktopConfig] = []
+
+    def update_fn(cfg: desktop.DesktopConfig) -> dict[str, Any]:
+        update_calls.append(cfg)
+        return {"ok": True, "status": "up-to-date", "message": "已是最新"}
+
+    scheduler = DesktopScheduler(
+        config,
+        sync_fn=lambda _cfg: {"ok": True},
+        nightly_fn=lambda _cfg: {"ok": True},
+        update_fn=update_fn,
+        now_fn=lambda: datetime(2026, 12, 30, 2, 0, 0),
+        wait_fn=lambda seconds: True,
+    )
+    scheduler.start()
+    _wait_until(lambda: not scheduler.status()["running"])
+    scheduler.stop()
+    assert len(update_calls) == 1
+
+
+def test_scheduler_disabled_update_is_not_called() -> None:
+    config = desktop.DesktopConfig(
+        mode=desktop.MODE_CLIENT,
+        account="alice",
+        sync_enabled=False,
+        auto_update_enabled=False,
+    )
+    update_calls: list[desktop.DesktopConfig] = []
+
+    def update_fn(cfg: desktop.DesktopConfig) -> dict[str, Any]:
+        update_calls.append(cfg)
+        return {"ok": True}
+
+    scheduler = DesktopScheduler(
+        config,
+        sync_fn=lambda _cfg: {"ok": True},
+        nightly_fn=lambda _cfg: {"ok": True},
+        update_fn=update_fn,
+        now_fn=lambda: datetime(2026, 12, 30, 2, 0, 0),
+        wait_fn=lambda seconds: True,
+    )
+    scheduler.start()
+    _wait_until(lambda: not scheduler.status()["running"])
+    scheduler.stop()
+    assert update_calls == []
 
 
 def test_cleanup_legacy_schedules_handles_removed_and_missing(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,0 +1,212 @@
+"""自更新模块测试。
+
+所有网络访问通过注入 opener 模拟；不读取真实 GitHub，不替换真实安装目录。
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from server.vault import desktop, updater
+
+
+class FakeResponse:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+
+    def read(self, n: int = -1) -> bytes:
+        if n < 0:
+            result = self._data[self._pos :]
+            self._pos = len(self._data)
+        else:
+            result = self._data[self._pos : self._pos + n]
+            self._pos += len(result)
+        return result
+
+    def __enter__(self) -> "FakeResponse":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+
+def make_opener(payloads: dict[str, bytes]) -> Any:
+    def opener(req: Any, timeout: int = 30) -> FakeResponse:
+        url = req.full_url
+        if url not in payloads:
+            raise AssertionError(f"unexpected request: {url}")
+        return FakeResponse(payloads[url])
+
+    return opener
+
+
+def sample_zip() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("personal-vault.exe", b"new-exe")
+        archive.writestr("_internal/runtime.txt", b"runtime")
+    return buffer.getvalue()
+
+
+def manifest_dict(version: str = "0.2.0", *, sha256: str = "", size: int = 0) -> dict[str, Any]:
+    return {
+        "version": version,
+        "release_tag": f"v{version}",
+        "min_client": "0.1.0",
+        "asset": {
+            "name": updater.ASSET_NAME,
+            "size": size,
+            "sha256": sha256,
+            "url": "https://example.local/latest.zip",
+        },
+        "notes": "测试更新",
+    }
+
+
+def test_parse_version_and_compare() -> None:
+    assert updater.parse_version("v0.1.10") == (0, 1, 10)
+    assert updater.is_newer("0.2.0", "0.1.9")
+    assert not updater.is_newer("0.1.9", "0.1.10")
+    with pytest.raises(updater.UpdaterError):
+        updater.parse_version("bad")
+
+
+def test_update_repo_env_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HARNESS_UPDATE_REPO", "owner/name")
+    assert updater.update_repo() == ("owner", "name")
+    monkeypatch.setenv("HARNESS_UPDATE_REPO", "bad repo")
+    with pytest.raises(updater.UpdaterError):
+        updater.update_repo()
+
+
+def test_disabled_and_dev_environment_skip_network() -> None:
+    result = updater.check_for_update(enabled=False)
+    assert result["status"] == "disabled"
+    result = updater.check_for_update(enabled=True)
+    assert result["status"] == "skipped"
+
+
+def test_check_newer_release_with_injected_opener(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "argv", ["personal-vault.exe"])
+    release = {"assets": [{"name": updater.MANIFEST_NAME, "browser_download_url": "https://example.local/latest.json"}]}
+    manifest = manifest_dict(sha256="0" * 64, size=1)
+    opener = make_opener({
+        updater._release_api_url(): json.dumps(release).encode(),
+        "https://example.local/latest.json": json.dumps(manifest).encode(),
+    })
+
+    result = updater.check_for_update(enabled=True, opener=opener)
+    assert result["ok"] is True
+    assert result["status"] == "update-available"
+    assert result["latest_version"] == "0.2.0"
+
+
+def test_incompatible_remote_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    release = {"assets": [{"name": updater.MANIFEST_NAME, "browser_download_url": "https://example.local/latest.json"}]}
+    manifest = manifest_dict(sha256="0" * 64, size=1)
+    manifest["min_client"] = "0.9.0"
+    opener = make_opener({
+        updater._release_api_url(): json.dumps(release).encode(),
+        "https://example.local/latest.json": json.dumps(manifest).encode(),
+    })
+
+    result = updater.check_for_update(enabled=True, opener=opener)
+    assert result["status"] == "incompatible"
+
+
+def test_prepare_update_backs_up_and_preserves_data(
+    tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "install"
+    internal = install_dir / "_internal"
+    vault = install_dir / "vault"
+    internal.mkdir(parents=True)
+    vault.mkdir(parents=True)
+    (install_dir / "personal-vault.exe").write_bytes(b"old-exe")
+    (internal / "old.txt").write_text("old runtime", encoding="utf-8")
+    (vault / "data.md").write_text("keep", encoding="utf-8")
+
+    zip_bytes = sample_zip()
+    import hashlib
+
+    digest = hashlib.sha256(zip_bytes).hexdigest()
+    manifest = updater.ReleaseManifest(
+        version="0.2.0",
+        release_tag="v0.2.0",
+        min_client="0.1.0",
+        asset_name=updater.ASSET_NAME,
+        asset_size=len(zip_bytes),
+        asset_sha256=digest,
+        asset_url="https://example.local/latest.zip",
+    )
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "argv", ["personal-vault.exe"])
+    monkeypatch.setattr(sys, "executable", str(install_dir / "personal-vault.exe"))
+    opener = make_opener({"https://example.local/latest.zip": zip_bytes})
+
+    result = updater.prepare_update(manifest, opener=opener)
+    assert result["status"] == "ready-to-restart"
+    pending = json.loads((app_home / "update" / "pending.json").read_text(encoding="utf-8"))
+    assert Path(pending["backup_dir"]).is_dir()
+    assert (Path(pending["backup_dir"]) / "personal-vault.exe").is_file()
+    assert (vault / "data.md").read_text(encoding="utf-8") == "keep"
+    assert (Path(pending["staging_dir"]) / "_internal" / "runtime.txt").is_file()
+
+
+def test_hash_mismatch_rejects_package(tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "argv", ["personal-vault.exe"])
+    monkeypatch.setattr(sys, "executable", str(install_dir / "personal-vault.exe"))
+    zip_bytes = sample_zip()
+    manifest = updater.ReleaseManifest(
+        version="0.2.0",
+        release_tag="v0.2.0",
+        min_client="0.1.0",
+        asset_name=updater.ASSET_NAME,
+        asset_size=len(zip_bytes),
+        asset_sha256="0" * 64,
+        asset_url="https://example.local/latest.zip",
+    )
+    opener = make_opener({"https://example.local/latest.zip": zip_bytes})
+    with pytest.raises(updater.UpdaterError, match="SHA256"):
+        updater.prepare_update(manifest, opener=opener)
+
+
+def test_launch_apply_uses_hidden_powershell() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def launcher(args: list[str], **kwargs: Any) -> Any:
+        calls.append({"args": args, "kwargs": kwargs})
+        return object()
+
+    updater.launch_apply("C:/temp/apply.ps1", launcher=launcher)
+    assert calls[0]["args"][0] == "powershell"
+    assert "Hidden" in calls[0]["args"]
+    assert calls[0]["kwargs"]["stdin"] is not None
+
+
+def test_desktop_config_roundtrip_auto_update(app_home: Path) -> None:
+    cfg = desktop.DesktopConfig(mode=desktop.MODE_CLIENT, account="alice", auto_update_enabled=False)
+    desktop.save_config(cfg)
+    loaded = desktop.load_config()
+    assert loaded is not None
+    assert loaded.auto_update_enabled is False
+
+
+def test_manifest_rejects_non_http_url() -> None:
+    manifest = manifest_dict(sha256="0" * 64, size=1)
+    manifest["asset"]["url"] = "file:///C:/tmp/package.zip"
+    with pytest.raises(updater.UpdaterError, match="http/https"):
+        updater._manifest_from_data(manifest)

@@ -10,11 +10,14 @@ import threading
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-from server.vault import desktop, service
+from server.vault import desktop, service, updater
+
+UPDATE_INTERVAL = timedelta(hours=6)
 
 
 class SchedulerError(ValueError):
     """调度配置错误。"""
+
 
 
 def parse_nightly_time(value: str) -> tuple[int, int]:
@@ -47,6 +50,7 @@ class DesktopScheduler:
         on_result: Callable[[dict[str, Any]], None] | None = None,
         sync_fn: Callable[[desktop.DesktopConfig], dict[str, Any]] | None = None,
         nightly_fn: Callable[[desktop.DesktopConfig], dict[str, Any]] | None = None,
+        update_fn: Callable[[desktop.DesktopConfig], dict[str, Any]] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         wait_fn: Callable[[float], bool] | None = None,
     ) -> None:
@@ -54,11 +58,12 @@ class DesktopScheduler:
         self._on_result = on_result
         self._sync_fn = sync_fn or desktop.sync_now
         self._nightly_fn = nightly_fn or desktop.nightly_now
+        self._update_fn = update_fn or updater.run_auto_update
         self._now_fn = now_fn or datetime.now
         self._wait_fn = wait_fn
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._state: dict[str, Any] = {
             "running": False,
             "mode": config.mode,
@@ -66,6 +71,7 @@ class DesktopScheduler:
             "next_run_label": "",
             "last_result": None,
             "last_error": "",
+            "last_update_result": None,
         }
 
     def start(self) -> None:
@@ -104,6 +110,9 @@ class DesktopScheduler:
         ok = bool(result.get("ok")) if isinstance(result, dict) else True
         message = str(result.get("message") or "") if isinstance(result, dict) else str(result)
         payload = {"kind": kind, "ok": ok, "message": message}
+        status = result.get("status") if isinstance(result, dict) else None
+        if status is not None:
+            payload["status"] = status
         with self._lock:
             self._state["last_result"] = payload
             if not ok:
@@ -125,6 +134,15 @@ class DesktopScheduler:
             result = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
         self._record_result(kind, result)
 
+    def _invoke_update(self) -> None:
+        try:
+            result = self._update_fn(self.config)
+        except Exception as exc:  # noqa: BLE001 - 更新失败不终止调度
+            result = {"ok": False, "status": "error", "message": f"{type(exc).__name__}: {exc}"}
+        with self._lock:
+            self._state["last_update_result"] = result
+        self._record_result("update", result)
+
     def _wait(self, seconds: float) -> bool:
         """等待至下次触发；返回 True 表示应停止。"""
         if self._wait_fn is not None:
@@ -135,27 +153,44 @@ class DesktopScheduler:
         try:
             if self.config.sync_enabled:
                 self._invoke("sync", self._sync_fn)
+            if self.config.auto_update_enabled:
+                self._invoke_update()
+            last_update = self._now_fn()
 
-            if self.config.mode != desktop.MODE_SERVER or not self.config.nightly_enabled:
-                return
-
+            nightly_enabled = self.config.mode == desktop.MODE_SERVER and self.config.nightly_enabled
             while not self._stop_event.is_set():
-                try:
-                    due = next_nightly_time(self._now_fn(), self.config.nightly_at)
-                except SchedulerError as exc:
-                    with self._lock:
-                        self._state["last_error"] = str(exc)
+                nightly_due = None
+                if nightly_enabled:
+                    try:
+                        nightly_due = next_nightly_time(self._now_fn(), self.config.nightly_at)
+                    except SchedulerError as exc:
+                        with self._lock:
+                            self._state["last_error"] = str(exc)
+                        return
+                update_due = last_update + UPDATE_INTERVAL
+                candidates = [update_due]
+                if nightly_due is not None:
+                    candidates.append(nightly_due)
+                due = min(candidates)
+                self._set_next(due)
+
+                remaining = (due - self._now_fn()).total_seconds()
+                if remaining > 0 and self._wait(remaining):
                     return
-                while not self._stop_event.is_set():
-                    self._set_next(due)
-                    remaining = (due - self._now_fn()).total_seconds()
-                    if remaining > 0 and self._wait(remaining):
-                        return
-                    if self._stop_event.is_set():
-                        return
-                    if self._now_fn() >= due:
-                        self._invoke("nightly", self._nightly_fn)
-                        break
+                if self._stop_event.is_set():
+                    return
+
+                now = self._now_fn()
+                if now >= update_due:
+                    if self.config.auto_update_enabled:
+                        self._invoke_update()
+                    last_update = now
+                    continue
+                if nightly_due is not None and now >= nightly_due:
+                    if self.config.auto_update_enabled:
+                        self._invoke_update()
+                    self._invoke("nightly", self._nightly_fn)
+                    break
         finally:
             with self._lock:
                 self._state["running"] = False

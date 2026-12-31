@@ -50,9 +50,15 @@ harness status
 | `harness inject` | 输出每轮注入文本（受字数预算约束）；`--write` 写到 `.harness-cache/injection.md` |
 | `harness dossier <项目>` | 生成项目档案草稿到 `distilled/`，`--apply` 才落地到 `projects/<项目>/docs/` |
 | `harness project init <项目>` / `harness project list` | 建立 `projects/<项目>/` 目录与基础文档并把项目登记到 `INDEX.md`；重复调用幂等 |
-| `harness skill list` / `harness skill install <技能> --target <技能目录>` | 查看金库技能并把目录式技能包或平铺技能安装到开发软件自己的技能目录（创建 `<target>/<name>/SKILL.md` 及附件；默认不覆盖不同内容，`--force` 才覆盖） |
+| `harness skill list` / `harness skill install <技能> --target <技能目录>` | 查看金库技能并把目录式技能包或平铺技能安装到开发软件自己的技能目录（创建 `<target>/<name>/SKILL.md` 及附件；默认不覆盖不同内容，`--force` 才覆盖），并登记安装目标用于反向回传 |
+| `harness skill note <技能> --reason <原因> --scenario <场景> [--source-tool <工具>] [--target <目录>]` | **模型专用**：在工具侧修改/新增技能后立即把原因与触发场景写入技能安装目录的隐藏便签 `.harness-change.json`；只写本机便签，不改金库，客户端回传自动读取 |
+| `harness skill pending [--target <目录>]` | 检查已安装/物化到工具侧的技能副本是否被改动，列出待回传技能、变更文件及读取到的模型便签（`note` / `needs_record` / `missing_note_fields`）；`--json` 输出结构化结果 |
+| `harness skill harvest [--reason <原因> --scenario <场景>] [--target <目录>] [--source-tool <工具>] [--dry-run]` | 将工具侧修改的技能反向回传金库；逐项读取模型便签，缺便签/冲突/单项异常只把该项写入失败收件箱并继续处理其他技能，已成功项照常回传并生成变更记录；显式 `--reason/--scenario` 仅作人工兜底；成功回传后清理便签；金库侧同时改动时归档到 `sync-conflicts/` 并返回冲突信息 |
+| `harness change record --reason <原因> --scenario <场景> --action <create\|update\|delete> <目标路径...>` | 写入变更记录（`harness/changes/Cxxx.md` 或项目 `changes/`），供服务端审核与本机查询；`--source-tool` 记录来源工具 |
+| `harness change list` / `harness change show <编号>` | 查询变更记录（含原因、场景、目标、操作、来源与前后哈希），`--json` 输出结构化结果 |
+| `harness error list` / `show <编号>` / `resolve <编号...>` / `ignore <编号...>` | 查看/关闭/忽略本机失败收件箱（`.harness-cache/errors/`）：`list --status open\|resolved\|ignored\|all --source --category --limit`；`resolve/ignore --by --resolution` 支持多个编号；`--json` 输出结构化结果 |
 | `harness memory add <陈述>` | 写一条个人档案（`harness/memory/M0xx.md`）：`--title / --category preference\|profile\|context\|term\|entity / --tags / --aliases / --related / --scope / --status confirmed\|inferred\|candidate\|deprecated / --confidence / --valid-from / --valid-to / --evidence / --evidence-notes / --supersedes / --json`；内容完全重复时不新建（已失效条目除外） |
-| `harness asset add <rule\|gotcha\|scenario\|memory> <正文>` | 模型通用写入入口：自动编号并刷新图谱；`--project` 写项目资产，踩坑必须带已存在的 `--scenario`；`--title / --category / --tags / --aliases / --related / --evidence / --evidence-notes / --status / --confidence / --valid-from / --valid-to / --json` |
+| `harness asset add <rule\|gotcha\|scenario\|memory> <正文>` | 模型通用写入入口：自动编号并刷新图谱；`--project` 写项目资产，踩坑必须带已存在的 `--scenario`；提供 `--reason` 与 `--change-scenario` 时同步写变更记录；`--title / --category / --tags / --aliases / --related / --evidence / --evidence-notes / --status / --confidence / --valid-from / --valid-to / --source-tool / --json` |
 | `harness rule feedback <资产ID> <事件>` | 记录规则触发 / 生效 / 失败 / 误判 / 冲突 / 漏触发等事件：`--project / --task-id / --note / --source / --json`；本地明细含备注，跨设备汇总只同步脱敏摘要 |
 | `harness rule submit <正文>` | 开发端预升维提交候选：`--kind rule\|gotcha --project <项目> [--title] [--scope] [--scope-hypothesis] [--evidence-notes] [--trigger-context] [--expected-behavior] [--scenario] [--confidence] [--self-check <JSON>] [--behavior-test <JSON>] [--trigger-event] [--json]`；先过 `trigger` 环节，写入 `status=candidate`，默认仅本机可见，服务端夜间验收后自动晋级 / 收紧 / 驳回 |
 | `harness seed import` | 幂等导入内置初始规则种子包（默认 `baseline`，33 条）：按 `seed_id` 跳过已导入规则，ID 被占用时自动顺延，不覆盖已有资产；`--pack / --account / --local-root / --json` |
@@ -114,7 +120,7 @@ harness graph status --json
 - **短期观察**：`memory remember` / MCP `memory_remember` 写入本机侧车，默认 TTL 14 天，分类沿用 `preference / profile / context / term / entity`；不进 Git、不跨设备同步，未整理的观察过期后不再进入整理批次。
 - **夜间整理**：`harness service run --mode nightly` 在拉取 → 夜间批 → `adopt` 之后执行 `consolidate_memories`：有模型时把 pending 观察按 schema 整理为创建 / 更新 / 替代 / 关系 / 丢弃；置信度 ≥ 0.75 才落盘为 `harness/memory/M0xx.md`（`status=inferred`），低置信、缺证据、schema 异常等进入 `needs_review` 并保留观察；无模型时只做确定性去重（无匹配观察保持 pending，不误标待确认）。冲突时旧条目标 `deprecated` + `valid_to` + `superseded_by`，新条目写 `supersedes`；推断关系边只写图谱，不改规则正文。整理报告落 `distilled/memory-consolidate/{last,pending}.json`（本机审计，不进 Git）。
 - **同步联动**：`sync` 成功后自动重建图谱，`nightly` 在整理后再重建并回推；`.harness-cache/` 与 `distilled/*/` 由 `.git/info/exclude` 本地排除，但 `distilled/manifest.json` 仍随同步下发（`distilled/` 整体在默认 `.gitignore` 中不入库）。
-- **MCP 工具**：`server/mcp_server` 现暴露 15 个工具：原有 `get_context` 与 5 个停用的团队工具，加上 5 个离线记忆工具 `memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`、M11 新增的 `asset_add / rule_feedback / rule_audit`，以及 M12 的 `rule_submit`（均只读写本机 vault / 侧车，不访问网络）。`get_context` 与 `memory_search` 命中资产时会自动记录 `surfaced` 事件。
+- **MCP 工具**：`server/mcp_server` 现暴露 17 个工具：原有 16 个（`get_context`、5 个停用的团队工具、5 个离线记忆工具 `memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`、`asset_add / rule_feedback / rule_audit / rule_submit`、`skill_record_change`）加语义工具 `change_record`（均只读写本机 vault / 侧车，不访问网络）。`get_context` 与 `memory_search` 命中资产时会自动记录 `surfaced` 事件。固定流程（技能列表/安装/回传、项目初始化/接入、同步/状态、失败收件箱查询与关闭）不暴露给模型，由软件后台与 CLI 自动处理。
 
 ### 规则触发 / 效果记录、审计与提炼 Skill（M11）
 
@@ -134,6 +140,7 @@ harness audit                       # 人读审计报告；--json 给结构化�
 - **只读审计（`rule_health.py`）**：按 `ok / review / orphan / stale` 分类给出复核、合并、归档建议，不自动修改或删除资产。覆盖结构孤岛、长期未使用、失败占比过高、漏触发、误导 / 纠正、冲突上报、踩坑缺场景关联、证据只有 ID 没有摘要、重复标题、过期 / 即将过期、复核过旧；已 `deprecated` 的条目跳过。事件里只写短 ID（如 `R001`）且带 `--project demo` 时，优先归到 `demo/R001`，不会误算到全局同名规则。
 - **证据摘要持久化**：frontmatter 新增 `evidence_notes`（与 `evidence` 对应），`memory remember` / `memory consolidate` 落盘个人档案时自动写入 `"<观察ID>: <观察摘要>"`，避免以后 `evidence` 只剩找不到的 ID。
 - **通用规则提炼 Skill**：`harness/skills/rule-curation.md`（模板内置于 `layout.py`，`ensure_layout` 首次创建、不覆盖用户修改，随 `materialize` 物化到各编码软件）说明何时提炼、如何选 kind / category、先查重、证据摘要、开发端预升维提交（`rule_submit` / `harness rule submit`）、调用 `asset_add / rule_feedback / rule_audit`、不要改物化副本等约定，供没有专用开发插件的通用编码模型直接使用。`harness/skills/<name>/SKILL.md` 目录式技能包也支持同步与物化，会连同同目录的 `references/`、`scripts/` 等附件一起复制到目标记忆目录（忽略隐藏文件与 `__pycache__`）。
+- **宿主私有 skill 槽位隔离**：`.teamharness/hosts.yaml` 可登记某编码软件保留的专有技能槽位（`host` + `slots[].slot` + 可选 `vault_source` 血缘标注）。物化命中私有槽位且宿主侧已有专有版本时，整包保留、公库同名件不覆盖、该槽位不进托管清单；宿主侧缺失则回退物化公库件兜底；未登记的软件/技能一律走公库。登记册缺失或损坏按无私有槽位处理，不阻断同步。主动安装（`skill install`）不做私有槽位拦截：是否安装/覆盖由模型自行决定，仍受既有冲突拒绝与版本/漂移保护约束。
 - **个人本体层架构 Skill**：`harness/skills/personal-ontology.md`（模板内置于 `layout.py`，首次创建、不覆盖修改）说明 `MEMORY.md` 常驻本体背景与 `harness/memory/Mxxx.md` 五类个人档案（偏好 / 个人信息 / 近期关注 / 常用语 / 描述对象）的关系、frontmatter 演化字段、证据与替代规则、短期观察到夜间整理的流程，以及 `context / inject / memory_search` 等读取方式；具体个人内容由本人后续填写，不在架构模板里预置。
 - **日常记录总入口 Skill**：`harness/skills/vault-recording.md`（模板内置于 `layout.py`，首次创建、不覆盖修改）提供“什么值得记 → 选哪类资产 → 写到哪里 → 用什么入口”的决策表，覆盖规则 / 踩坑 / 场景 / 个人档案 / 本体背景 / 技能包 / 工具 / 提示词 / 本体架构，并说明查重、证据、状态替代、反馈与请求分支同步；其中技能包按目录规范手工维护，规则 / 踩坑 / 场景 / 个人档案优先走 `asset_add` / `rule_submit`。
 - **金库协作入口与项目接入**：根目录新增 `AGENTS.md`（模板内置于 `layout.py`，首次创建、不覆盖修改）作为开发软件进入金库的第一份指引，说明阅读顺序、按需安装技能到开发软件技能目录（目录式复制整个技能包，平铺复制为 `<name>/SKILL.md`）、项目登记与 `projects/<项目>/{rules,gotchas,scenarios,docs}` 落点、项目经验预升维、个人本体写入与请求分支同步规则；`vault-recording.md` 也补充了“项目接入与项目级内容”小节。`harness project init <项目>` 负责建立项目目录、`docs/decisions.md`、`docs/todo.md` 并登记 `INDEX.md`；`harness skill list/install` 负责列出和安装金库技能。
@@ -217,7 +224,7 @@ harness migrate D:/old-teamharness --account alice
 
 1. **物化**：`harness bootstrap` / `harness materialize` 把 vault 的 `harness/` 写到 `coding_adapters` 探测到的记忆目录（规则为源，软件目录里的是副本，不反向修改）。
 2. **每轮注入（离线）**：`harness inject` 输出「本体背景 → 最近决策与未完成 TODO → 统一资产索引（个人档案与规则同级、按分类分组）」，默认 4000 字符预算；`harness inject --write` 原子写入 `<vault>/.harness-cache/injection.md`，供只支持文件注入的客户端读取。
-3. **MCP 工具**：`server/mcp_server` 暴露 15 个工具（个人金库链路见上文 M11 / M12），其中 `asset_add / rule_feedback / rule_audit / rule_submit` 负责通用写入、效果反馈、审计与预升维提交。`get_context` 与 5 个记忆工具（`memory_search / memory_entity / memory_timeline / memory_remember / memory_profile`）只读 / 只写本机 vault 与 SQLite 侧车（不访问网络），`get_context` 返回本体背景、续接简报与统一资产索引（含 `index` 分组字段，保留 `rule_index` / `memory_index` 兼容字段）；记忆工具分别在需要时按主题检索、查实体关系网、查时间线、写短期观察、看个人画像。其余 5 个（`ask_peer` / `list_peers` / `share_asset` / `search_team_assets` / `resume_conversation`）属于已停用的团队链路，保留代码但服务端默认不再注册对应路由。DSH 接入配置见 `deploy/dsh-teamharness.cordis.yml`。
+3. **MCP 工具**：`server/mcp_server` 暴露 17 个工具（个人金库语义链路见上文 M11 / M12）：`asset_add / rule_feedback / rule_audit / rule_submit` 负责通用写入、效果反馈、审计与预升维提交；`get_context` 与 5 个记忆工具只读 / 只写本机 vault 与 SQLite 侧车（不访问网络），`get_context` 返回本体背景、续接简报与统一资产索引（含 `index` 分组字段，保留 `rule_index` / `memory_index` 兼容字段）；`skill_record_change` 记录工具侧技能修改便签，`change_record` 记录资产变更原因/场景；其余 5 个（`ask_peer` / `list_peers` / `share_asset` / `search_team_assets` / `resume_conversation`）属于已停用的团队链路，保留代码但服务端默认不再注册对应路由。技能安装/回传、项目、同步、错误收件箱等固定流程走软件后台与 CLI。DSH 接入配置见 `deploy/dsh-teamharness.cordis.yml`。
 
 ## 部署服务端（家里常开的机器）
 
@@ -292,7 +299,16 @@ harness dossier demo --account alice --apply    # 落地到 projects/demo/docs/�
 uv run --frozen pytest -q server/vault server/mcp_server   # 金库与 MCP
 uv run --frozen pytest -q tests/deploy                      # 部署与路由一致性、安全姿态
 uv run --frozen pytest -q                                   # 全量
+
+uv pip install ruff                                         # 静态检查工具（需装进 .venv）
+python tools/spec_check.py                                  # 全仓门禁（ruff + 结构约束 + 存量基线）
+python tools/spec_check.py --staged                         # pre-commit 钩子调用：只查暂存 .py
+python tools/spec_check.py --vault <金库目录>               # 指定金库（缺省读 HARNESS_VAULT_ROOT）记录规则事件
 ```
+
+**静态检查门禁**：`.githooks/pre-commit`（仓库已设 `core.hooksPath=.githooks`）在提交前运行 `tools/spec_check.py --staged`，拦截新增的 ruff 违规（E4/E7/E9/F：未定义名、未使用导入/变量、重定义等）、空 `except` 块、`breakpoint()/pdb.set_trace()` 调试残留，以及超过有效代码行上限的文件（逻辑 1000 / 测试 1500 / 样式 1200 / 常量 2000）。历史存量冻结在 `.specgate-baseline.json`（只降不升），只有比基线多出来的违规才失败；规则阈值与排除目录在 `.specgate.json`。紧急跳过用 `git commit --no-verify` 并在提交说明写明原因。
+
+**lint 违规事件（规则动态暴露的数据源）**：有新增违规时，`spec_check` 把每条违规追加到 `.harness-cache/lint-events.jsonl`（字段 `ts / code / rel / line / rule_ids`，同天同文件同码同行去重）；若配置了金库（`--vault` 或环境变量 `HARNESS_VAULT_ROOT`），再扫描金库 `harness/rules/*.md` 的可选 frontmatter 字段 `lint_codes`（规则码列表，如 R010 的 `[F821]`），把命中规则以 `failed` 事件写入金库 `rule_events`（`source=lint.spec_check`，本机 `.harness-cache/usage/events.jsonl` + 跨设备 `usage/<device_id>.jsonl`），供后续按触发次数决定规则是否显式注入。
 
 部署测试包含：nginx location 与 FastAPI 路由一致性、旧团队链路 404 与默认不注册、CORS 白名单、compose 必填密钥与回环绑定、`.env.example` 完整性（静态检查，不起容器）。
 
@@ -304,7 +320,7 @@ TeamHarness/
 │   ├── app.py                   # FastAPI 统一入口（role 路由 + 前端挂载 + CORS）
 │   ├── vault/                   # 个人金库：CLI、同步、夜间批、续接、档案、迁移
 │   │   ├── cli.py  paths.py  profile.py  layout.py  projects.py  skills.py  git_ops.py
-│   │   ├── materialize.py  bootstrap.py  sync.py  manifest.py
+│   │   ├── materialize.py  host_slots.py  bootstrap.py  sync.py  manifest.py
 │   │   ├── nightly.py  resume.py  context.py  dossier.py  migrate.py
 │   │   ├── service.py  memory.py  memory_graph.py  memory_consolidate.py
 │   ├── mcp_server/              # MCP Server（15 工具：get_context + 5 记忆工具 + asset_add/rule_feedback/rule_audit/rule_submit + 5 旧团队工具）
@@ -318,6 +334,10 @@ TeamHarness/
 │   └── dsh-teamharness.cordis.yml
 ├── frontend/                    # Web UI（同源挂载）
 ├── tests/                       # 跨模块与部署测试
+├── tools/spec_check.py          # 静态检查门禁（ruff + 结构约束 + 存量基线）
+├── .githooks/pre-commit         # 提交前门禁钩子（core.hooksPath=.githooks）
+├── .specgate.json               # 门禁配置（ruff 规则集、行数上限、排除目录）
+├── .specgate-baseline.json      # 存量违规基线（只降不升）
 ├── REDESIGN_PERSONAL_VAULT.md   # 改造方案与实施状态（设计与验收以它为准）
 ├── TECH_PROPOSAL.md             # 当前技术方案（与代码一致）
 └── pyproject.toml
@@ -339,7 +359,11 @@ TeamHarness/
 - **项目接入**：`harness project init <项目> [--repo <仓库>]` 或 `harness project join <仓库> [--name <项目>]` 建立 `projects/<项目>/project.yaml`（repo 绑定）与 `docs/{overview,progress,plan,decisions,todo}.md`，并从现有 README/git log/ROADMAP/CHANGELOG 确定性起草；join 会在业务仓库 `AGENTS.md` 的 `<!-- teamharness:start/end -->` 标记段写入金库入口（保留其它内容，重复执行幂等）。
 - **续接/上下文**：`resume` 读取 overview/progress/plan；`context/inject/resume` 支持 `--cwd` 按 `project.yaml.repo` 自动选项目（payload 的 `project_source=cwd`）。
 - **本体图谱**：项目 `docs/*.md` 作为 `doc` 节点入图（正文截断 2000 字防膨胀），`documents` 边指向项目节点，项目节点摘要取 overview；资产 `scope: [project:<p>]` 生成 `applies_to project:<p>` 边。
-- **技能安装状态**：`skill install` 写 `<target>/.harness-skills.json`（sha256/时间）；`harness skill status --target <目录>` 返回 `ok/missing/drift`。
+- **技能安装状态与反向回传**：`skill install` 在 `<target>/.harness-skills.json` 记录每文件 sha256，并把安装目标登记到 `<vault>/.harness-cache/skill-targets.json`；`harness skill status --target <目录>` 返回 `ok/missing/drift`。模型在工具使用中修改/新增技能后，必须立即调用 MCP `skill_record_change`、CLI `harness skill note`，或在技能目录写隐藏便签 `.harness-change.json`（平铺物化技能为同目录 `.harness-change-<技能名>.json`），记录 `reason`/`scenario`/`source_tool`；便签以 `.` 开头不进入技能哈希与回传内容。`harness skill pending` 检测工具侧副本改动并附带读取到的模型便签；`harness skill harvest` 按技能逐项处理：带完整便签的项回写金库、生成变更记录并清理便签；缺便签/损坏便签/冲突/单项异常的项只写入失败收件箱（缺便签项返回 `needs_record` 与 `missing_records`），不阻断其他技能回传；补写便签后重跑自动成功并关闭对应失败记录。工具侧与金库侧同时改动时归档到 `sync-conflicts/skill-harvest-<时间戳>/<技能名>`，不静默覆盖。桌面端「回传技能修改」按钮只读展示模型记录的原因/场景，缺失便签时提示“模型未记录”并禁用回传，不再要求用户在弹窗手填。
+- **技能版本与查重防覆盖**：`server/vault/skill_versions.py` 读取技能 frontmatter `version`（缺省 `0.0.0`）并按技能内容计算 `revision`；`harness skill versions` 扫描已登记目录、全局入口候选目录与已知工具（含豆包工作 `DoubaoWork/skills`、`.doubaowork/.../.skills|.user_skills`）中的同名副本，状态区分 `identical / vault_newer / vault_older / local_modified / conflict / unregistered`，同名多副本标“重复副本”，结果写入 `<vault>/.harness-cache/skill-versions.json` 并注入上下文「技能版本提醒」。`skill install` 在目标未改动且金库版本较新时自动升级并清理旧文件，目标被本地修改时拒绝覆盖，默认拒绝降级（`--force` 才强覆盖），清单记录 `version / revision / sha256`。回传便签携带基准 `base_version / base_revision`，金库在工具修改期间又更新时拒绝覆盖、归档工具副本并写入 `skill_version_mismatch` 失败。同步成功后自动刷新版本缓存，CLI 可用 `harness skill versions [--json] [--target ...]`。
+- **AI-native 模型操作面**：MCP 共 17 个工具，模型操作面只保留需要语义判断的 `change_record`（定义在 `server/mcp_server/model_tools.py`）；`skill_list / skill_install / skill_pending / skill_harvest / project_init / project_join / change_list / vault_sync / vault_status / error_list / error_show / error_resolve / error_ignore` 13 个固定流程工具已从 MCP 撤出，对应 Python/CLI/桌面能力保留并由软件自动调用；工具异常返回结构化 `error_code / retryable / hint`，非参数异常写入失败收件箱。
+- **失败收件箱（错误持久化供下次模型自修）**：`server/vault/failures.py` 把错误写入 `<vault>/.harness-cache/errors/E000x.json`（本机侧车，不进 Git），字段含指纹去重、`action_key`、来源/操作/错误码、分类（`auto_retry / model_fix / human_action`）、脱敏消息与详情、目标、`next_actions`、状态与处理说明；已解决记录复发会自动重开。客户端同步前自动回传有便签技能；错误不阻断主同步/夜间任务/其他技能，`vault_context` 与 `build_injection` 在靠前位置展示未解决失败，模型下次读上下文即可按 `next_actions` 修复并 `error_resolve`；同步成功/补齐变更记录/图谱重建成功/夜间任务成功会自动关闭对应失败。桌面状态页新增「失败收件箱」观测页，运行任务失败写入该页与结果区，不再用阻塞错误弹窗，就绪检查展示未解决失败。
+- **变更记录与审核**：`changes.py` 在 `harness/changes/`（全局资产）与 `projects/<项目>/changes/`（项目资产）维护 `Cxxx` 记录，字段含目标、操作、原因、场景、来源工具、证据、状态及前后哈希；`asset add --reason --change-scenario` 一并写入。客户端 `run_sync()` 同步前自动回传带便签技能，在结果中返回 `skill_harvest`、剩余 `pending_skill_changes` 与 `missing_change_records`，缺失变更记录写入失败收件箱并在补齐后自动关闭；服务端 `request_review` 校验请求提交中必须包含覆盖本次资产改动的变更记录，缺失以 `missing_change_record` 拒绝合并。规则、本体、项目资产与技能的改动均应记录原因和场景，便于服务端审核与本机 `change list/show` 查询。
 - **MCP**：`harness mcp print|setup --software <trae|claude_code|cursor|windsurf>|status` 生成/合并指向实时金库的 MCP 配置；打包入口 `personal-vault.exe --mcp` 启动 stdio MCP（`server.mcp_server`，构建前需安装 `mcp>=1.0,<2`，2.x 的 lowlevel Server API 不兼容）。
 - **同步与审核**：`sync()` 默认拒绝推送 `main/master`（仅服务端回推显式 `allow_protected=True`）；服务端夜间拉取只拉不推、仅合并后回推允许。`.teamharness/vault.yaml` 的 `sync.review_policy` 默认 `manual`（严格 PR），`sync.required_approvals` 默认 1；基座阶段可显式设 `auto`。审查结果写 `distilled/requests/last.json` 与 `distilled/requests/client/<device>.md` 回执。
   - **严格 PR 上线行为**：需要服务端环境变量 `GITEE_TOKEN`/`GITEE_ACCESS_TOKEN`（或 `GITHUB_TOKEN`/`GH_TOKEN`）才能调用平台审批/合并 API；缺令牌时报告 `pr_api_error=missing_platform_token` 且不合并任何请求。审批未满足的 PR 以 `approval_pending: ...` 跳过，审批通过但校验失败或平台合并失败以 `rejected` 记录。合并成功后会本地 fetch + reset 快进到远端 `main`；`service.run_nightly` 的收尾同步仍用显式 `allow_protected=True` 回推服务端生成的整理结果，因此平台保护规则需允许服务端管理员账号推送 `main`。

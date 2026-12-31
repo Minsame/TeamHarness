@@ -13,6 +13,7 @@
 - valid_from / valid_to: 事实有效期（YYYY-MM-DD）
 - evidence: 证据来源（观察 ID、文件、对话片段等）
 - evidence_notes: 证据摘要（换机 / 观察过期后仍能看懂当初为什么这么记）
+- lint_codes: 可选，对应的 lint / spec_check 规则码列表（如 F821、SPEC001），用于把 lint 违规记回规则事件
 - supersedes: 被本条替代的资产 ID
 
 其余字段（id / type / owner / version / updated_at / source 等）原样保留。

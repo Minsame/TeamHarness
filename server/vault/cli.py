@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from server.vault import assets, contribution, entry_skill, mcp_setup, memory, memory_consolidate, memory_graph, projects, rule_events, rule_health, seeds, service, skills
+from server.vault import assets, changes, contribution, entry_skill, failures, mcp_setup, memory, memory_consolidate, memory_graph, projects, rule_events, rule_health, seeds, service, skill_versions, skills
 from server.vault.bootstrap import bootstrap, default_local_root
 from server.vault.context import build_injection, vault_context, write_injection
 from server.vault.dossier import DossierError, apply_dossier, run_dossier
@@ -717,6 +717,96 @@ def _cmd_skill(args: argparse.Namespace) -> int:
     root = _resolve_vault_root(args)
     if root is None:
         return 1
+    if args.skill_command == "note":
+        try:
+            result = skills.write_skill_note(
+                root, args.name, reason=args.reason, scenario=args.scenario,
+                source_tool=args.source_tool or "", targets=args.target or None,
+            )
+        except (skills.SkillError, OSError) as exc:
+            print(f"记录技能变更便签失败：{exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"已记录技能 {result['name']} 的修改原因/场景到 {result['count']} 个安装目录，客户端回传时会自动读取")
+        return 0
+    if args.skill_command == "versions":
+        try:
+            report = skill_versions.refresh_version_cache(
+                root, targets=args.target or None, auto_detect=not bool(args.target)
+            )
+        except OSError as exc:
+            print(f"技能版本检查失败：{exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            counts = report.get("counts") or {}
+            print(
+                "技能版本检查："
+                f"一致 {counts.get('identical', 0)}，金库较新 {counts.get('vault_newer', 0)}，"
+                f"金库较旧 {counts.get('vault_older', 0)}，本地已改 {counts.get('local_modified', 0)}，"
+                f"冲突 {counts.get('conflict', 0)}，未登记 {counts.get('unregistered', 0)}"
+            )
+            print("金库技能：")
+            for item in report.get("skills") or []:
+                copies = item.get("copies") or []
+                dup = " ⚠重复副本" if item.get("duplicate") else ""
+                print(
+                    f"  - {item['name']} v{item['version']} r{str(item['revision'])[:8]}"
+                    f"：{len(copies)} 个副本{dup}"
+                )
+                for copy in copies:
+                    print(
+                        f"      {copy['target']}：v{copy['version']} "
+                        f"r{str(copy['revision'])[:8]} [{copy['state']}]"
+                    )
+        return 0
+    if args.skill_command == "pending":
+        result = skills.pending_harvest(root, targets=args.target or None)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif result.get("pending"):
+            print(f"发现 {result['count']} 个工具侧技能修改待回传：")
+            for item in result["pending"]:
+                print(f"  - {item['name']}（{item['tool']}）：{len(item['files'])} 项文件，冲突 {len(item['conflicts'])}")
+                note = item.get("note") or {}
+                if note.get("complete"):
+                    print(f"    模型记录原因：{note.get('reason')}｜场景：{note.get('scenario')}")
+                elif conflict := item.get("conflicts"):
+                    print(f"    存在冲突，回传时归档：{conflict}")
+                else:
+                    print(f"    ⚠ 模型未记录变更原因/场景（便签：{item.get('note_path', '')}）")
+        else:
+            print("未发现工具侧技能修改")
+        return 0 if result.get("ok") else 1
+    if args.skill_command == "harvest":
+        try:
+            result = skills.harvest_skill_changes(
+                root, reason=args.reason or "", scenario=args.scenario or "",
+                targets=args.target or None, source_tool=args.source_tool or "",
+                dry_run=bool(args.dry_run),
+            )
+        except (skills.SkillError, OSError, changes.ChangeRecordError) as exc:
+            print(f"技能回传失败：{exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(result.get("message") or "")
+            for item in result.get("imported") or []:
+                print(f"  已回传：{item['name']} -> {', '.join(item['targets'])}（变更记录 {item['change_id']}）")
+            for item in result.get("missing_records") or []:
+                print(
+                    f"  缺少记录：{item['name']}（缺 {'/'.join(item['missing_fields'])}；便签 {item['note_path']}）",
+                    file=sys.stderr,
+                )
+            for item in result.get("conflicts") or []:
+                print(f"  冲突：{item['name']}：{'; '.join(item['reasons'])}（留档 {item['archive']}）", file=sys.stderr)
+            for warning in result.get("warnings") or []:
+                print(f"  提示：{warning}", file=sys.stderr)
+        return 0 if result.get("ok") else 2
     if args.skill_command == "status":
         result = skills.skill_status(root, args.target)
         if args.json:
@@ -1326,8 +1416,11 @@ def _cmd_asset_add(args: argparse.Namespace) -> int:
             scenario=args.scenario,
             trigger_context=args.trigger_context,
             expected_behavior=args.expected_behavior,
+            change_reason=getattr(args, "reason", ""),
+            change_scenario=getattr(args, "change_scenario", ""),
+            source_tool=getattr(args, "source_tool", ""),
         )
-    except assets.AssetWriteError as exc:
+    except (assets.AssetWriteError, changes.ChangeRecordError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     if args.json:
@@ -1342,6 +1435,117 @@ def _cmd_asset_add(args: argparse.Namespace) -> int:
         print(f"已存在相同的资产：{result['qualified_id']} {result['title']}")
     if result.get("warning"):
         print(f"警告：记忆图谱刷新失败（下次查询会自动重建）：{result['warning']}", file=sys.stderr)
+    if result.get("change_id"):
+        print(f"变更记录：{result['change_id']}")
+    return 0
+
+
+def _cmd_change(args: argparse.Namespace) -> int:
+    """记录、查询变更原因与场景。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        if args.change_command == "list":
+            result = changes.list_changes(
+                root, target=args.target or "", project=args.project or "",
+                status=args.status or "", query=args.query or "", limit=args.limit,
+            )
+        elif args.change_command == "show":
+            result = changes.show_change(root, args.change_id)
+        else:
+            result = changes.record_change(
+                root, targets=args.target or [], reason=args.reason, scenario=args.scenario,
+                action=args.action, source=args.source, source_tool=args.source_tool or "",
+                evidence=args.evidence or "", project=args.project or "", status=args.status or "candidate",
+            )
+    except changes.ChangeRecordError as exc:
+        print(f"变更记录失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.change_command in ("record", "show"):
+        record = result.get("record") or {}
+        if not result.get("ok"):
+            print(result.get("message") or "未找到变更记录", file=sys.stderr)
+            return 1
+        print(f"{record.get('change_id')} [{record.get('status', '')}] {record.get('action', '')}")
+        print(f"目标：{', '.join(record.get('targets') or [])}")
+        print(f"原因：{record.get('reason', '')}")
+        print(f"场景：{record.get('scenario', '')}")
+        if result.get("path"):
+            print(f"记录：{result['path']}")
+    else:
+        items = result.get("items") or []
+        if not items:
+            print("没有匹配的变更记录")
+        for item in items:
+            print(f"{item.get('change_id')} [{item.get('status', '')}] {', '.join(item.get('targets') or [])}")
+            print(f"  原因：{item.get('reason', '')}")
+            print(f"  场景：{item.get('scenario', '')}")
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_error(args: argparse.Namespace) -> int:
+    """查看、关闭或忽略本机失败收件箱记录。"""
+    root = _resolve_vault_root(args)
+    if root is None:
+        return 1
+    try:
+        if args.error_command == "list":
+            result = failures.list_failures(
+                root, status=args.status, source=args.source or "",
+                category=args.category or "", limit=args.limit,
+            )
+        elif args.error_command == "show":
+            result = failures.show_failure(root, args.error_id)
+        elif args.error_command == "resolve":
+            result = failures.resolve_failure(
+                root, args.error_ids[0], by=args.by or "model", resolution=args.resolution or "",
+            ) if len(args.error_ids) == 1 else {
+                "ok": True,
+                "items": [
+                    failures.resolve_failure(root, item, by=args.by or "model", resolution=args.resolution or "")
+                    for item in args.error_ids
+                ],
+            }
+        else:
+            result = failures.ignore_failure(
+                root, args.error_ids[0], by=args.by or "user", resolution=args.resolution or "",
+            ) if len(args.error_ids) == 1 else {
+                "ok": True,
+                "items": [
+                    failures.ignore_failure(root, item, by=args.by or "user", resolution=args.resolution or "")
+                    for item in args.error_ids
+                ],
+            }
+    except failures.FailureError as exc:
+        print(f"失败记录操作失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.error_command == "list":
+        items = result.get("items") or []
+        print(f"未解决 {result.get('open_total', 0)} 条，当前显示 {len(items)} 条")
+        for line in failures.render_lines(items, limit=len(items) or 1):
+            print(line)
+        return 0
+    if args.error_command == "show":
+        print(f"{result.get('id')} [{result.get('status')}] {result.get('category')} {result.get('error_code')}")
+        print(f"来源：{result.get('source')}/{result.get('operation')}  action_key={result.get('action_key')}")
+        print(f"消息：{result.get('message')}")
+        print(f"目标：{', '.join(result.get('targets') or []) or '（无）'}")
+        print("下一步：")
+        for action in result.get("next_actions") or []:
+            print(f"  - {action}")
+        if result.get("details"):
+            print("详情：" + json.dumps(result["details"], ensure_ascii=False))
+        if result.get("resolution"):
+            print(f"处理结果：{result.get('resolved_by')} {result.get('resolution')}")
+        return 0
+    item = result.get("items")[0] if "items" in result else result
+    print(f"{item.get('id')} 已标记为 {item.get('status')}（{item.get('resolution') or '无备注'}）")
     return 0
 
 
@@ -1681,6 +1885,91 @@ def build_parser() -> argparse.ArgumentParser:
     p_skill_status.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_skill_status.add_argument("--json", action="store_true", help="以 JSON 输出")
     p_skill_status.set_defaults(func=_cmd_skill)
+    p_skill_note = skill.add_parser("note", help="模型修改工具侧技能后记录变更原因与触发场景（客户端回传自动读取）")
+    p_skill_note.add_argument("name", help="已安装到工具技能目录的技能名")
+    p_skill_note.add_argument("--reason", required=True, help="为什么修改（模型填写）")
+    p_skill_note.add_argument("--scenario", required=True, help="在什么场景下发现/触发（模型填写）")
+    p_skill_note.add_argument("--source-tool", default="", help="来源工具名（可选）")
+    p_skill_note.add_argument("--target", action="append", default=[], help="技能安装目录，可重复；缺省用登记目录")
+    p_skill_note.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_skill_note.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_skill_note.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_skill_note.set_defaults(func=_cmd_skill)
+    p_skill_versions = skill.add_parser(
+        "versions", help="检查金库技能与各工具副本的版本号/内容哈希差异及重复副本"
+    )
+    p_skill_versions.add_argument(
+        "--target", action="append", default=[], help="只检查指定技能目录，可重复；缺省扫描已登记与已知工具目录"
+    )
+    p_skill_versions.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_skill_versions.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_skill_versions.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_skill_versions.set_defaults(func=_cmd_skill)
+    p_skill_pending = skill.add_parser("pending", help="扫描工具侧技能修改（只检查不回写）")
+    p_skill_pending.add_argument("--target", action="append", default=[], help="技能安装目录，可重复；缺省用登记目录")
+    p_skill_pending.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_skill_pending.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_skill_pending.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_skill_pending.set_defaults(func=_cmd_skill)
+    p_skill_harvest = skill.add_parser("harvest", help="把工具侧技能修改回传金库（缺省自动读取模型便签）")
+    p_skill_harvest.add_argument("--target", action="append", default=[], help="技能安装目录，可重复；缺省用登记目录")
+    p_skill_harvest.add_argument("--reason", default="", help="变更原因（可选，缺省读取模型便签）")
+    p_skill_harvest.add_argument("--scenario", default="", help="触发场景（可选，缺省读取模型便签）")
+    p_skill_harvest.add_argument("--source-tool", default="", help="来源工具名（可选）")
+    p_skill_harvest.add_argument("--dry-run", action="store_true", help="只检查并预演，不写金库")
+    p_skill_harvest.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+    p_skill_harvest.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+    p_skill_harvest.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_skill_harvest.set_defaults(func=_cmd_skill)
+
+    p_change = sub.add_parser("change", help="记录和查询规则/本体/技能变更的原因与场景")
+    change_sub = p_change.add_subparsers(dest="change_command", required=True)
+    for name, text in (("record", "写入一条变更记录"), ("list", "查询变更记录"), ("show", "查看单条变更记录")):
+        p_change_item = change_sub.add_parser(name, help=text)
+        p_change_item.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+        p_change_item.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+        p_change_item.add_argument("--json", action="store_true", help="以 JSON 输出")
+        p_change_item.set_defaults(func=_cmd_change)
+    p_change_record = change_sub.choices["record"]
+    p_change_record.add_argument("--target", action="append", required=True, help="变更目标路径，可重复")
+    p_change_record.add_argument("--reason", required=True, help="变更原因（必填）")
+    p_change_record.add_argument("--scenario", required=True, help="触发场景（必填）")
+    p_change_record.add_argument("--action", choices=["create", "update", "delete"], default="update")
+    p_change_record.add_argument("--status", default="candidate", help="审核状态，缺省 candidate")
+    p_change_record.add_argument("--source", default="manual", help="来源标记，缺省 manual")
+    p_change_record.add_argument("--source-tool", default="", help="来源工具名")
+    p_change_record.add_argument("--evidence", default="", help="证据或案例编号")
+    p_change_record.add_argument("--project", default="", help="所属项目（可选）")
+    p_change_list = change_sub.choices["list"]
+    p_change_list.add_argument("--target", default="", help="按目标路径筛选")
+    p_change_list.add_argument("--project", default="", help="按项目筛选")
+    p_change_list.add_argument("--status", default="", help="按状态筛选")
+    p_change_list.add_argument("--query", default="", help="按原因/场景/编号关键字筛选")
+    p_change_list.add_argument("--limit", type=int, default=100)
+    p_change_show = change_sub.choices["show"]
+    p_change_show.add_argument("change_id", help="变更记录编号（如 C001）")
+
+    p_error = sub.add_parser("error", help="查看和关闭本机失败收件箱（供模型下次读取并自修）")
+    error_sub = p_error.add_subparsers(dest="error_command", required=True)
+    p_error_list = error_sub.add_parser("list", help="列出失败记录")
+    p_error_list.add_argument("--status", choices=["open", "resolved", "ignored", "all"], default="open")
+    p_error_list.add_argument("--source", default="", help="按来源过滤，如 skills/service/changes")
+    p_error_list.add_argument("--category", choices=["", *failures.CATEGORIES], default="")
+    p_error_list.add_argument("--limit", type=int, default=50)
+    p_error_list.set_defaults(func=_cmd_error)
+    p_error_show = error_sub.add_parser("show", help="查看单条失败详情")
+    p_error_show.add_argument("error_id", help="失败记录编号（如 E0001）")
+    p_error_show.set_defaults(func=_cmd_error)
+    for command_name, text in (("resolve", "标记为已解决"), ("ignore", "标记为忽略")):
+        p_error_item = error_sub.add_parser(command_name, help=text)
+        p_error_item.add_argument("error_ids", nargs="+", help="失败记录编号，可一次多个")
+        p_error_item.add_argument("--by", default="", help="处理者，缺省 model（resolve）/ user（ignore）")
+        p_error_item.add_argument("--resolution", default="", help="处理说明")
+        p_error_item.set_defaults(func=_cmd_error)
+    for p_error_item in [p_error_list, p_error_show, *[c for k, c in error_sub.choices.items() if k in ("resolve", "ignore")]]:
+        p_error_item.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
+        p_error_item.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
+        p_error_item.add_argument("--json", action="store_true", help="以 JSON 输出")
 
     p_entry = sub.add_parser("entry-skill", help="刷新带实时金库路径的全局入口 Skill")
     p_entry.add_argument("--target", action="append", default=[], help="目标全局技能目录，可重复；缺省探测")
@@ -1970,6 +2259,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_asset_add.add_argument("--scenario", default="", help="踩坑对应的场景编号（如 S0001，踩坑必填）")
     p_asset_add.add_argument("--trigger-context", default="", help="场景触发上下文（场景类型可选）")
     p_asset_add.add_argument("--expected-behavior", default="", help="场景期望行为（场景类型可选）")
+    p_asset_add.add_argument("--reason", default="", help="变更原因（与 --change-scenario 同时提供时自动写变更记录）")
+    p_asset_add.add_argument("--change-scenario", default="", help="触发场景（与 --reason 同时提供时自动写变更记录）")
+    p_asset_add.add_argument("--source-tool", default="", help="来源工具名（可选）")
     p_asset_add.add_argument("--account", default="", help="账号名，缺省用当前激活账号")
     p_asset_add.add_argument("--local-root", default=None, help="vault 目录，缺省用 profile 记录")
     p_asset_add.add_argument("--json", action="store_true", help="以 JSON 输出")

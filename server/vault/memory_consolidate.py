@@ -42,8 +42,8 @@ CONSOLIDATE_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": list(ACTIONS)},
-                    "category": {"type": "string", "enum": list(memory.CATEGORIES)},
+                    "action": {"type": "string"},
+                    "category": {"type": "string"},
                     "title": {"type": "string"},
                     "statement": {"type": "string"},
                     "tags": {"type": "array", "items": {"type": "string"}},

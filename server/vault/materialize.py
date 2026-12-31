@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from server.coding_adapters.fingerprints import SOFTWARE_FINGERPRINTS, resolve_path
+from server.vault import host_slots
 from server.vault.layout import HARNESS_SECTIONS
 
 # 目标目录里记录「我们写过什么」的清单文件名
@@ -32,9 +33,11 @@ MANIFEST_FILENAME = ".harness-manifest.json"
 # 物化时在记忆目录下再建一层，避免和软件自带的文件混在一起
 TARGET_SUBDIR = "harness"
 
-# 动作类型：copied 已写入 / skipped 无需处理 / conflict 有冲突未写入 / error 无法处理
+# 动作类型：copied 已写入 / skipped 无需处理 / private-skipped 宿主私有槽位保留 /
+# conflict 有冲突未写入 / error 无法处理
 ACTION_COPIED = "copied"
 ACTION_SKIPPED = "skipped"
+ACTION_PRIVATE = "private-skipped"
 ACTION_CONFLICT = "conflict"
 ACTION_ERROR = "error"
 
@@ -59,7 +62,7 @@ class MaterializeAction:
     software: str
     source: str  # 源文件相对 vault 的路径
     target: str  # 目标绝对路径（字符串，便于 CLI 直接展示）
-    action: str  # copied / skipped / conflict / error
+    action: str  # copied / skipped / private-skipped / conflict / error
     detail: str = ""
 
 
@@ -76,7 +79,13 @@ class MaterializeReport:
 
     def counts(self) -> dict[str, int]:
         """按动作类型统计，用于 CLI 一行摘要。"""
-        tally = {ACTION_COPIED: 0, ACTION_SKIPPED: 0, ACTION_CONFLICT: 0, ACTION_ERROR: 0}
+        tally = {
+            ACTION_COPIED: 0,
+            ACTION_SKIPPED: 0,
+            ACTION_PRIVATE: 0,
+            ACTION_CONFLICT: 0,
+            ACTION_ERROR: 0,
+        }
         for item in self.actions:
             tally[item.action] = tally.get(item.action, 0) + 1
         return tally
@@ -153,6 +162,20 @@ def _skill_package_files(skill_dir: Path) -> list[Path]:
             continue
         files.append(path)
     return files
+
+
+def _skill_slot(section: str, rel_source_in_section: Path) -> str:
+    """从 skills 分区的相对路径取槽位名；非 skills 分区返回空串。
+
+    目录式 `demo-skill/SKILL.md` 取首段 `demo-skill`；平铺 `vault-curation.md`
+    取去扩展名的文件名。
+    """
+    if section != "skills":
+        return ""
+    parts = rel_source_in_section.parts
+    if len(parts) > 1:
+        return parts[0]
+    return rel_source_in_section.stem
 
 
 def harness_files(root: Path | str) -> list[tuple[str, Path]]:
@@ -302,6 +325,29 @@ def _materialize_one(
             )
             continue
 
+        slot = _skill_slot(section, rel_source_in_section)
+        private_source = host_slots.lookup_slot(root, software, slot) if slot else None
+        if private_source is not None:
+            is_directory = len(rel_source_in_section.parts) > 1
+            private_root = target_base / section / slot
+            exists_private = (
+                private_root.is_dir() if is_directory else target_path.is_file()
+            )
+            if exists_private:
+                # 宿主侧已有专有版本：保留它，公库同名件不覆盖，也不计入托管清单。
+                # 目标缺失时不跳过，回退物化公库件作为兜底。
+                lineage = f"（公库血缘：{private_source}）" if private_source else ""
+                report.actions.append(
+                    MaterializeAction(
+                        software=software,
+                        source=rel_source,
+                        target=str(target_path),
+                        action=ACTION_PRIVATE,
+                        detail=f"宿主私有槽位，保留专有版本{lineage}",
+                    )
+                )
+                continue
+
         exists = target_path.is_file()
         target_hash = _sha256(target_path) if exists else ""
 
@@ -427,6 +473,7 @@ __all__ = [
     "ACTION_COPIED",
     "ACTION_CONFLICT",
     "ACTION_ERROR",
+    "ACTION_PRIVATE",
     "ACTION_SKIPPED",
     "MANIFEST_FILENAME",
     "MaterializeAction",

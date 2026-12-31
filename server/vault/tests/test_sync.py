@@ -446,3 +446,45 @@ def test_run_git_timeout_reports_clear_error(monkeypatch: pytest.MonkeyPatch, tm
     with pytest.raises(git_ops.GitCommandError) as excinfo:
         git_ops.run_git(["fetch", "origin"], cwd=tmp_path, check=True, timeout=5)
     assert "超时" in str(excinfo.value)
+
+
+def test_write_text_none_does_not_truncate_existing_file(tmp_path: Path) -> None:
+    from server.vault import sync as sync_mod
+
+    target = tmp_path / "vault-recording.md"
+    target.write_text("保留的原内容\n", encoding="utf-8")
+
+    with pytest.raises(TypeError, match="必须是字符串"):
+        sync_mod._write_text(target, None)
+
+    assert target.read_text(encoding="utf-8") == "保留的原内容\n"
+
+
+def test_apply_target_change_none_content_keeps_original_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from server.vault import sync as sync_mod
+
+    target = tmp_path / "vault-recording.md"
+    target.write_text("金库原内容\n", encoding="utf-8")
+    monkeypatch.setattr(git_ops, "read_file_at", lambda *args, **kwargs: None)
+    result = sync_mod.SyncResult()
+
+    with pytest.raises(git_ops.GitCommandError, match="未返回文本"):
+        sync_mod._apply_target_change(tmp_path, "abc123", "vault-recording.md", "M", result)
+
+    assert target.read_text(encoding="utf-8") == "金库原内容\n"
+    assert result.taken_from_remote == []
+
+
+def test_read_file_at_raises_clear_error_when_git_show_has_no_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = git_ops.init_repo(tmp_path / "repo")
+    monkeypatch.setattr(
+        git_ops, "run_git",
+        lambda *args, **kwargs: subprocess.CompletedProcess(["git"], 0, None, ""),
+    )
+
+    with pytest.raises(git_ops.GitCommandError, match="未返回文本输出"):
+        git_ops.read_file_at(repo, "HEAD", "vault-recording.md")

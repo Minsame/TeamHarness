@@ -1,0 +1,21 @@
+{
+  "ruff_select": ["E4", "E7", "E9", "F"],
+  "exclude_dirs": [
+    ".git",
+    ".venv",
+    ".codegraph",
+    "build",
+    "dist",
+    "node_modules",
+    "teamharness.egg-info",
+    "migrations"
+  ],
+  "max_effective_lines": {
+    "default": 1000,
+    "test": 1500,
+    "style": 1200,
+    "const": 2000
+  },
+  "baseline": ".specgate-baseline.json",
+  "lint_events": ".harness-cache/lint-events.jsonl"
+}

@@ -51,6 +51,14 @@ class TestDefaultMount:
         assert r.status_code == 200
         assert "TeamHarnessAPI" in r.text or "function" in r.text
 
+    def test_GET_glass2_css与首页引用(self, client):
+        page = client.get("/")
+        assert 'data-glass="2"' in page.text
+        assert 'href="/glass2.css"' in page.text
+        r = client.get("/glass2.css")
+        assert r.status_code == 200
+        assert ".global-error" in r.text and "999px" in r.text
+
     def test_GET_healthz正常200(self, client):
         r = client.get("/healthz")
         assert r.status_code == 200

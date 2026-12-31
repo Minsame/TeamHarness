@@ -4,6 +4,26 @@
 window.TeamHarnessAPI = (function () {
     const API_BASE = "";
 
+    function formatDetail(detail) {
+        if (Array.isArray(detail)) {
+            return detail.map((item) => {
+                if (!item || typeof item !== "object") return String(item);
+                const where = Array.isArray(item.loc) ? item.loc.filter((p) => p !== "body").join(".") : "";
+                return where ? `${where}：${item.msg || "填写不正确"}` : (item.msg || "填写不正确");
+            }).join("；");
+        }
+        if (detail && typeof detail === "object") return JSON.stringify(detail);
+        return String(detail || "").trim();
+    }
+
+    function notifyError(path, method, message, status) {
+        try {
+            window.dispatchEvent(new CustomEvent("th-api-error", {
+                detail: { path, method: method || "GET", message, status: status || 0 },
+            }));
+        } catch (_) { /* IE/旧环境无 CustomEvent 时忽略，错误仍会正常抛出 */ }
+    }
+
     async function request(path, options = {}) {
         const apiKey = localStorage.getItem("teamharness_api_key") || "";
         const headers = {
@@ -11,6 +31,7 @@ window.TeamHarnessAPI = (function () {
             ...(apiKey ? { "X-API-Key": apiKey } : {}),
             ...options.headers,
         };
+        const method = String(options.method || "GET").toUpperCase();
 
         // 超时控制：15s 后 abort
         const controller = new AbortController();
@@ -25,10 +46,11 @@ window.TeamHarnessAPI = (function () {
             });
         } catch (err) {
             clearTimeout(timeoutId);
-            if (err.name === "AbortError") {
-                throw new Error("请求超时，请稍后重试");
-            }
-            throw err;
+            const message = err.name === "AbortError" ? "请求超时，请检查网络后重试" : "网络请求失败，请检查服务是否正在运行";
+            notifyError(path, method, message, 0);
+            const error = new Error(`${message}（${method} ${path}）`);
+            error.cause = err;
+            throw error;
         }
         clearTimeout(timeoutId);
 
@@ -36,21 +58,36 @@ window.TeamHarnessAPI = (function () {
         if (resp.status === 401) {
             localStorage.removeItem("teamharness_api_key");
             localStorage.removeItem("teamharness_member_id");
+            const message = "登录已过期，请重新登录";
+            notifyError(path, method, message, 401);
             const ElMsg = window.ElementPlus?.ElMessage;
-            if (ElMsg) ElMsg.error("登录已过期，请重新登录");
+            if (ElMsg) ElMsg.error(message);
             setTimeout(() => window.location.reload(), 1500);
-            throw new Error("登录已过期，请重新登录");
+            throw new Error(message);
         }
 
         if (!resp.ok) {
-            let detail = `${resp.status} ${resp.statusText}`;
+            let detail = `${resp.status} ${resp.statusText}`.trim();
             try {
                 const body = await resp.json();
-                detail = body.detail || detail;
-            } catch (_) {}
-            throw new Error(detail);
+                detail = formatDetail(body.detail) || formatDetail(body.message) || detail;
+            } catch (_) { /* 非 JSON 响应保留 HTTP 状态说明 */ }
+            const message = `${detail}（${resp.status}）`;
+            notifyError(path, method, message, resp.status);
+            const error = new Error(`${message}；操作：${method} ${path}`);
+            error.status = resp.status;
+            error.path = path;
+            throw error;
         }
-        return resp.json();
+        try {
+            return await resp.json();
+        } catch (err) {
+            const message = "服务返回格式异常，无法解析结果";
+            notifyError(path, method, message, resp.status);
+            const error = new Error(`${message}；操作：${method} ${path}`);
+            error.cause = err;
+            throw error;
+        }
     }
 
     return {

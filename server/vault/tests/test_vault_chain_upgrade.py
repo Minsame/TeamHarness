@@ -54,6 +54,15 @@ def test_entry_skill_has_live_path_and_refreshes(tmp_path: Path) -> None:
     assert str(vault_b.resolve()) in text_b and str(vault_a.resolve()) not in text_b
 
 
+def test_entry_skill_env_override_isolates_global_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolated = tmp_path / "isolated-global-skills"
+    monkeypatch.setenv(entry_skill.ENV_SKILL_DIRS, str(isolated))
+
+    assert entry_skill.candidate_skill_dirs() == [isolated]
+
+
 def test_join_repo_binds_docs_and_agents_marker(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     ensure_layout(vault, account="alice")

@@ -12,11 +12,19 @@ from server.vault.layout import ensure_layout
 from server.vault.materialize import (
     ACTION_COPIED,
     ACTION_CONFLICT,
+    ACTION_PRIVATE,
     ACTION_SKIPPED,
     MANIFEST_FILENAME,
     TARGET_SUBDIR,
     materialize,
 )
+
+
+def _write_hosts(root: Path, hosts_yaml: str) -> None:
+    """写入宿主私有槽位登记册。"""
+    cfg = root / ".teamharness"
+    cfg.mkdir(parents=True, exist_ok=True)
+    (cfg / "hosts.yaml").write_text(hosts_yaml, encoding="utf-8")
 
 
 def _seed_vault(root: Path) -> None:
@@ -174,3 +182,104 @@ def test_directory_skill_copies_package_files(
 
     second = materialize(vault_root, account="alice", softwares=["trae"])
     assert second.counts()[ACTION_SKIPPED] == 7
+
+
+def test_private_slot_keeps_host_version(vault_root: Path, fake_memory_root: Path) -> None:
+    """登记在册的宿主私有槽位：保留专有版本，公库同名件不覆盖、不进托管清单。"""
+    _seed_vault(vault_root)
+    target = fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("宿主专有版本\n", encoding="utf-8")
+    _write_hosts(
+        vault_root,
+        """
+hosts:
+  - host: trae
+    slots:
+      - slot: vault-curation
+        vault_source: harness/skills/vault-curation.md
+""",
+    )
+
+    report = materialize(vault_root, account="alice", softwares=["trae"])
+
+    assert report.ok
+    assert report.counts()[ACTION_PRIVATE] == 1
+    assert report.counts()[ACTION_COPIED] == 3
+    assert "宿主专有版本" in target.read_text(encoding="utf-8")
+    manifest = (fake_memory_root / TARGET_SUBDIR / MANIFEST_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert "skills/vault-curation.md" not in manifest
+
+
+def test_private_slot_falls_back_to_public_when_missing(
+    vault_root: Path, fake_memory_root: Path
+) -> None:
+    """登记了私有槽位但宿主侧缺失时，回退物化公库件作为兜底。"""
+    _seed_vault(vault_root)
+    _write_hosts(
+        vault_root,
+        """
+hosts:
+  - host: trae
+    slots:
+      - slot: vault-curation
+""",
+    )
+
+    report = materialize(vault_root, account="alice", softwares=["trae"])
+
+    target = fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation.md"
+    assert target.is_file()
+    assert report.counts()[ACTION_PRIVATE] == 0
+    assert report.counts()[ACTION_COPIED] >= 1
+
+
+def test_broken_hosts_yaml_falls_back_to_public(
+    vault_root: Path, fake_memory_root: Path
+) -> None:
+    """登记册损坏时按无私有槽位处理，公库照常物化，不阻断同步。"""
+    _seed_vault(vault_root)
+    _write_hosts(vault_root, ": : : 这不是合法 YAML")
+
+    report = materialize(vault_root, account="alice", softwares=["trae"])
+
+    assert report.ok
+    assert report.counts()[ACTION_PRIVATE] == 0
+    assert report.counts()[ACTION_COPIED] == 4
+
+
+def test_directory_private_slot_keeps_package(
+    vault_root: Path, fake_memory_root: Path
+) -> None:
+    """目录式私有槽位整包保留：槽位目录已存在即不覆盖，也不补公库附件。"""
+    _seed_vault(vault_root)
+    skill_dir = vault_root / "harness" / "skills" / "demo-skill"
+    (skill_dir / "references").mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: demo-skill\n---\n", encoding="utf-8")
+    (skill_dir / "references" / "guide.md").write_text("公库参考\n", encoding="utf-8")
+
+    private_dir = fake_memory_root / TARGET_SUBDIR / "skills" / "demo-skill"
+    private_dir.mkdir(parents=True, exist_ok=True)
+    (private_dir / "SKILL.md").write_text("宿主专有 SKILL\n", encoding="utf-8")
+    _write_hosts(
+        vault_root,
+        """
+hosts:
+  - host: trae
+    slots:
+      - slot: demo-skill
+""",
+    )
+
+    report = materialize(vault_root, account="alice", softwares=["trae"])
+
+    assert report.ok
+    assert report.counts()[ACTION_PRIVATE] == 2
+    assert "宿主专有 SKILL" in (private_dir / "SKILL.md").read_text(encoding="utf-8")
+    assert not (private_dir / "references").exists()
+    manifest = (fake_memory_root / TARGET_SUBDIR / MANIFEST_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert "skills/demo-skill/" not in manifest

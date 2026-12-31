@@ -89,6 +89,7 @@ def run_git(
         completed = subprocess.run(
             [exe, *args],
             cwd=str(cwd) if cwd is not None else None,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -261,6 +262,22 @@ def worktree_changes(path: Path | str) -> list[str]:
     return [item for item in raw.split("\0") if item.strip()]
 
 
+def worktree_paths(path: Path | str) -> list[str]:
+    """工作区改动的相对路径列表；去掉 porcelain 状态前缀并跳过重命名旧路径。"""
+    paths: list[str] = []
+    items = worktree_changes(path)
+    index = 0
+    while index < len(items):
+        item = items[index]
+        if len(item) > 3 and item[2] == " ":
+            status, rel_path = item[:2], item[3:]
+            paths.append(rel_path)
+            if "R" in status or "C" in status:
+                index += 1
+        index += 1
+    return sorted(set(paths))
+
+
 def is_dirty(path: Path | str) -> bool:
     """工作区是否有未提交改动。
 
@@ -372,6 +389,11 @@ def read_file_at(path: Path | str, ref: str, rel_path: str) -> str:
     completed = run_git(["show", f"{ref}:{rel_path}"], cwd=path)
     if completed.returncode != 0:
         return ""
+    if not isinstance(completed.stdout, str):
+        raise GitCommandError(
+            ["show", f"{ref}:{rel_path}"], 0,
+            f"git show 未返回文本输出（实际为 {type(completed.stdout).__name__}）",
+        )
     return completed.stdout
 
 

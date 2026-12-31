@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-glass="1">
+<html lang="zh-CN" data-glass="2">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -14,6 +14,7 @@
     <!-- Liquid Glass 主题 -->
     <link rel="stylesheet" href="/glass.css">
     <link rel="stylesheet" href="/app.css">
+    <link rel="stylesheet" href="/glass2.css">
 </head>
 <body>
 <div id="app">
@@ -21,6 +22,19 @@
         <span class="ambient-orb orb-a"></span>
         <span class="ambient-orb orb-b"></span>
         <span class="ambient-orb orb-c"></span>
+    </div>
+
+    <!-- 全局错误条：任何 API 失败都持久展示，支持复制排查 -->
+    <div v-if="globalError" class="global-error glass-control" role="alert" aria-live="assertive">
+        <div class="global-error-body">
+            <div class="global-error-title">操作未完成</div>
+            <div class="global-error-message">{{ globalError }}</div>
+            <div v-if="globalErrorDetail" class="global-error-detail">{{ globalErrorDetail }}</div>
+        </div>
+        <div class="global-error-actions">
+            <el-button size="small" @click="copyGlobalError">复制详情</el-button>
+            <el-button size="small" type="primary" @click="dismissGlobalError">知道了</el-button>
+        </div>
     </div>
 
     <!-- 登录页 -->
@@ -33,12 +47,28 @@
                 <div class="login-subtitle">输入成员 ID 与 API Key 登录</div>
             </div>
             <el-form :model="loginForm" label-width="80px" @submit.prevent="handleLogin">
-                <el-form-item label="成员 ID">
-                    <el-input v-model="loginForm.memberId" placeholder="如：alice" clearable></el-input>
+                <el-form-item label="成员 ID" :error="loginFieldErrors.memberId">
+                    <el-input
+                        v-model="loginForm.memberId"
+                        placeholder="如：alice"
+                        clearable
+                        :class="{ 'is-invalid': loginFieldErrors.memberId }"
+                        @input="loginFieldErrors.memberId = ''; loginError = ''"
+                    ></el-input>
                 </el-form-item>
-                <el-form-item label="API Key">
-                    <el-input v-model="loginForm.apiKey" placeholder="th_ 开头" show-password clearable></el-input>
+                <el-form-item label="API Key" :error="loginFieldErrors.apiKey">
+                    <el-input
+                        v-model="loginForm.apiKey"
+                        placeholder="th_ 开头"
+                        show-password
+                        clearable
+                        :class="{ 'is-invalid': loginFieldErrors.apiKey }"
+                        @input="loginFieldErrors.apiKey = ''; loginError = ''"
+                    ></el-input>
                 </el-form-item>
+                <div v-if="loginError" class="form-error" role="alert">
+                    <span class="form-error-icon" aria-hidden="true">!</span>{{ loginError }}
+                </div>
                 <el-form-item>
                     <el-button type="primary" @click="handleLogin" :loading="loginLoading" style="width: 100%">登录</el-button>
                 </el-form-item>
@@ -52,13 +82,17 @@
     <!-- 颁发 API Key 对话框 -->
     <el-dialog v-model="showIssueDialog" title="颁发 API Key" width="480px">
         <el-form :model="issueForm" label-width="80px">
-            <el-form-item label="成员 ID">
-                <el-input v-model="issueForm.memberId" placeholder="如：alice"></el-input>
+            <el-form-item label="成员 ID" :error="issueFieldErrors.memberId">
+                <el-input
+                    v-model="issueForm.memberId"
+                    placeholder="如：alice"
+                    @input="issueFieldErrors.memberId = ''; issueError = ''"
+                ></el-input>
             </el-form-item>
             <el-form-item label="Agent ID">
                 <el-input v-model="issueForm.agentId" placeholder="如：agent-alice（可留空自动生成）"></el-input>
             </el-form-item>
-            <el-form-item label="成员标签">
+            <el-form-item label="成员标签" :error="issueFieldErrors.tags">
                 <el-select
                     v-model="issueForm.tags"
                     multiple
@@ -67,11 +101,15 @@
                     default-first-option
                     placeholder="选择或输入标签（如：前端/后端）"
                     style="width: 100%"
+                    @change="issueFieldErrors.tags = ''; issueError = ''"
                 >
                     <el-option v-for="t in tagSuggestions" :key="t" :label="t" :value="t" />
                 </el-select>
-                <div style="color: #909399; font-size: 12px; margin-top: 4px">至少选择一个标签，可输入自定义标签</div>
+                <div class="form-hint">至少选择一个标签，可输入自定义标签</div>
             </el-form-item>
+            <div v-if="issueError" class="form-error" role="alert">
+                <span class="form-error-icon" aria-hidden="true">!</span>{{ issueError }}
+            </div>
         </el-form>
         <template #footer>
             <el-button @click="showIssueDialog = false">取消</el-button>

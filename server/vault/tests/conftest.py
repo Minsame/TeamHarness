@@ -11,11 +11,22 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolate_software_memories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """所有用例默认把工具记忆目录重定向到 tmp，避免物化写进真实 ~/.codex、~/.trae-cn。"""
+    from server.coding_adapters.fingerprints import SOFTWARE_FINGERPRINTS
+
+    for name, fingerprint in SOFTWARE_FINGERPRINTS.items():
+        if isinstance(fingerprint, dict) and fingerprint.get("memory"):
+            monkeypatch.setitem(fingerprint, "memory", str(tmp_path / f"{name}-memory"))
+
+
 @pytest.fixture()
 def app_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """把机关目录隔离到 tmp，并返回该路径。"""
     home = tmp_path / "apphome"
     monkeypatch.setenv("HARNESS_HOME", str(home))
+    monkeypatch.setenv("HARNESS_GLOBAL_SKILL_DIRS", str(tmp_path / "global-skills"))
     return home
 
 

@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 
 import yaml
 
-from server.vault import contribution, service
+from server.vault import contribution, failures, service, skills
 from server.vault.desktop_legacy import (
     cleanup_legacy_schedules,
     install_schedules,
@@ -411,6 +411,7 @@ class DesktopConfig:
     local_root: str = ""
     remote: str = "origin"
     sync_enabled: bool = True
+    auto_update_enabled: bool = True
     nightly_enabled: bool = True
     nightly_at: str = service.DEFAULT_NIGHTLY_AT
     env_file: str = ""
@@ -429,6 +430,7 @@ class DesktopConfig:
             "local_root": self.local_root,
             "remote": self.remote,
             "sync_enabled": self.sync_enabled,
+            "auto_update_enabled": self.auto_update_enabled,
             "softwares": list(self.softwares),
             "onboarding_completed": self.onboarding_completed,
             "contribution_mode": self.contribution_mode,
@@ -469,6 +471,7 @@ def _normalize_config(config: DesktopConfig) -> DesktopConfig:
         local_root=str(config.local_root or "").strip(),
         remote=remote,
         sync_enabled=bool(config.sync_enabled),
+        auto_update_enabled=bool(config.auto_update_enabled),
         nightly_enabled=bool(config.nightly_enabled),
         nightly_at=str(config.nightly_at or service.DEFAULT_NIGHTLY_AT).strip(),
         env_file=str(config.env_file or "").strip(),
@@ -516,6 +519,7 @@ def load_config() -> DesktopConfig | None:
                 local_root=str(raw.get("local_root") or ""),
                 remote=str(raw.get("remote") or "origin"),
                 sync_enabled=bool(raw.get("sync_enabled", True)),
+                auto_update_enabled=bool(raw.get("auto_update_enabled", True)),
                 nightly_enabled=bool(raw.get("nightly_enabled", True)),
                 nightly_at=str(raw.get("nightly_at") or service.DEFAULT_NIGHTLY_AT),
                 env_file=str(raw.get("env_file") or ""),
@@ -749,8 +753,27 @@ def materialize_from_config(
     return report.to_dict()
 
 
+def harvest_skill_changes(
+    config: DesktopConfig,
+    reason: str = "",
+    scenario: str = "",
+    *,
+    targets: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """把工具侧技能修改回传金库；原因/场景缺省由 skills 模块读取模型便签。"""
+    root = vault_root_of(config)
+    if not root.is_dir():
+        raise DesktopError(f"vault 目录不存在：{root}（请先初始化）")
+    softwares = list(config.softwares) if config.softwares else detect_softwares()
+    return skills.harvest_skill_changes(
+        root, reason=reason, scenario=scenario,
+        targets=list(targets) if targets else None, softwares=softwares,
+    )
+
+
 def sync_now(config: DesktopConfig) -> dict[str, Any]:
     apply_profile(config)
+    softwares = list(config.softwares) if config.softwares else detect_softwares()
     result = service.run_once(
         service.MODE_SYNC,
         account=config.account,
@@ -759,6 +782,7 @@ def sync_now(config: DesktopConfig) -> dict[str, Any]:
         contribution_mode=config.contribution_mode,
         fork_url=config.fork_url,
         contributor_account=config.contributor_account,
+        softwares=softwares,
     )
     return result.to_dict()
 
@@ -834,6 +858,17 @@ def status_snapshot(
             tasks[mode] = service.query_task(mode).to_dict()
     ssh_info = ssh_public_key_info()
     detected = detect_softwares()
+    softwares = list(cfg.softwares) if cfg and cfg.softwares else detected
+    pending_skill = (
+        skills.pending_harvest(root, softwares=softwares)
+        if root_exists and root is not None
+        else {"ok": True, "pending": [], "count": 0}
+    )
+    failure_listing = (
+        failures.list_failures(root, status="open", limit=10)
+        if root_exists and root is not None
+        else {"ok": True, "total": 0, "open_total": 0, "items": []}
+    )
     model_values = read_model_config(cfg)
     model_ready = all(model_values.get(key) for key in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"))
     return {
@@ -872,6 +907,8 @@ def status_snapshot(
         "log_tail": tail_log(log_lines),
         "windows": service.is_windows(),
         "detected_softwares": detected,
+        "pending_skill_changes": pending_skill,
+        "failures": failure_listing,
         "model": model_values,
         "model_ready": model_ready,
     }
@@ -1003,6 +1040,24 @@ def readiness_checks(
             "action_label": "立即重试",
         })
 
+    failure_listing = snap.get("failures") or {}
+    open_failures = int(failure_listing.get("open_total") or 0)
+    if open_failures:
+        failure_items = failure_listing.get("items") or []
+        ids = "、".join(str(item.get("id") or "") for item in failure_items[:3])
+        first_message = str((failure_items[0] if failure_items else {}).get("message") or "")
+        checks.append({
+            "id": "failures",
+            "level": "error" if any(item.get("category") == "model_fix" for item in failure_items) else "warn",
+            "title": f"失败收件箱有 {open_failures} 条未解决",
+            "detail": (
+                f"待处理：{ids or '查看失败收件箱'}；{(first_message[:140])}。"
+                "错误已持久化，模型下次读取上下文会看到并按 next_actions 修复。"
+            ),
+            "action": "failures",
+            "action_label": "查看失败",
+        })
+
     if snap.get("conflicts"):
         checks.append({
             "id": "conflicts",
@@ -1021,6 +1076,17 @@ def readiness_checks(
             "detail": "物化后规则文件会进入支持的编码工具记忆目录。",
             "action": "materialize",
             "action_label": "物化到本机",
+        })
+    pending_skill = snap.get("pending_skill_changes") or {}
+    if pending_skill.get("pending"):
+        names = "、".join(str(item.get("name") or "") for item in pending_skill["pending"][:5])
+        checks.append({
+            "id": "pending-skill-changes",
+            "level": "warn",
+            "title": f"检测到 {len(pending_skill['pending'])} 个工具侧技能修改待回传",
+            "detail": f"待回传：{names}；模型便签会随同步自动回传，缺便签项已写入失败收件箱等待模型补写，其他设备和服务器同步后可见这些修改。",
+            "action": "harvest",
+            "action_label": "回传技能修改",
         })
     return checks
 
@@ -1069,6 +1135,7 @@ __all__ = [
     "default_account",
     "default_env_file",
     "install_schedules",
+    "harvest_skill_changes",
     "is_ready_to_run",
     "list_conflicts",
     "load_config",

@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from server.vault import contribution, git_ops
+from server.vault import changes, contribution, git_ops
 
 AUDIT_DIR = Path("distilled") / "requests"
 POLICY_AUTO = "auto"
@@ -215,6 +215,10 @@ def _validate_candidate(
     overlap = sorted(main_changed.intersection(changed))
     if overlap:
         outcome.reason = "stale_conflict: " + ", ".join(overlap[:5])
+        return outcome, False
+    missing_records = changes.missing_in_commit(root, base, sha, changed)
+    if missing_records:
+        outcome.reason = "missing_change_record: " + ", ".join(missing_records[:5])
         return outcome, False
     return outcome, True
 

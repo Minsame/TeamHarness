@@ -1,0 +1,182 @@
+/* ---------------------------------------------------------------------------
+   Liquid Glass 2.0 · 高易用性控件与错误态
+   - 大面板保持克制磨砂，控件使用胶囊与高光描边
+   - 统一焦点环、错误环与持久错误条
+   ------------------------------------------------------------------------- */
+html[data-glass="2"] {
+  --th-focus-ring: 0 0 0 3px rgb(59 130 246 / 0.22);
+  --th-error: #dc2626;
+  --th-error-bg: rgb(254 226 226 / 0.72);
+  --th-error-border: rgb(220 38 38 / 0.34);
+}
+
+/* 胶囊按钮：40px 触达高度，玻璃高光 */
+html[data-glass="2"] .el-button {
+  min-height: 40px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / 0.58);
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.62), rgb(255 255 255 / 0.38));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.75), 0 6px 16px rgb(15 23 42 / 0.06);
+  backdrop-filter: blur(12px) saturate(1.5);
+  -webkit-backdrop-filter: blur(12px) saturate(1.5);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+html[data-glass="2"] .el-button:hover {
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.85), 0 10px 22px rgb(15 23 42 / 0.1);
+}
+html[data-glass="2"] .el-button:active { transform: translateY(0); }
+html[data-glass="2"] .el-button--primary {
+  color: #fff;
+  border-color: rgb(255 255 255 / 0.32);
+  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #7c3aed 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.38), 0 10px 22px rgb(37 99 235 / 0.26);
+}
+html[data-glass="2"] .el-button--primary:hover {
+  background: linear-gradient(135deg, #1d4ed8 0%, #4338ca 55%, #6d28d9 100%);
+}
+html[data-glass="2"] .el-button--text,
+html[data-glass="2"] .el-button.is-text {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+html[data-glass="2"] .el-button.is-small { min-height: 32px; padding: 0 14px; font-size: 12px; }
+
+/* 输入框/选择器：内高光 + 柔和描边，错误态红环 */
+html[data-glass="2"] .el-input__wrapper,
+html[data-glass="2"] .el-select__wrapper {
+  min-height: 40px;
+  border-radius: 14px;
+  background: rgb(255 255 255 / 0.52);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.78), 0 0 0 1px rgb(148 163 184 / 0.24), 0 4px 12px rgb(15 23 42 / 0.04);
+  transition: box-shadow 0.16s ease, background 0.16s ease;
+}
+html[data-glass="2"] .el-input__wrapper:hover,
+html[data-glass="2"] .el-select__wrapper:hover {
+  background: rgb(255 255 255 / 0.64);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.85), 0 0 0 1px rgb(59 130 246 / 0.28), 0 6px 16px rgb(15 23 42 / 0.06);
+}
+html[data-glass="2"] .el-input__wrapper.is-focus,
+html[data-glass="2"] .el-select__wrapper.is-focused {
+  background: rgb(255 255 255 / 0.78);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), var(--th-focus-ring), 0 0 0 1px rgb(59 130 246 / 0.55);
+}
+html[data-glass="2"] .is-invalid .el-input__wrapper,
+html[data-glass="2"] .el-form-item.is-error .el-input__wrapper,
+html[data-glass="2"] .el-form-item.is-error .el-select__wrapper {
+  background: rgb(255 245 245 / 0.82);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.7), 0 0 0 1px rgb(220 38 38 / 0.55), 0 0 0 3px rgb(220 38 38 / 0.12);
+}
+html[data-glass="2"] .el-form-item__label { font-weight: 600; color: #334155; }
+html[data-glass="2"] .el-form-item__error { padding-top: 4px; font-size: 12px; color: var(--th-error); }
+html[data-glass="2"] .el-dialog {
+  border-radius: 24px;
+  border: 1px solid rgb(255 255 255 / 0.62);
+  background: rgb(255 255 255 / 0.78);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), 0 28px 70px rgb(15 23 42 / 0.18);
+  backdrop-filter: blur(16px) saturate(1.6);
+  -webkit-backdrop-filter: blur(16px) saturate(1.6);
+}
+html[data-glass="2"] :is(button, a, input, .el-input__wrapper, .el-select__wrapper):focus-visible {
+  outline: none;
+  box-shadow: var(--th-focus-ring);
+}
+
+/* 行内错误与提示 */
+.form-hint { margin-top: 4px; color: #64748b; font-size: 12px; line-height: 1.5; }
+.form-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 14px 80px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--th-error-border);
+  background: var(--th-error-bg);
+  color: #991b1b;
+  font-size: 13px;
+  line-height: 1.5;
+  animation: th-shake 0.24s ease;
+}
+.form-error-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: var(--th-error);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+@keyframes th-shake {
+  0%, 100% { transform: translateX(0); }
+  30% { transform: translateX(-3px); }
+  60% { transform: translateX(3px); }
+}
+
+/* 全局错误条：持久可见、可复制详情 */
+.global-error {
+  position: fixed;
+  top: 92px;
+  left: 50%;
+  z-index: 3000;
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  width: min(680px, calc(100vw - 32px));
+  padding: 14px 16px;
+  transform: translateX(-50%);
+  border-radius: 20px;
+  border: 1px solid var(--th-error-border);
+  background: rgb(255 246 246 / 0.9);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), 0 18px 44px rgb(127 29 29 / 0.16);
+  backdrop-filter: blur(16px) saturate(1.5);
+  -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  animation: th-error-in 0.22s ease;
+}
+@keyframes th-error-in {
+  from { opacity: 0; transform: translate(-50%, -10px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+.global-error-body { flex: 1; min-width: 0; }
+.global-error-title { color: #991b1b; font-size: 13px; font-weight: 700; }
+.global-error-message {
+  margin-top: 2px;
+  color: #7f1d1d;
+  font-size: 13px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+.global-error-detail {
+  margin-top: 4px;
+  color: #b91c1c;
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 11.5px;
+  opacity: 0.85;
+  word-break: break-all;
+}
+.global-error-actions { display: flex; flex: none; gap: 8px; align-items: center; }
+
+/* 登录页错误条左侧与表单标签对齐 */
+.login-card .form-error { margin-left: 80px; }
+
+@media (max-width: 720px) {
+  .global-error { top: 10px; flex-direction: column; gap: 10px; padding: 12px; }
+  .global-error-actions { width: 100%; justify-content: flex-end; }
+  .form-error,
+  .login-card .form-error { margin-left: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .form-error,
+  .global-error {
+    animation: none !important;
+  }
+}

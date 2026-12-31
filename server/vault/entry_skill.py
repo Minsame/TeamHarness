@@ -23,6 +23,7 @@ def render_entry_skill(root: Path | str) -> str:
     vault = Path(root).expanduser().resolve()
     return f"""---
 name: {ENTRY_SKILL_NAME}
+version: 1
 description: TeamHarness 个人金库开工入口：给出实时金库路径，引导先读金库 AGENTS.md 并按需安装金库 Skill；不承载任何项目规则。
 ---
 
@@ -34,9 +35,11 @@ description: TeamHarness 个人金库开工入口：给出实时金库路径，�
 ## 开工顺序
 
 1. 先读上面的 `AGENTS.md`，按其中的进入顺序执行。
-2. 需要记录或升维时，从 `{vault / "harness" / "skills"}` 安装/加载 `vault-recording` 与 `vault-curation`；它们只服务金库资产。
-3. 进入具体项目时，用 `harness context --cwd <项目目录>` 或读 `{vault / "projects"}` 下对应项目的 `project.yaml` 与 `docs/`。
-4. 工具不可用时可退回 CLI `harness ...`，再不行直接读写上方金库 Markdown 源文件。
+2. 开工先读上下文注入里的“待处理失败”区块，或用 CLI `harness error list` 查看失败收件箱；按 `next_actions` 修复后由软件/CLI `harness error resolve` 关闭。单点错误已持久化，不要因此停止其他任务。
+3. 需要记录或升维时，从 `{vault / "harness" / "skills"}` 安装/加载 `vault-recording` 与 `vault-curation`；它们只服务金库资产。安装、升级前先执行 `harness skill versions`（或读上下文“技能版本提醒”），核对金库与各工具副本的 `version`/`revision` 及重复副本，状态 `local_modified`/`conflict` 时先合并，不要用旧副本整份覆盖；升级用 `harness skill install <name> --target <技能目录>`，脚本会拒绝覆盖本地修改和降级。
+4. 进入具体项目时，用 `harness context --cwd <项目目录>` 或读 `{vault / "projects"}` 下对应项目的 `project.yaml` 与 `docs/`。
+5. 在开发软件里修改、新增或修复已安装 skill 后，**必须递增技能 frontmatter 的 `version` 并立即记录原因与触发场景**：优先调用 MCP `skill_record_change`，或 CLI `harness skill note <name> --reason <原因> --scenario <场景>`；都不可用时在技能安装目录写隐藏便签 `.harness-change.json`（含 `reason`/`scenario`/`source_tool`）。客户端同步前自动读取便签并校验基准版本，不匹配会拒绝覆盖并记为 `skill_version_mismatch` 失败；不要让用户手动填写；缺便签项只记失败不阻断其他技能。
+6. 分工：MCP 只用于需要语义判断的动作（`get_context`、`memory_*`、`asset_add`、`rule_*`、`skill_record_change`、`change_record` 及团队协作工具）。技能列表/安装/回传、项目初始化/接入、同步/状态、失败收件箱查询与关闭等固定流程由软件后台和 CLI（`harness skill/project/sync/status/error ...`）自动处理；工具不可用时直接读写上方金库 Markdown 源文件。
 
 ## 边界（必须遵守）
 
@@ -46,21 +49,23 @@ description: TeamHarness 个人金库开工入口：给出实时金库路径，�
 
 
 def candidate_skill_dirs() -> list[Path]:
-    """探测本机可写的全局技能目录：只返回父目录已存在的候选，外加环境变量显式目录。"""
+    """探测本机可写的全局技能目录：显式环境变量覆盖自动探测，只返回父目录已存在的候选。"""
     candidates: list[Path] = []
     override = os.environ.get(ENV_SKILL_DIRS, "").strip()
     if override:
-        for raw in override.split(os.pathsep):
-            value = raw.strip()
-            if value:
-                candidates.append(Path(value).expanduser())
-    for fingerprint in SOFTWARE_FINGERPRINTS.values():
-        memory = fingerprint.get("memory")
-        if not memory:
-            continue
-        skill_dir = resolve_path(str(memory)).parent / "skills"
-        if skill_dir.parent.is_dir():
-            candidates.append(skill_dir)
+        candidates = [
+            Path(raw.strip()).expanduser()
+            for raw in override.split(os.pathsep)
+            if raw.strip()
+        ]
+    else:
+        for fingerprint in SOFTWARE_FINGERPRINTS.values():
+            memory = fingerprint.get("memory")
+            if not memory:
+                continue
+            skill_dir = resolve_path(str(memory)).parent / "skills"
+            if skill_dir.parent.is_dir():
+                candidates.append(skill_dir)
     unique: list[Path] = []
     seen: set[str] = set()
     for path in candidates:

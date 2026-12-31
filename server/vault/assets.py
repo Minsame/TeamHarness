@@ -224,11 +224,18 @@ def add_asset(
     expected_behavior: str = "",
     updated_at: str = "",
     extra_meta: dict[str, Any] | None = None,
+    change_reason: str = "",
+    change_scenario: str = "",
+    source_tool: str = "",
 ) -> dict[str, Any]:
-    """正式写入一条资产，返回写入结果字典。"""
+    """正式写入一条资产，返回写入结果字典；提供变更原因/场景时同步生成变更记录。"""
     base = Path(root)
     if not base.is_dir():
         raise AssetWriteError(f"vault 目录不存在：{base}")
+    clean_change_reason = str(change_reason or "").strip()
+    clean_change_scenario = str(change_scenario or "").strip()
+    if bool(clean_change_reason) != bool(clean_change_scenario):
+        raise AssetWriteError("记录变更时 change_reason 与 change_scenario 必须同时填写")
     normalized_kind = str(kind or "").strip().lower()
     if normalized_kind not in ASSET_WRITE_KINDS:
         raise AssetWriteError(
@@ -307,7 +314,7 @@ def add_asset(
             supersedes=supersedes,
         )
         refreshed, warning = _refresh_graph(base)
-        return {
+        result = {
             "created": created,
             "kind": "memory",
             "asset_id": item.asset_id,
@@ -319,6 +326,12 @@ def add_asset(
             "graph_refreshed": refreshed,
             "warning": warning,
         }
+        if clean_change_reason:
+            result["change_id"] = _record_asset_change(
+                base, item.rel_path, "create" if created else "update",
+                clean_change_reason, clean_change_scenario, source, source_tool,
+            )
+        return result
 
     folder = _asset_folder(base, normalized_kind, clean_project)
     if clean_project:
@@ -389,7 +402,7 @@ def add_asset(
     tmp.replace(target)
     refreshed, warning = _refresh_graph(base)
     qualified = f"{clean_project}/{new_id}" if clean_project else new_id
-    return {
+    result = {
         "created": True,
         "kind": normalized_kind,
         "asset_id": new_id,
@@ -401,6 +414,24 @@ def add_asset(
         "graph_refreshed": refreshed,
         "warning": warning,
     }
+    if clean_change_reason:
+        result["change_id"] = _record_asset_change(
+            base, result["path"], "create", clean_change_reason,
+            clean_change_scenario, source, source_tool,
+        )
+    return result
+
+
+def _record_asset_change(
+    base: Path, rel_path: str, action: str, reason: str, scenario: str, source: str, source_tool: str
+) -> str:
+    from server.vault import changes
+
+    record = changes.record_change(
+        base, targets=[rel_path], reason=reason, scenario=scenario,
+        action=action, source=source, source_tool=source_tool,
+    )
+    return record["change_id"]
 
 
 def update_asset_meta(path: Path | str, updates: dict[str, Any]) -> None:

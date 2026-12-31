@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from server.vault import git_ops, memory, memory_consolidate, memory_graph, request_review, service
+from server.vault import changes, git_ops, memory, memory_consolidate, memory_graph, request_review, service
 from server.vault.cli import main
 from server.vault.tests.conftest import make_clone, seed_commit
 
@@ -81,6 +81,10 @@ def test_sync_rebuilds_graph_without_committing_sidecar(
         scope=["coding"],
         status="inferred",
         confidence=0.86,
+    )
+    changes.record_change(
+        machine_a, targets=["harness/memory/M001.md"], reason="沉淀汇报偏好",
+        scenario="协作汇报时先给结论", action="create",
     )
 
     first = service.run_sync("alice")

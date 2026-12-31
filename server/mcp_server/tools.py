@@ -1,25 +1,23 @@
 """MCP 工具注册。
 
-15 个工具：
-- ask_peer：向 peer AI 提问（按 peer_id 或 tag 路由）
-- search_team_assets：搜索团队资产
-- list_peers：列出已知 peer
-- share_asset：资产定向共享
-- resume_conversation：恢复暂停的对话
-- get_context：读取本机个人金库的上下文（离线，不访问网络）
+共 17 个工具：
+- ask_peer / list_peers / share_asset / search_team_assets / resume_conversation：团队协作（走 bridge）
+- get_context：读取本机个人金库上下文（离线）
 - memory_search / memory_entity / memory_timeline / memory_remember / memory_profile：
-  本机记忆图谱的检索、关系网、时间线、短期观察写入与个人画像（离线，不访问网络）
+  本机记忆图谱检索、关系网、时间线、短期观察写入与个人画像（离线）
 - asset_add / rule_feedback / rule_audit / rule_submit：
-  正式写入规则 / 踩坑 / 场景 / 个人档案、记录使用效果反馈、查看资产健康度审计、
-  开发端预升维提交候选规则/踩坑（先贴合项目升维，服务端夜间验收后再晋级）
-
-前 5 个走 TransportBridge（团队链路，默认关闭）；本机 vault / 记忆图谱工具
-只读写本机侧车，不依赖 bridge，因此断网也能用。
+  正式写入资产、使用效果反馈、健康度审计、开发端预升维提交
+- skill_record_change：模型修改工具侧技能后写隐藏便签，客户端回传时自动读取
+- change_record：模型语义记录资产变更原因与场景（定义在 model_tools.py）
+- 其它固定流程（技能列表/安装/回传、项目初始化/接入、同步/状态、失败收件箱查询与关闭）
+  由软件和 CLI 自动处理，不再暴露为 MCP 工具。
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+from server.mcp_server.model_tools import MODEL_TOOL_DEFINITIONS, MODEL_TOOL_NAMES, execute_model_tool
 
 # 工具定义（名称、描述、输入 schema）
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -200,6 +198,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "scenario": {"type": "string", "description": "踩坑对应的场景编号（如 S0001，踩坑必填）"},
                 "trigger_context": {"type": "string", "description": "场景触发上下文（可选）"},
                 "expected_behavior": {"type": "string", "description": "场景期望行为（可选）"},
+                "reason": {"type": "string", "description": "变更原因（与 change_scenario 同时提供时自动写变更记录）"},
+                "change_scenario": {"type": "string", "description": "触发场景（与 reason 同时提供时自动写变更记录）"},
+                "source_tool": {"type": "string", "description": "来源工具（可选）"},
             },
             "required": ["kind", "body"],
         },
@@ -355,6 +356,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "skill_record_change",
+        "description": (
+            "模型在开发软件里修改、新增或修复已安装 skill 后必须调用：记录这次修改的原因和触发场景，"
+            "写入工具技能目录的隐藏便签，客户端回传时自动读取。只写本机便签，不改金库。"
+            "修改完成后调用；如果同时修改多个技能文件，按技能名分别记录。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "技能名（与工具技能目录下的安装目录名一致）"},
+                "reason": {"type": "string", "description": "为什么修改这个 skill（具体改动目的）"},
+                "scenario": {"type": "string", "description": "在什么使用场景/错误下触发了这次修改"},
+                "source_tool": {"type": "string", "description": "来源工具名（如 trae/claude-code，可选）"},
+                "target": {"type": "string", "description": "技能安装目录（可选；缺省用已登记目录）"},
+            },
+            "required": ["name", "reason", "scenario"],
+        },
+    },
+    {
         "name": "ask_peer",
         "description": (
             "当你需要向其他成员的 AI 提问、讨论或共享资产时调用。"
@@ -421,6 +441,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+TOOL_DEFINITIONS.extend(MODEL_TOOL_DEFINITIONS)
+
+
 def _execute_get_context(arguments: dict[str, Any]) -> dict[str, Any]:
     """离线读取本机金库上下文（不触碰 bridge，不访问网络）。
 
@@ -482,6 +505,8 @@ _LOCAL_TOOL_NAMES = (
     "rule_feedback",
     "rule_audit",
     "rule_submit",
+    "skill_record_change",
+    *MODEL_TOOL_NAMES,
 )
 
 
@@ -497,7 +522,7 @@ def _int_argument(arguments: dict[str, Any], key: str, default: int) -> int:
 
 def _execute_memory_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """离线记忆图谱工具：只读写本机 vault 与 .harness-cache 侧车。"""
-    from server.vault import assets, memory, memory_graph, rule_events, rule_health
+    from server.vault import assets, memory, memory_graph, rule_events, rule_health, skills
     from server.vault.asset_meta import string_list
     from server.vault.context import resolve_vault_root
 
@@ -507,6 +532,20 @@ def _execute_memory_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str,
         return {"error": str(exc)}
 
     try:
+        if tool_name == "skill_record_change":
+            name = str(arguments.get("name", "") or "").strip()
+            if not name:
+                return {"error": "必须提供 name"}
+            target = str(arguments.get("target", "") or "").strip()
+            payload = skills.write_skill_note(
+                root,
+                name,
+                reason=str(arguments.get("reason", "") or ""),
+                scenario=str(arguments.get("scenario", "") or ""),
+                source_tool=str(arguments.get("source_tool", "") or ""),
+                targets=[target] if target else None,
+            )
+            return {"result": payload}
         if tool_name == "memory_search":
             query = str(arguments.get("query", "") or "")
             kinds = arguments.get("kinds")
@@ -623,6 +662,9 @@ def _execute_memory_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str,
                 scenario=str(arguments.get("scenario", "") or ""),
                 trigger_context=str(arguments.get("trigger_context", "") or ""),
                 expected_behavior=str(arguments.get("expected_behavior", "") or ""),
+                change_reason=str(arguments.get("reason", "") or ""),
+                change_scenario=str(arguments.get("change_scenario", "") or ""),
+                source_tool=str(arguments.get("source_tool", "") or ""),
             )
             return {"result": payload}
         if tool_name == "rule_feedback":
@@ -738,6 +780,8 @@ def execute_tool(
     try:
         if tool_name == "get_context":
             return _execute_get_context(arguments)
+        if tool_name in MODEL_TOOL_NAMES:
+            return execute_model_tool(tool_name, arguments)
         if tool_name in _LOCAL_TOOL_NAMES:
             return _execute_memory_tool(tool_name, arguments)
         if tool_name == "ask_peer":

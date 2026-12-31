@@ -153,6 +153,9 @@ def _write_text(target: Path, content: str) -> None:
     而 git show 读出来的是 \n 文本；一转一换会让整份文件在 git 眼里全变了，
     下一次 diff 直接爆出几千行假改动。
     """
+    if not isinstance(content, str):
+        # 必须先校验再 open("w")：否则内容异常时会先截断原文件再抛错，造成数据丢失。
+        raise TypeError(f"写入 {target} 的内容必须是字符串，实际为 {type(content).__name__}")
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(content)
@@ -288,6 +291,11 @@ def _apply_target_change(
             target.unlink()
     else:
         content = git_ops.read_file_at(base, target_sha, rel_path)
+        if not isinstance(content, str):
+            raise git_ops.GitCommandError(
+                ["show", f"{target_sha}:{rel_path}"], 0,
+                "读取目标文件内容失败：git show 未返回文本",
+            )
         _write_text(base / rel_path, content)
     result.taken_from_remote.append(rel_path)
 

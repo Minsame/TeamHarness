@@ -15,12 +15,13 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
-from server.vault import contribution, git_ops, request_review
+from server.vault import changes, contribution, failures, git_ops, request_review, skill_versions, skills
 from server.vault.bootstrap import default_local_root
 from server.vault.manifest import MANIFEST_RELPATH, adopt, load_manifest
 from server.vault.memory_consolidate import consolidate_memories
@@ -223,8 +224,9 @@ def run_sync(
     contributor_account: str = "",
     push_remote: str = "",
     push_branch: str = "",
+    softwares: list[str] | None = None,
 ) -> ServiceResult:
-    """执行一次同步（提交本机改动 → 拉取裁决 → 推送请求分支/PR）。"""
+    """执行一次同步（自动回传有便签技能 → 提交本机改动 → 拉取裁决 → 推送）。"""
     try:
         root = resolve_root(account, local_root)
     except ServiceError as exc:
@@ -257,9 +259,13 @@ def run_sync(
             ok=False, mode=MODE_SYNC, message=str(exc), detail={"root": str(root)}
         )
 
+    harvest_detail: dict[str, Any] = {}
     try:
         from server.vault.pipeline import StageContext, run_stage
 
+        harvest_detail = _auto_harvest_skills(root, softwares or [])
+        dirty_before = git_ops.worktree_paths(root)
+        pending_scan = skills.pending_harvest(root, softwares=softwares or [])
         result = run_stage(
             root,
             "sync",
@@ -270,12 +276,22 @@ def run_sync(
             push_remote=target_remote,
             push_branch=target_branch,
         )
+        version_detail = _refresh_skill_versions(root)
     except Exception as exc:  # noqa: BLE001 - 后台任务不能把 traceback 抛到无人看的地方
+        tb = traceback.format_exc(limit=8)
+        _append_log(f"[sync] traceback:\n{tb}")
+        failures.record_failure(
+            root, source="service", operation="sync", error_code="sync_failed",
+            category="model_fix", action_key="sync", retryable=True,
+            message=f"同步异常：{exc}",
+            next_actions=["查看 harness error show 对应错误详情并修复后重试同步"],
+            details={"error": type(exc).__name__, "traceback": tb},
+        )
         return ServiceResult(
             ok=False,
             mode=MODE_SYNC,
             message=f"同步异常：{exc}",
-            detail={"root": str(root)},
+            detail={"root": str(root), "skill_harvest": harvest_detail, "traceback": tb},
         )
 
     message = result.message or ("同步完成" if result.ok else "同步未完成")
@@ -315,9 +331,53 @@ def run_sync(
         )
     detail: dict[str, Any] = {
         "root": str(root), "sync": result.to_dict(), "contribution": patch,
+        "skill_harvest": harvest_detail, "skill_versions": version_detail,
     }
+    if harvest_detail.get("imported"):
+        message += f"；同步前自动回传 {len(harvest_detail['imported'])} 个技能修改"
+    if not pending_scan.get("ok"):
+        detail["pending_skill_changes"] = {"ok": False, "message": pending_scan.get("message", ""), "pending": []}
+    elif pending_scan.get("pending"):
+        detail["pending_skill_changes"] = {
+            "ok": True,
+            "count": len(pending_scan["pending"]),
+            "items": [
+                {"name": item["name"], "tool": item["tool"], "files": [f["vault_rel"] for f in item["files"]]}
+                for item in pending_scan["pending"]
+            ],
+        }
+        message += (
+            f"；检测到 {len(pending_scan['pending'])} 个工具侧技能修改尚未回传"
+            "（已记录失败，等待模型补写变更便签或解决冲突）"
+        )
+    missing_records = changes.missing_for_paths(root, dirty_before)
+    if missing_records:
+        detail["missing_change_records"] = missing_records
+        message += f"；{len(missing_records)} 项资产改动缺少变更记录（服务端审核会拒绝，已记录失败等待模型补记）"
+        for raw_path in missing_records:
+            path = str(raw_path or "").strip()
+            if not path:
+                continue
+            failures.record_failure(
+                root, source="changes", operation="sync", error_code="missing_change_record",
+                category="model_fix", action_key=f"missing_record:{path}", targets=[path],
+                message=f"资产改动缺少变更记录：{path}",
+                next_actions=["模型补调 change_record / harness change record 记录原因和触发场景后重新同步"],
+                details={"path": path},
+            )
+    active_missing = {f"missing_record:{str(path).strip()}" for path in missing_records if str(path).strip()}
+    failures.reconcile_actions(root, "missing_record:", active_missing, resolution="资产改动已补齐变更记录")
     if result.ok:
+        failures.resolve_action_key(root, "sync", resolution="同步成功")
         detail["graph"] = _refresh_graph(root)
+    else:
+        failures.record_failure(
+            root, source="service", operation="sync", error_code="sync_failed",
+            category="model_fix", action_key="sync", retryable=True,
+            message=result.message or "同步未完成",
+            next_actions=["查看 harness error show 对应错误详情并修复后重试同步"],
+            details=result.to_dict(),
+        )
     return ServiceResult(
         ok=result.ok,
         mode=MODE_SYNC,
@@ -326,12 +386,79 @@ def run_sync(
     )
 
 
-def _refresh_graph(root: Path) -> dict[str, Any]:
-    """同步/合入后重建派生图谱；失败只记录，不阻断 Git 同步。"""
+def _auto_harvest_skills(root: Path, softwares: list[str]) -> dict[str, Any]:
+    """同步前自动回传带模型便签的技能修改；扫描异常写入失败收件箱后继续同步。"""
     try:
-        return rebuild_index(root)
+        result = skills.harvest_skill_changes(root, softwares=softwares)
+    except Exception as exc:  # noqa: BLE001 - 单点技能扫描失败不能阻断主同步
+        failures.record_failure(
+            root, source="skills", operation="sync_harvest", error_code="skill_harvest_scan_failed",
+            category="model_fix", action_key="skill_harvest", retryable=True,
+            message=f"同步前扫描工具侧技能修改失败：{exc}",
+            next_actions=["执行 harness skill pending 查看扫描错误，修复后重新同步"],
+            details={"error": type(exc).__name__},
+        )
+        return {"ok": False, "message": str(exc), "imported": [], "failures": []}
+    failures.resolve_action_key(root, "skill_harvest", resolution="技能扫描恢复正常")
+    return {
+        "ok": bool(result.get("ok")),
+        "message": result.get("message", ""),
+        "imported": result.get("imported", []),
+        "conflicts": result.get("conflicts", []),
+        "missing_records": result.get("missing_records", []),
+        "failures": result.get("failures", []),
+    }
+
+
+def _refresh_skill_versions(root: Path) -> dict[str, Any]:
+    """刷新技能版本缓存供上下文注入读取；失败写入日志和失败收件箱，不阻断同步。"""
+    try:
+        report = skill_versions.refresh_version_cache(root)
+        summary = skill_versions.version_summary(report)
+        try:
+            failures.resolve_action_key(root, "skill_version_scan", resolution="技能版本扫描恢复正常")
+        except Exception as ledger_exc:  # noqa: BLE001 - 台账异常不能把成功当失败
+            _append_log(f"[failures] resolve_failed {ledger_exc}")
+        return {
+            "ok": True,
+            "counts": report.get("counts") or {},
+            "issues": len(summary.get("skills") or []),
+            "duplicates": len(report.get("duplicates") or []),
+        }
+    except Exception as exc:  # noqa: BLE001 - 版本缓存失败不能掩盖同步结果
+        _append_log(f"[skill_versions] refresh_failed {exc}")
+        try:
+            failures.record_failure(
+                root, source="skills", operation="version_scan",
+                error_code="skill_version_scan_failed", category="auto_retry",
+                action_key="skill_version_scan", retryable=True,
+                message=f"技能版本扫描失败：{exc}",
+                next_actions=["执行 harness skill versions 查看错误，修复后重新同步"],
+                details={"error": type(exc).__name__},
+            )
+        except Exception as ledger_exc:  # noqa: BLE001 - 台账自身失败只写日志
+            _append_log(f"[failures] record_failed {ledger_exc}")
+        return {"ok": False, "error": str(exc), "counts": {}, "issues": 0, "duplicates": 0}
+
+
+def _refresh_graph(root: Path) -> dict[str, Any]:
+    """同步/合入后重建派生图谱；失败写入失败收件箱，不阻断 Git 同步。"""
+    try:
+        index = rebuild_index(root)
+        failures.resolve_action_key(root, "memory_graph", resolution="图谱重建成功")
+        return index
     except Exception as exc:  # noqa: BLE001 - 派生索引失败不能掩盖同步结果
         _append_log(f"[graph] rebuild_failed {exc}")
+        try:
+            failures.record_failure(
+                root, source="memory_graph", operation="rebuild", error_code="graph_rebuild_failed",
+                category="model_fix", action_key="memory_graph", retryable=True,
+                message=f"派生图谱重建失败：{exc}",
+                next_actions=["查看 harness error show 对应错误详情并修复后重新同步"],
+                details={"error": type(exc).__name__},
+            )
+        except Exception as ledger_exc:  # noqa: BLE001 - 错误台账自身失败只写日志
+            _append_log(f"[failures] record_failed {ledger_exc}")
         return {"rebuilt": False, "ok": False, "error": str(exc)}
 
 
@@ -384,6 +511,16 @@ def run_nightly(
     except Exception as exc:  # noqa: BLE001 - 请求审查异常要可见，但不让夜间任务崩掉
         _append_log(f"[request_review] failed {exc}")
         review = {"ok": False, "message": f"请求审查异常：{exc}", "outcomes": []}
+    if review.get("ok") is False:
+        failures.record_failure(
+            root, source="request_review", operation="nightly", error_code="request_review_failed",
+            category="model_fix", action_key="request_review", retryable=True,
+            message=str(review.get("message") or "服务端请求审查失败"),
+            next_actions=["查看 harness error show 对应错误详情并在下一次夜间核查时重试"],
+            details={"outcomes": review.get("outcomes", [])},
+        )
+    else:
+        failures.resolve_action_key(root, "request_review", resolution="请求审查成功")
     detail["request_review"] = review
 
     try:
@@ -508,6 +645,7 @@ def run_once(
     contribution_mode: str = "",
     fork_url: str = "",
     contributor_account: str = "",
+    softwares: list[str] | None = None,
 ) -> ServiceResult:
     """后台任务入口：等待延迟 → 执行 → 写日志与最近运行结果。"""
     if mode not in MODES:
@@ -531,6 +669,7 @@ def run_once(
             contribution_mode=contribution_mode,
             fork_url=fork_url,
             contributor_account=contributor_account,
+            softwares=softwares,
         )
     else:
         llm_client = llm
@@ -542,6 +681,7 @@ def run_once(
         )
         if note and not llm_client:
             result.detail["llm_note"] = note
+        _persist_nightly_result(result)
 
     _append_log(f"[{mode}] ok={result.ok} {result.message}")
     try:
@@ -551,6 +691,27 @@ def run_once(
     _append_log(f"[{mode}] detail={detail_text}")
     _save_last_run(result)
     return result
+
+
+def _persist_nightly_result(result: ServiceResult) -> None:
+    """把夜间任务结果写入失败收件箱：失败保留详情，成功自动关闭，不覆盖任务结果。"""
+    root_text = str(result.detail.get("root") or "")
+    if not root_text or not Path(root_text).is_dir():
+        return
+    root = Path(root_text)
+    try:
+        if result.ok:
+            failures.resolve_action_key(root, "nightly", resolution="夜间任务成功")
+            return
+        failures.record_failure(
+            root, source="service", operation="nightly", error_code="nightly_failed",
+            category="model_fix", action_key="nightly", retryable=True,
+            message=result.message or "夜间任务未完成",
+            next_actions=["查看夜间任务详情并修复后重试；服务端模型会在下次夜间核查时读取此记录"],
+            details=result.to_dict(),
+        )
+    except Exception as exc:  # noqa: BLE001 - 失败台账写入异常不能改变任务返回结果
+        _append_log(f"[failures] nightly_record_failed {exc}")
 
 
 # ---------------------------------------------------------------------------

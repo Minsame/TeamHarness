@@ -16,10 +16,49 @@ const app = createApp({
         const currentRole = ref("member");  // admin / member
         const loginLoading = ref(false);
         const loginForm = reactive({ memberId: "", apiKey: "" });
+        const loginError = ref("");
+        const loginFieldErrors = reactive({ memberId: "", apiKey: "" });
 
         const showIssueDialog = ref(false);
         const issueLoading = ref(false);
         const issueForm = reactive({ memberId: "", agentId: "", tags: [] });
+        const issueError = ref("");
+        const issueFieldErrors = reactive({ memberId: "", tags: "" });
+
+        // 全局错误条：所有 API 失败都会汇总到这里，避免只弹一次 toast 后看不到原因
+        const globalError = ref("");
+        const globalErrorDetail = ref("");
+        function onApiError(event) {
+            const detail = event?.detail || {};
+            globalError.value = detail.message || "请求失败";
+            const where = [detail.method, detail.path].filter(Boolean).join(" ");
+            globalErrorDetail.value = where ? `${where}${detail.status ? ` · HTTP ${detail.status}` : ""}` : "";
+        }
+        function dismissGlobalError() {
+            globalError.value = "";
+            globalErrorDetail.value = "";
+        }
+        async function copyGlobalError() {
+            const text = [globalError.value, globalErrorDetail.value].filter(Boolean).join("\n");
+            try {
+                await navigator.clipboard.writeText(text);
+                ElMessage.success("错误信息已复制");
+            } catch (_) {
+                ElMessage.warning("复制失败，请手动选择错误文本");
+            }
+        }
+
+        function validateLoginForm() {
+            loginFieldErrors.memberId = loginForm.memberId.trim() ? "" : "请输入成员 ID";
+            loginFieldErrors.apiKey = loginForm.apiKey.trim() ? "" : "请输入 API Key";
+            return !loginFieldErrors.memberId && !loginFieldErrors.apiKey;
+        }
+
+        function validateIssueForm() {
+            issueFieldErrors.memberId = issueForm.memberId.trim() ? "" : "请输入成员 ID";
+            issueFieldErrors.tags = issueForm.tags && issueForm.tags.length ? "" : "请至少选择一个成员标签";
+            return !issueFieldErrors.memberId && !issueFieldErrors.tags;
+        }
 
         async function checkLogin() {
             const key = localStorage.getItem("teamharness_api_key");
@@ -60,27 +99,28 @@ const app = createApp({
         }
 
         async function handleLogin() {
-            if (!loginForm.memberId || !loginForm.apiKey) {
-                ElMessage.warning("请输入成员 ID 和 API Key");
-                return;
-            }
+            loginError.value = "";
+            if (!validateLoginForm()) return;
             loginLoading.value = true;
             try {
-                const resp = await API.lookupApiKey(loginForm.apiKey);
+                const resp = await API.lookupApiKey(loginForm.apiKey.trim());
                 // 后端对无效 key 返回 200 + agent_id=null（反查接口设计意图）
                 // 前端必须校验 agent_id 非空，否则无效 key 也能登录
                 if (!resp || !resp.agent_id) {
+                    loginError.value = "API Key 无效或已失效，请检查是否复制完整";
                     ElMessage.error("API Key 无效或已失效");
                     return;
                 }
-                localStorage.setItem("teamharness_api_key", loginForm.apiKey);
-                localStorage.setItem("teamharness_member_id", loginForm.memberId);
-                currentMember.value = loginForm.memberId;
+                localStorage.setItem("teamharness_api_key", loginForm.apiKey.trim());
+                localStorage.setItem("teamharness_member_id", loginForm.memberId.trim());
+                currentMember.value = loginForm.memberId.trim();
                 loggedIn.value = true;
+                dismissGlobalError();
                 fetchCurrentRole();
                 ElMessage.success("登录成功");
                 onMountedInit();
             } catch (err) {
+                loginError.value = "登录失败：" + (err.message || "请稍后重试");
                 ElMessage.error("登录失败：" + err.message);
             } finally {
                 loginLoading.value = false;
@@ -97,14 +137,8 @@ const app = createApp({
         }
 
         async function handleIssueKey() {
-            if (!issueForm.memberId) {
-                ElMessage.warning("请输入成员 ID");
-                return;
-            }
-            if (!issueForm.tags || issueForm.tags.length === 0) {
-                ElMessage.warning("请至少选择一个成员标签");
-                return;
-            }
+            issueError.value = "";
+            if (!validateIssueForm()) return;
             issueLoading.value = true;
             try {
                 // 颁发 key 时同时注册成员（含标签）
@@ -124,7 +158,10 @@ const app = createApp({
                 issueForm.memberId = "";
                 issueForm.agentId = "";
                 issueForm.tags = [];
+                issueFieldErrors.memberId = "";
+                issueFieldErrors.tags = "";
             } catch (err) {
+                issueError.value = "颁发失败：" + (err.message || "请稍后重试");
                 ElMessage.error("颁发失败：" + err.message);
             } finally {
                 issueLoading.value = false;
@@ -1027,6 +1064,7 @@ const app = createApp({
 
         // ---------------- 生命周期 ----------------
         onMounted(async () => {
+            window.addEventListener("th-api-error", onApiError);
             // 从 URL hash 恢复菜单状态
             const hash = window.location.hash.replace("#", "");
             const validMenus = ["my", "shared", "share-mgmt", "graph", "acl", "dashboard", "comm", "team", "members"];
@@ -1054,12 +1092,15 @@ const app = createApp({
 
         // 组件卸载时清理心跳定时器
         onUnmounted(() => {
+            window.removeEventListener("th-api-error", onApiError);
             stopCommHeartbeat();
         });
 
         return {
             loggedIn, currentMember, currentRole, loginLoading, loginForm,
-            showIssueDialog, issueLoading, issueForm,
+            loginError, loginFieldErrors,
+            globalError, globalErrorDetail, dismissGlobalError, copyGlobalError,
+            showIssueDialog, issueLoading, issueForm, issueError, issueFieldErrors,
             activeMenu, handleMenuSelect, pageMeta,
             myAssets, myLoading, myFilter, myPage, loadMyAssets,
             sharedAssets, sharedLoading, sharedFilter, sharedPage, loadSharedAssets,

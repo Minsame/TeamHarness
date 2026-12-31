@@ -11,7 +11,7 @@ import traceback
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
-from server.vault import contribution, desktop, rule_health, service
+from server.vault import contribution, desktop, rule_health, service, updater
 from server.vault.desktop_background import DesktopBackground
 
 
@@ -555,6 +555,12 @@ class DesktopApp:
         self.bootstrap_button.pack(side="left", padx=8)
         self.materialize_button = self._action_button(buttons, "物化到本机", self._on_materialize)
         self.materialize_button.pack(side="left")
+        self.form_message_var = tk.StringVar(value="")
+        self.form_message_label = ttk.Label(
+            frame, textvariable=self.form_message_var, foreground="#5f6368",
+            wraplength=760, justify="left",
+        )
+        self.form_message_label.grid(row=10, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
     def _build_schedule_tab(self) -> None:
         frame = self._add_tab("同步与计划")
@@ -639,6 +645,12 @@ class DesktopApp:
             text="未配置模型时，夜间整理只做确定性预筛；测试连接会发起一次最小请求。",
             foreground="#5f6368",
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.model_message_var = tk.StringVar(value="")
+        self.model_message_label = ttk.Label(
+            frame, textvariable=self.model_message_var, foreground="#5f6368",
+            wraplength=760, justify="left",
+        )
+        self.model_message_label.grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
     def _on_preset_changed(self) -> None:
         preset = desktop.model_preset_for_label(self.provider_var.get())
@@ -655,12 +667,14 @@ class DesktopApp:
         top.pack(fill="x")
         ttk.Button(top, text="刷新状态", command=self._refresh_status).pack(side="left")
         ttk.Button(top, text="运行健康审计", command=self._run_audit).pack(side="left", padx=8)
+        self._action_button(top, "回传技能修改", self._on_harvest_skills).pack(side="left")
         self.ready_frame = ttk.Frame(frame)
         self.ready_frame.pack(fill="x", pady=(10, 0))
         sub = ttk.Notebook(frame)
         sub.pack(fill="both", expand=True, pady=(10, 0))
         self.log_box = self._readonly_tab(sub, "服务日志")
         self.conflict_box = self._readonly_tab(sub, "冲突留档")
+        self.failure_box = self._readonly_tab(sub, "失败收件箱")
         self.audit_box = self._readonly_tab(sub, "资产审计")
         self._conflict_sub = sub
         self._refresh_status()
@@ -701,6 +715,10 @@ class DesktopApp:
             self._on_materialize()
         elif action == "conflicts":
             self._conflict_sub.select(1)
+        elif action == "failures":
+            self._conflict_sub.select(2)
+        elif action == "harvest":
+            self._on_harvest_skills()
 
     @staticmethod
     def _readonly_tab(notebook: ttk.Notebook, title: str) -> tk.Text:
@@ -748,17 +766,36 @@ class DesktopApp:
             return cfg
         return cfg
 
+    def _set_form_message(self, text: str, *, error: bool = False, model: bool = False) -> None:
+        var = getattr(self, "model_message_var" if model else "form_message_var", None)
+        label = getattr(self, "model_message_label" if model else "form_message_label", None)
+        if var is not None:
+            var.set(text)
+        if label is not None:
+            label.configure(foreground="#dc2626" if error else "#15803d")
+
     def _save_config_internal(self) -> desktop.DesktopConfig | None:
         cfg = self._collect_config()
         if cfg is None:
             return None
+        if not cfg.account.strip():
+            message = "本机档案名不能为空"
+            self._set_form_message(message, error=True)
+            self._append_result(f"配置保存失败：{message}")
+            messagebox.showerror("配置错误", message)
+            return None
         try:
             saved = desktop.save_config(cfg)
-        except desktop.DesktopError as exc:
+        except (desktop.DesktopError, ValueError) as exc:
+            message = f"配置保存失败：{exc}"
+            self._set_form_message(message, error=True)
+            self._append_result(message)
             messagebox.showerror("配置错误", str(exc))
             return None
         self.config = saved
-        self._append_result(f"配置已保存：{desktop.config_path()}")
+        message = f"配置已保存：{desktop.config_path()}"
+        self._set_form_message(message)
+        self._append_result(message)
         return saved
 
     def _on_save(self) -> None:
@@ -843,10 +880,15 @@ class DesktopApp:
                 model=self.model_var.get(),
             )
             desktop.save_config(cfg)
-        except desktop.DesktopError as exc:
+        except (desktop.DesktopError, ValueError) as exc:
+            message = f"模型配置保存失败：{exc}"
+            self._set_form_message(message, error=True, model=True)
+            self._append_result(message)
             messagebox.showerror("模型配置错误", str(exc))
             return
-        self._append_result(f"模型配置已保存：{target}")
+        message = f"模型配置已保存：{target}"
+        self._set_form_message(message, model=True)
+        self._append_result(message)
 
     def _on_test_model(self) -> None:
         cfg = self._collect_config()
@@ -881,14 +923,24 @@ class DesktopApp:
             if label == "初始化 / 拉取仓库" and ok:
                 self._restart_background()
             if not ok:
-                messagebox.showerror(f"{label}失败", summary)
+                if hasattr(self, "failure_box"):
+                    self._set_text(
+                        self.failure_box,
+                        f"{label}失败（已持久化到失败收件箱/服务日志，模型下次读取上下文时会看到并修复）\n"
+                        f"{summary}",
+                    )
                 if "SSH 公钥未通过认证" in summary:
                     cfg = self._collect_config(silent=True)
                     self._show_ssh_key_dialog(None, cfg.vault_url if cfg else "")
             return
         message, trace = payload
         self._append_result(f"{label}：失败\n{message}\n\n{trace}")
-        messagebox.showerror(f"{label}失败", str(message))
+        if hasattr(self, "failure_box"):
+            self._set_text(
+                self.failure_box,
+                f"{label}失败（错误已保留，模型下次读取上下文时会看到并修复；不会阻断其他操作）\n"
+                f"原因：{message}\n\n{trace}",
+            )
 
     def _run_async(self, label: str, fn: Callable[[], Any]) -> None:
         if self._busy:
@@ -1006,9 +1058,17 @@ class DesktopApp:
                 payload = self._scheduler_queue.get_nowait()
             except queue.Empty:
                 break
-            label = "后台夜间整理" if payload.get("kind") == "nightly" else "后台同步"
+            if payload.get("kind") == "update":
+                label = "后台自动更新"
+            elif payload.get("kind") == "nightly":
+                label = "后台夜间整理"
+            else:
+                label = "后台同步"
             ok, summary = desktop.summarize_result(payload)
             self._append_result(f"{label}：{'成功' if ok else '失败'}\n{summary}")
+            if payload.get("kind") == "update" and payload.get("status") == "restarting":
+                self._background.shutdown()
+                return
         self._update_scheduler_display()
         if not self._background.closed:
             try:
@@ -1047,6 +1107,83 @@ class DesktopApp:
             self._set_text(self.conflict_box, "\n".join(lines))
         else:
             self._set_text(self.conflict_box, "（暂无冲突留档）")
+        failure_listing = snapshot.get("failures") or {}
+        failure_items = failure_listing.get("items") or []
+        if failure_items:
+            lines = [
+                f"未解决 {failure_listing.get('open_total', len(failure_items))} 条；"
+                "错误已持久化，模型下次读取上下文会自动看到并修复，修完用 harness error resolve 编号 或 MCP error_resolve 关闭。"
+            ]
+            for item in failure_items:
+                lines.append(
+                    f"\n[{item.get('id')}] {item.get('category')} {item.get('source')}/{item.get('operation')}"
+                    f"（次数 {item.get('count', 1)}）\n  {item.get('message', '')}"
+                )
+                for action in item.get("next_actions") or []:
+                    lines.append(f"  → {action}")
+            self._set_text(self.failure_box, "\n".join(lines))
+        else:
+            self._set_text(self.failure_box, "（失败收件箱为空）")
+
+    def _on_harvest_skills(self) -> None:
+        cfg = self.config or self._collect_config(silent=True)
+        if cfg is None:
+            messagebox.showerror("无法回传", "请先完成配置并保存")
+            return
+        try:
+            snapshot = desktop.status_snapshot(cfg, query_tasks=False)
+            pending = (snapshot.get("pending_skill_changes") or {}).get("pending") or []
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("无法回传", f"读取待回传技能失败：{type(exc).__name__}: {exc}")
+            return
+        if not pending:
+            messagebox.showinfo("无需回传", "未发现工具侧技能修改")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("回传工具侧技能修改")
+        win.transient(self.root)
+        win.bind("<Escape>", lambda _event: win.destroy())
+        can_harvest = True
+        lines = ["以下原因和场景来自模型修改 skill 时自动记录的便签，客户端只负责读取和回传，无需手动填写。"]
+        for item in pending:
+            name = item.get("name") or "未命名技能"
+            tool = item.get("tool") or ""
+            note = item.get("note") or {}
+            if item.get("conflicts"):
+                lines.append(f"\n{name}（{tool}）：存在金库/工具双改冲突，回传时只归档到 sync-conflicts，不覆盖金库。")
+            elif note.get("complete"):
+                lines.append(
+                    f"\n{name}（{tool}）\n  原因：{note.get('reason')}\n  场景：{note.get('scenario')}"
+                    f"\n  便签：{item.get('note_path', '')}"
+                )
+            else:
+                can_harvest = False
+                detail = note.get("error") or "缺少 reason/scenario"
+                lines.append(
+                    f"\n{name}（{tool}）：模型尚未记录修改原因/场景（{detail}）。"
+                    f"\n  请让模型调用 skill_record_change 或 harness skill note 补记；便签位置：{item.get('note_path', '')}"
+                )
+        ttk.Label(win, text="\n".join(lines), wraplength=620, justify="left").pack(
+            anchor="w", padx=14, pady=(12, 8)
+        )
+        buttons = ttk.Frame(win)
+        buttons.pack(anchor="w", padx=14, pady=10)
+        ttk.Button(buttons, text="关闭", command=win.destroy).pack(side="left")
+        harvest_button = ttk.Button(
+            buttons,
+            text="开始回传",
+            command=lambda: (win.destroy(), self._run_async(
+                "回传技能修改", lambda: desktop.harvest_skill_changes(cfg)
+            )),
+        )
+        harvest_button.pack(side="left", padx=8)
+        if not can_harvest:
+            harvest_button.state(["disabled"])
+        win.grab_set()
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - win.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - win.winfo_height()) // 2)
+        win.geometry(f"+{x}+{y}")
 
     def _run_audit(self) -> None:
         cfg = self._collect_config()
@@ -1066,7 +1203,25 @@ class DesktopApp:
 
 
 def run_desktop() -> int:
+    updater.reconcile_startup()
     root = tk.Tk()
+    try:
+        style = ttk.Style(root)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure(".", background="#eef3fb", foreground="#162033")
+        style.configure("TFrame", background="#eef3fb")
+        style.configure("TLabel", background="#eef3fb", foreground="#162033")
+        style.configure("TNotebook", background="#eef3fb", borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(14, 8), background="#dfe8f5", foreground="#334155")
+        style.map("TNotebook.Tab", background=[("selected", "#ffffff")], foreground=[("selected", "#0f172a")])
+        style.configure("TButton", padding=(10, 6), borderwidth=0, background="#e2ebfa", foreground="#162033")
+        style.map("TButton", background=[("active", "#cdddf6"), ("disabled", "#edf1f7")])
+        style.configure("TCheckbutton", background="#eef3fb")
+        style.configure("TRadiobutton", background="#eef3fb")
+        root.configure(background="#eef3fb")
+    except tk.TclError:
+        pass
     try:
         config = desktop.load_config()
     except desktop.DesktopError as exc:

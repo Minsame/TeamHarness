@@ -839,17 +839,18 @@ def test_desktop_gui_tabs_back_entry_and_mode_switch(
         assert app.base_url_var.get() == "https://api.deepseek.com/v1"
         assert app.model_var.get() == "deepseek-chat"
 
-        # 失败结果要显示具体原因（不是只显示“完成”或空错误）
+        # 运行失败要显示具体原因并写入失败观测页，不再弹阻塞错误框
+        errors_before = len(errors)
         app._finish_task("ok", "立即同步", {"ok": False, "message": "不是 Git 仓库：C:/vault"})
-        assert errors and "立即同步失败" == errors[-1][0]
-        assert "不是 Git 仓库：C:/vault" in errors[-1][1]
+        assert len(errors) == errors_before
         result_text = app.result_box.get("1.0", "end")
         assert "立即同步：失败" in result_text and "不是 Git 仓库：C:/vault" in result_text
+        assert "不是 Git 仓库：C:/vault" in app.failure_box.get("1.0", "end")
 
-        # 异常也要带异常类型和具体文本
+        # 异常也要带异常类型和具体文本，并保留在失败收件箱页
         app._finish_task("err", "物化到本机", ("DesktopError: vault 目录不存在：C:/x", "trace"))
-        assert errors[-1][0] == "物化到本机失败"
-        assert "vault 目录不存在" in errors[-1][1]
+        assert len(errors) == errors_before
+        assert "vault 目录不存在" in app.failure_box.get("1.0", "end")
 
         # SSH 公钥入口与公钥弹窗
         assert app.ssh_button.cget("text") == "SSH 公钥"
