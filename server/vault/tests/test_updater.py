@@ -352,6 +352,31 @@ def test_ensure_cli_shim_reports_user_path_read_failure(
     assert str(shim_dir).lower() in os.environ["PATH"].lower().split(os.pathsep)
 
 
+def test_ensure_cli_shim_reports_broadcast_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    (install_dir / "harness.exe").write_bytes(b"cli")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(install_dir / "personal-vault.exe"))
+    monkeypatch.setenv("PATH", r"C:\Windows")
+    shim_dir = tmp_path / "bin"
+    store = FakeUserPath(r"C:\Existing")
+    store.install(monkeypatch)
+
+    def fail_broadcast() -> None:
+        raise OSError("broadcast failed")
+
+    monkeypatch.setattr(updater, "_broadcast_environment_change", fail_broadcast)
+    result = updater.ensure_cli_shim(shim_dir)
+    assert result["user_path_updated"] is True
+    assert result["user_path_configured"] is True
+    assert "广播 PATH 变更失败" in result["path_error"]
+    assert store.writes == [(rf"C:\Existing;{shim_dir}", 2)]
+    assert str(shim_dir).lower() in os.environ["PATH"].lower().split(os.pathsep)
+
+
 def test_hash_mismatch_rejects_package(tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_dir = tmp_path / "install"
     install_dir.mkdir()
