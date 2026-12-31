@@ -346,6 +346,54 @@ def test_refresh_token_status_reports_read_error(monkeypatch: pytest.MonkeyPatch
     assert var.value == "平台令牌读取失败：denied"
 
 
+def test_token_write_failure_reports_partial_save(
+    app_home: Path, isolated_platform_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.vault import desktop_ui
+
+    class _Var:
+        def __init__(self, value: str = "") -> None:
+            self.value = value
+
+        def get(self) -> str:
+            return self.value
+
+    target = platform_tokens.platform_env_file()
+    target.mkdir(parents=True, exist_ok=True)
+    app = object.__new__(desktop_ui.DesktopApp)
+    app.mode = desktop.MODE_CLIENT
+    app.config = desktop.DesktopConfig(account="alice", mode=desktop.MODE_CLIENT)
+    app.account_var = _Var("alice")
+    app.vault_url_var = _Var("https://example.com/new.git")
+    app.local_root_var = _Var("")
+    app.remote_var = _Var("origin")
+    app.softwares_var = _Var("")
+    app.contribution_mode_var = _Var(contribution.MODE_DIRECT)
+    app.fork_url_var = _Var("")
+    app.contributor_account_var = _Var("")
+    app.gitee_token_var = _Var("valid-token")
+    app.github_token_var = _Var("")
+    messages: list[str] = []
+    errors: list[tuple[str, str]] = []
+    app._set_form_message = lambda text, **kwargs: messages.append(text)
+    app._append_result = lambda text: messages.append(text)
+    monkeypatch.setattr(
+        desktop_ui.messagebox,
+        "showerror",
+        lambda title, text: errors.append((title, text)),
+    )
+    monkeypatch.setattr(
+        platform_tokens, "read_platform_tokens", lambda: {"GITEE_TOKEN": "", "GITHUB_TOKEN": ""}
+    )
+    saved = desktop_ui.DesktopApp._save_config_internal(app)
+    assert saved is not None
+    loaded = desktop.load_config()
+    assert loaded is not None and loaded.vault_url == "https://example.com/new.git"
+    assert app.config.vault_url == "https://example.com/new.git"
+    assert messages and "配置已保存" in messages[0] and "平台令牌保存失败" in messages[0]
+    assert errors and errors[0][0] == "平台令牌错误" and "平台令牌写入失败" in errors[0][1]
+
+
 def test_platform_env_bom_and_unreadable_file_errors(
     app_home: Path, isolated_platform_env: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

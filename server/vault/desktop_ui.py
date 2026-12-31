@@ -757,11 +757,18 @@ class DesktopApp:
             return None
         try:
             saved = desktop.save_config(cfg)
-            token_note = desktop_config_ui.save_platform_tokens_from_ui(self)
         except (desktop.DesktopError, ValueError) as exc:
             self._reject_config_save(exc)
             return None
         self.config = saved
+        try:
+            token_note = desktop_config_ui.save_platform_tokens_from_ui(self)
+        except (desktop.DesktopError, ValueError) as exc:
+            message = f"配置已保存：{desktop.config_path()}；平台令牌保存失败：{exc}"
+            self._set_form_message(message, error=True)
+            self._append_result(message)
+            messagebox.showerror("平台令牌错误", str(exc))
+            return saved
         message = f"配置已保存：{desktop.config_path()}{token_note}"
         self._set_form_message(message)
         self._append_result(message)
