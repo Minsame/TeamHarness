@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from server.vault import git_ops, sync_config
+from server.vault.layout import CONFIG_DIR, VAULT_CONFIG_FILENAME, repair_core_files
 
 # 冲突留档目录（相对 vault 根）。它属于本地审计材料，不该随仓库传播，
 # 所以 layout 会把它写进 .gitignore。
@@ -539,6 +540,12 @@ def sync(
     """
     base = Path(root)
     result = SyncResult(dry_run=dry_run)
+    if not dry_run and (base / CONFIG_DIR / VAULT_CONFIG_FILENAME).is_file():
+        repaired = repair_core_files(base)
+        if repaired:
+            result.steps.append(
+                SyncStep("核心引导", True, "已自动补回：" + "、".join(repaired))
+            )
     disabled = sync_config.disabled_projects(base)
     result.disabled_projects = sorted(disabled)
 

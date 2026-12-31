@@ -4,7 +4,8 @@
 并交由隐藏的临时 PowerShell 脚本在当前进程退出后替换程序文件。
 
 边界：
-- 只更新 `personal-vault.exe` 与 `_internal`，不碰金库目录、profile、缓存。
+- 只更新 `personal-vault.exe`、`harness.exe` 与 `_internal`，不碰金库目录、profile、缓存。
+- 启动时维护 `%USERPROFILE%\\.local\\bin\\harness.cmd`，让 CLI 入口进入 PATH。
 - 不注册系统计划任务或服务；检查由桌面端应用内调度器触发。
 - 不保存私有仓库凭据；公开 Release 使用匿名读取。
 """
@@ -28,12 +29,15 @@ from pathlib import Path
 from typing import Any, Callable
 from server.vault.paths import app_home
 
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.1.2"
 DEFAULT_REPO = "Minsame/TeamHarness"
 ASSET_NAME = "personal-vault-windows.zip"
 MANIFEST_NAME = "latest.json"
 UPDATE_DIRNAME = "update"
 EXPECTED_EXE = "personal-vault.exe"
+CLI_EXE = "harness.exe"
+CLI_SHIM_NAME = "harness.cmd"
+CLI_SHIM_DIR = Path.home() / ".local" / "bin"
 REQUEST_TIMEOUT = 30
 DOWNLOAD_CHUNK = 64 * 1024
 MAX_BACKUPS = 2
@@ -273,6 +277,8 @@ def _extract_verified(zip_path: Path, dest: Path) -> None:
         archive.extractall(dest)
     if not (dest / EXPECTED_EXE).is_file():
         raise UpdaterError("更新包缺少顶层 personal-vault.exe")
+    if not (dest / CLI_EXE).is_file():
+        raise UpdaterError("更新包缺少顶层 harness.exe")
     if not (dest / "_internal").is_dir():
         raise UpdaterError("更新包缺少顶层 _internal 目录")
 
@@ -287,12 +293,37 @@ def _prune_backups(backup_root: Path) -> None:
 def _backup_current(install_dir: Path, backup_root: Path) -> Path:
     backup_dir = backup_root / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     backup_dir.mkdir(parents=True, exist_ok=True)
-    for name in (EXPECTED_EXE, "_internal"):
+    for name in (EXPECTED_EXE, CLI_EXE, "_internal"):
         source = install_dir / name
         if source.exists():
             shutil.copytree(source, backup_dir / name) if source.is_dir() else shutil.copy2(source, backup_dir / name)
     _prune_backups(backup_root)
     return backup_dir
+
+
+def ensure_cli_shim(shim_dir: Path | None = None) -> dict[str, Any]:
+    """在用户 PATH 目录维护 harness.cmd，指向当前安装目录的 harness.exe。"""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return {"ok": True, "status": "skipped", "message": "仅 Windows 冻结包需要 CLI 入口"}
+    install_dir = Path(sys.executable).resolve().parent
+    harness_exe = install_dir / CLI_EXE
+    if not harness_exe.is_file():
+        return {"ok": True, "status": "missing-cli", "message": f"未找到 {harness_exe}"}
+    target_dir = shim_dir or CLI_SHIM_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    shim_path = target_dir / CLI_SHIM_NAME
+    content = f'@echo off\r\n"{harness_exe}" %*\r\n'
+    previous = (
+        shim_path.read_bytes().decode("utf-8", errors="replace")
+        if shim_path.is_file()
+        else ""
+    )
+    status = "unchanged" if previous == content else ("updated" if previous else "created")
+    if status != "unchanged":
+        shim_path.write_text(content, encoding="utf-8", newline="")
+    path_entries = [entry.strip().rstrip("\\/").lower() for entry in os.environ.get("PATH", "").split(os.pathsep)]
+    on_path = str(target_dir).rstrip("\\/").lower() in path_entries
+    return {"ok": True, "status": status, "path": str(shim_path), "on_path": on_path}
 
 
 def _write_pending(update_root: Path, payload: dict[str, Any]) -> Path:
@@ -369,12 +400,15 @@ $install = [string]$pending.install_dir
 $backup = [string]$pending.backup_dir
 $staged = [string]$pending.staging_dir
 $exe = Join-Path $install 'personal-vault.exe'
+$cli = Join-Path $install 'harness.exe'
 $internal = Join-Path $install '_internal'
 
 try {
     Remove-Item $exe -Force -ErrorAction SilentlyContinue
+    Remove-Item $cli -Force -ErrorAction SilentlyContinue
     Remove-Item $internal -Recurse -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $staged 'personal-vault.exe') $install -Force
+    Copy-Item (Join-Path $staged 'harness.exe') $install -Force
     Copy-Item (Join-Path $staged '_internal') $install -Recurse -Force
     @{ status = 'applied'; applied_at = (Get-Date).ToString('o') } | ConvertTo-Json |
         Set-Content (Join-Path $root 'applied.json') -Encoding UTF8
@@ -382,8 +416,12 @@ try {
 } catch {
     if (Test-Path (Join-Path $backup 'personal-vault.exe')) {
         Remove-Item $exe -Force -ErrorAction SilentlyContinue
+        Remove-Item $cli -Force -ErrorAction SilentlyContinue
         Remove-Item $internal -Recurse -Force -ErrorAction SilentlyContinue
         Copy-Item (Join-Path $backup 'personal-vault.exe') $install -Force
+        if (Test-Path (Join-Path $backup 'harness.exe')) {
+            Copy-Item (Join-Path $backup 'harness.exe') $install -Force
+        }
         Copy-Item (Join-Path $backup '_internal') $install -Recurse -Force
     }
     @{ status = 'failed'; error = $_.Exception.Message } | ConvertTo-Json |
@@ -467,11 +505,14 @@ def run_auto_update(config: Any, *, opener: Opener | None = None, launcher: Laun
 __all__ = [
     "APP_VERSION",
     "ASSET_NAME",
+    "CLI_EXE",
+    "CLI_SHIM_NAME",
     "ReleaseManifest",
     "UpdaterError",
     "check_for_update",
     "current_version",
     "eligible_for_update",
+    "ensure_cli_shim",
     "is_newer",
     "prepare_update",
     "reconcile_startup",

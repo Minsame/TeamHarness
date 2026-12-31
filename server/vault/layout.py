@@ -441,6 +441,15 @@ distilled/
 *.local.yaml
 """
 
+# 核心引导文件：缺失或为空时由 repair_core_files 从内置模板补回
+CORE_GUIDE_FILES: tuple[tuple[str, str], ...] = (
+    (ENTRY_GUIDE_RELPATH, ENTRY_GUIDE_TEMPLATE),
+    (HARNESS_README_PATH, HARNESS_README),
+    (RECORDING_SKILL_RELPATH, RECORDING_SKILL_TEMPLATE),
+    (CURATION_SKILL_RELPATH, CURATION_SKILL_TEMPLATE),
+    (ONTOLOGY_SKILL_RELPATH, ONTOLOGY_SKILL_TEMPLATE),
+)
+
 
 @dataclass
 class LayoutResult:
@@ -500,6 +509,27 @@ def vault_config_content(account: str) -> str:
         },
     }
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+
+def repair_core_files(root: Path | str) -> list[str]:
+    """补回缺失或内容为空的核心引导文件，返回本次修复的相对路径。
+
+    只处理内置模板文件，非空文件保持原样，避免覆盖用户或模型手工维护的内容。
+    """
+    base = Path(root)
+    repaired: list[str] = []
+    for rel, content in CORE_GUIDE_FILES:
+        target = base / rel
+        if target.is_file():
+            try:
+                if target.read_text(encoding="utf-8", errors="replace").strip():
+                    continue
+            except OSError as exc:
+                raise OSError(f"无法读取核心引导文件：{target}") from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="\n")
+        repaired.append(rel)
+    return repaired
 
 
 def _write_if_missing(path: Path, content: str, *, result: LayoutResult) -> None:
@@ -564,6 +594,7 @@ def ensure_layout(root: Path | str, *, account: str) -> LayoutResult:
             result=result,
         )
 
+    result.created_files.extend(repair_core_files(base))
     return result
 
 
@@ -632,6 +663,7 @@ def vault_summary(root: Path | str) -> dict[str, Any]:
 
 __all__ = [
     "CONFIG_DIR",
+    "CORE_GUIDE_FILES",
     "DEFAULT_GITATTRIBUTES",
     "DEFAULT_GITIGNORE",
     "DEFAULT_IDENTITY",
@@ -653,6 +685,7 @@ __all__ = [
     "VAULT_DIRS",
     "ensure_layout",
     "ensure_project",
+    "repair_core_files",
     "vault_config_content",
     "vault_summary",
 ]

@@ -78,6 +78,31 @@ def test_remote_ahead_fast_forwards(remote_repo: Path, tmp_path: Path) -> None:
     assert (machine_b / "harness" / "rules" / "R043.md").is_file()
 
 
+def test_sync_repairs_empty_core_files_before_commit(remote_repo: Path, tmp_path: Path) -> None:
+    """同步前发现核心引导文件为空会自动补模板，并随本次同步提交推送。"""
+    machine_a, _ = _init_pair(remote_repo, tmp_path)
+    seed_commit(
+        machine_a,
+        {
+            ".teamharness/vault.yaml": "account: alice\n",
+            "AGENTS.md": "",
+            "harness/skills/vault-recording.md": " \n",
+        },
+        message="break core docs",
+    )
+
+    result = sync(machine_a)
+
+    assert result.ok
+    assert any(step.name == "核心引导" and step.ok for step in result.steps)
+    assert (machine_a / "AGENTS.md").read_text(encoding="utf-8").startswith("# 个人金库协作入口")
+    assert (machine_a / "harness" / "skills" / "vault-recording.md").stat().st_size > 100
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=machine_a, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert status == ""
+
+
 def test_diverged_different_files_merges_both(remote_repo: Path, tmp_path: Path) -> None:
     """两侧改不同文件 → 双向合并，两边内容都在。"""
     machine_a, machine_b = _init_pair(remote_repo, tmp_path)

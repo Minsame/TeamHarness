@@ -5,6 +5,7 @@
 #   uv run --extra tray pyinstaller deploy/vault_desktop.spec --noconfirm --clean
 # 产物：
 #   dist/personal-vault/personal-vault.exe（无控制台窗口，按目录分发）
+#   dist/personal-vault/harness.exe（控制台 CLI，供 PATH 中的 harness.cmd 调用）
 
 import os
 
@@ -18,6 +19,7 @@ a = Analysis(
     hiddenimports=[
         'server.vault.desktop',
         'server.vault.desktop_ui',
+        'server.vault.cli',
         'server.vault.desktop_background',
         'server.vault.desktop_legacy',
         'server.vault.desktop_scheduler',
@@ -94,8 +96,23 @@ exe = EXE(
     disable_windowed_traceback=False,
 )
 
+cli_exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name='harness',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    console=True,
+    disable_windowed_traceback=False,
+)
+
 coll = COLLECT(
     exe,
+    cli_exe,
     a.binaries,
     a.datas,
     strip=False,

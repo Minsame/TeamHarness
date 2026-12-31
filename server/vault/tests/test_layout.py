@@ -16,6 +16,7 @@ from server.vault.layout import (
     INDEX_FILENAME,
     VAULT_DIRS,
     ensure_layout,
+    repair_core_files,
     vault_summary,
 )
 
@@ -166,3 +167,34 @@ def test_summary_on_missing_dir(tmp_path: Path) -> None:
     assert summary["harness_total"] == 0
     assert summary["projects"] == []
     assert all(summary["harness"][s] == 0 for s in HARNESS_SECTIONS)
+
+
+def test_repair_core_files_restores_missing_and_empty_only(vault_root: Path) -> None:
+    """核心引导文件缺失或为空白时补回模板，非空自定义内容保持原样。"""
+    ensure_layout(vault_root, account="alice")
+    custom_agents = "# 用户自定义入口\n"
+    (vault_root / "AGENTS.md").write_text(custom_agents, encoding="utf-8")
+    (vault_root / "harness" / "README.md").write_text("  \n\t", encoding="utf-8")
+    (vault_root / "harness" / "skills" / "vault-recording.md").unlink()
+
+    repaired = repair_core_files(vault_root)
+
+    assert repaired == ["harness/README.md", "harness/skills/vault-recording.md"]
+    assert (vault_root / "AGENTS.md").read_text(encoding="utf-8") == custom_agents
+    assert (vault_root / "harness" / "README.md").stat().st_size > 100
+    assert b"\r\n" not in (vault_root / "harness" / "README.md").read_bytes()
+    assert "TeamHarness 个人金库日常记录 Skill" in (
+        vault_root / "harness" / "skills" / "vault-recording.md"
+    ).read_text(encoding="utf-8")
+    assert repair_core_files(vault_root) == []
+
+
+def test_ensure_layout_repairs_emptied_entry_guide(vault_root: Path) -> None:
+    """已有 vault 的 AGENTS.md 被清空后，ensure_layout 会补回模板。"""
+    ensure_layout(vault_root, account="alice")
+    (vault_root / "AGENTS.md").write_text("", encoding="utf-8")
+
+    result = ensure_layout(vault_root, account="alice")
+
+    assert "AGENTS.md" in result.created_files
+    assert (vault_root / "AGENTS.md").read_text(encoding="utf-8").startswith("# 个人金库协作入口")

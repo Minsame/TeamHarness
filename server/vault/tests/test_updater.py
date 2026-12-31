@@ -48,10 +48,12 @@ def make_opener(payloads: dict[str, bytes]) -> Any:
     return opener
 
 
-def sample_zip() -> bytes:
+def sample_zip(*, include_cli: bool = True) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("personal-vault.exe", b"new-exe")
+        if include_cli:
+            archive.writestr("harness.exe", b"new-cli")
         archive.writestr("_internal/runtime.txt", b"runtime")
     return buffer.getvalue()
 
@@ -133,6 +135,7 @@ def test_prepare_update_backs_up_and_preserves_data(
     internal.mkdir(parents=True)
     vault.mkdir(parents=True)
     (install_dir / "personal-vault.exe").write_bytes(b"old-exe")
+    (install_dir / "harness.exe").write_bytes(b"old-cli")
     (internal / "old.txt").write_text("old runtime", encoding="utf-8")
     (vault / "data.md").write_text("keep", encoding="utf-8")
 
@@ -159,8 +162,39 @@ def test_prepare_update_backs_up_and_preserves_data(
     pending = json.loads((app_home / "update" / "pending.json").read_text(encoding="utf-8"))
     assert Path(pending["backup_dir"]).is_dir()
     assert (Path(pending["backup_dir"]) / "personal-vault.exe").is_file()
+    assert (Path(pending["backup_dir"]) / "harness.exe").is_file()
     assert (vault / "data.md").read_text(encoding="utf-8") == "keep"
     assert (Path(pending["staging_dir"]) / "_internal" / "runtime.txt").is_file()
+    assert (Path(pending["staging_dir"]) / "harness.exe").is_file()
+    apply_script = (app_home / "update" / "apply.ps1").read_text(encoding="utf-8")
+    assert "harness.exe" in apply_script
+
+
+def test_package_missing_cli_is_rejected(tmp_path: Path) -> None:
+    archive = tmp_path / "missing-cli.zip"
+    archive.write_bytes(sample_zip(include_cli=False))
+    with pytest.raises(updater.UpdaterError, match="harness.exe"):
+        updater._extract_verified(archive, tmp_path / "out")
+
+
+def test_ensure_cli_shim_creates_and_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    (install_dir / "harness.exe").write_bytes(b"cli")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(install_dir / "personal-vault.exe"))
+    shim_dir = tmp_path / "bin"
+
+    first = updater.ensure_cli_shim(shim_dir)
+    content = (shim_dir / "harness.cmd").read_text(encoding="utf-8")
+    assert first["status"] == "created"
+    assert str(install_dir / "harness.exe") in content
+    assert "%*" in content
+
+    second = updater.ensure_cli_shim(shim_dir)
+    assert second["status"] == "unchanged"
 
 
 def test_hash_mismatch_rejects_package(tmp_path: Path, app_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

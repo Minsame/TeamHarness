@@ -1,7 +1,7 @@
 """生成 Windows 桌面更新包与 `latest.json`。
 
-输入是 PyInstaller COLLECT 输出目录（`personal-vault.exe` + `_internal`）；
-输出 zip 只包含这两项，避免把本机金库、profile 或缓存发布出去。
+输入是 PyInstaller COLLECT 输出目录（`personal-vault.exe`、`harness.exe` + `_internal`）；
+输出 zip 只包含这三项，避免把本机金库、profile 或缓存发布出去。
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from pathlib import Path
 
 ASSET_NAME = "personal-vault-windows.zip"
 EXPECTED_EXE = "personal-vault.exe"
+CLI_EXE = "harness.exe"
 INTERNAL_DIR = "_internal"
 DEFAULT_REPO = "Minsame/TeamHarness"
 
@@ -30,14 +31,18 @@ def sha256_file(path: Path) -> str:
 
 def build_zip(source_dir: Path, zip_path: Path) -> None:
     exe = source_dir / EXPECTED_EXE
+    cli_exe = source_dir / CLI_EXE
     internal = source_dir / INTERNAL_DIR
     if not exe.is_file():
         raise SystemExit(f"缺少可执行文件：{exe}")
+    if not cli_exe.is_file():
+        raise SystemExit(f"缺少 CLI 可执行文件：{cli_exe}")
     if not internal.is_dir():
         raise SystemExit(f"缺少运行时目录：{internal}")
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.write(exe, EXPECTED_EXE)
+        archive.write(cli_exe, CLI_EXE)
         for file in internal.rglob("*"):
             if file.is_file():
                 archive.write(file, f"{INTERNAL_DIR}/{file.relative_to(internal)}")
