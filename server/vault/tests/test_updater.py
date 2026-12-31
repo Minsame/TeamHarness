@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,33 @@ def test_update_repo_env_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         updater.update_repo()
 
 
+def test_system_proxies_falls_back_to_registry_when_env_has_unrelated_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        urllib.request,
+        "getproxies_environment",
+        lambda: {"doubao_office_forward": "https://example.local/proxy"},
+    )
+    monkeypatch.setattr(
+        urllib.request,
+        "getproxies_registry",
+        lambda: {"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897", "ftp": "ftp://x"},
+        raising=False,
+    )
+    assert updater._system_proxies() == {
+        "http": "http://127.0.0.1:7897",
+        "https": "http://127.0.0.1:7897",
+    }
+
+
+def test_system_proxies_prefers_standard_env_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(urllib.request, "getproxies_environment", lambda: {"https": "http://env-proxy:8080"})
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert updater._system_proxies() == {"https": "http://env-proxy:8080"}
+
+
 def test_disabled_and_dev_environment_skip_network() -> None:
     result = updater.check_for_update(enabled=False)
     assert result["status"] == "disabled"
@@ -99,11 +127,9 @@ def test_disabled_and_dev_environment_skip_network() -> None:
 def test_check_newer_release_with_injected_opener(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "argv", ["personal-vault.exe"])
-    release = {"assets": [{"name": updater.MANIFEST_NAME, "browser_download_url": "https://example.local/latest.json"}]}
     manifest = manifest_dict(sha256="0" * 64, size=1)
     opener = make_opener({
-        updater._release_api_url(): json.dumps(release).encode(),
-        "https://example.local/latest.json": json.dumps(manifest).encode(),
+        updater._manifest_url(): json.dumps(manifest).encode(),
     })
 
     result = updater.check_for_update(enabled=True, opener=opener)
@@ -112,14 +138,30 @@ def test_check_newer_release_with_injected_opener(monkeypatch: pytest.MonkeyPatc
     assert result["latest_version"] == "0.2.0"
 
 
+def test_check_uses_direct_manifest_without_rate_limited_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "argv", ["personal-vault.exe"])
+    manifest = manifest_dict(sha256="0" * 64, size=1)
+
+    def opener(req: Any, timeout: int = 30) -> FakeResponse:
+        if "api.github.com" in req.full_url:
+            raise AssertionError("更新检查不应访问受限流影响的 GitHub API")
+        assert req.full_url == updater._manifest_url()
+        return FakeResponse(json.dumps(manifest).encode())
+
+    result = updater.check_for_update(enabled=True, opener=opener)
+    assert result["status"] == "update-available"
+    assert result["latest_version"] == "0.2.0"
+
+
 def test_incompatible_remote_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    release = {"assets": [{"name": updater.MANIFEST_NAME, "browser_download_url": "https://example.local/latest.json"}]}
     manifest = manifest_dict(sha256="0" * 64, size=1)
     manifest["min_client"] = "0.9.0"
     opener = make_opener({
-        updater._release_api_url(): json.dumps(release).encode(),
-        "https://example.local/latest.json": json.dumps(manifest).encode(),
+        updater._manifest_url(): json.dumps(manifest).encode(),
     })
 
     result = updater.check_for_update(enabled=True, opener=opener)

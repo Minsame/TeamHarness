@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 from server.vault.paths import app_home
 
-APP_VERSION = "0.1.2"
+APP_VERSION = "0.1.3"
 DEFAULT_REPO = "Minsame/TeamHarness"
 ASSET_NAME = "personal-vault-windows.zip"
 MANIFEST_NAME = "latest.json"
@@ -132,13 +132,37 @@ def is_newer(candidate: str, baseline: str) -> bool:
     return parse_version(candidate) > parse_version(baseline)
 
 
-def _release_api_url() -> str:
+def _manifest_url() -> str:
+    """使用 Release 资产直链读取清单，避免匿名 API 的每小时限流。"""
+
     owner, name = update_repo()
-    return f"https://api.github.com/repos/{owner}/{name}/releases/latest"
+    return f"https://github.com/{owner}/{name}/releases/latest/download/{MANIFEST_NAME}"
+
+
+def _system_proxies() -> dict[str, str]:
+    """读取标准代理环境变量；被无关变量占用或未设置时回退 Windows 系统代理。"""
+
+    env = urllib.request.getproxies_environment()
+    usable = {key: str(env[key]) for key in ("http", "https") if env.get(key)}
+    if usable:
+        return usable
+    if sys.platform == "win32":
+        getter = getattr(urllib.request, "getproxies_registry", None)
+        if getter is not None:
+            registry = getter()
+            return {key: str(registry[key]) for key in ("http", "https") if registry.get(key)}
+    return {}
+
+
+def _urlopen(req: urllib.request.Request, timeout: int = REQUEST_TIMEOUT) -> Any:
+    proxies = _system_proxies()
+    if proxies:
+        return urllib.request.build_opener(urllib.request.ProxyHandler(proxies)).open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def _request_json(url: str, *, opener: Opener | None = None) -> Any:
-    opener = opener or urllib.request.urlopen
+    opener = opener or _urlopen
     req = urllib.request.Request(
         url,
         headers={
@@ -158,15 +182,6 @@ def _request_json(url: str, *, opener: Opener | None = None) -> Any:
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise UpdaterError(f"网络查询更新失败：{exc}") from None
     return json.loads(raw) if raw else None
-
-
-def _asset_url(release: dict[str, Any], name: str) -> str:
-    for asset in release.get("assets") or []:
-        if not isinstance(asset, dict):
-            continue
-        if str(asset.get("name") or "") == name:
-            return str(asset.get("browser_download_url") or asset.get("url") or "")
-    raise UpdaterError(f"Release 中未找到产物：{name}")
 
 
 def _manifest_from_data(data: dict[str, Any]) -> ReleaseManifest:
@@ -207,7 +222,7 @@ def _manifest_from_data(data: dict[str, Any]) -> ReleaseManifest:
 
 
 def _download(url: str, dest: Path, *, opener: Opener | None = None) -> None:
-    opener = opener or urllib.request.urlopen
+    opener = opener or _urlopen
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "TeamHarness-Updater", "Accept": "application/octet-stream"},
@@ -233,14 +248,9 @@ def check_for_update(*, enabled: bool, opener: Opener | None = None) -> dict[str
     if not eligible_for_update():
         return {"ok": True, "status": "skipped", "current_version": current, "message": "当前环境不执行自更新"}
 
-    release = _request_json(_release_api_url(), opener=opener)
-    if not isinstance(release, dict):
-        return {"ok": True, "status": "up-to-date", "current_version": current, "message": "暂无公开 Release"}
-
-    manifest_url = _asset_url(release, MANIFEST_NAME)
-    manifest_data = _request_json(manifest_url, opener=opener)
+    manifest_data = _request_json(_manifest_url(), opener=opener)
     if not isinstance(manifest_data, dict):
-        raise UpdaterError("Release 清单内容为空")
+        return {"ok": True, "status": "up-to-date", "current_version": current, "message": "暂无公开 Release"}
     manifest = _manifest_from_data(manifest_data)
 
     if not is_newer(manifest.version, current):
