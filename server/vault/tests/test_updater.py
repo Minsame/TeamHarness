@@ -485,6 +485,33 @@ def test_desktop_startup_logs_cli_shim_exception_and_continues(
     assert logs == ["[startup] cli_shim_failed shim boom", "[startup] repaired_core_files AGENTS.md"]
 
 
+def test_desktop_startup_repairs_missing_core_file_in_real_repo(
+    app_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.vault import service
+    from server.vault.git_ops import init_repo
+
+    entry = _load_desktop_entry()
+    vault = tmp_path / "vault"
+    init_repo(vault)
+    cfg = desktop.DesktopConfig(
+        mode=desktop.MODE_CLIENT,
+        account="alice",
+        local_root=str(vault),
+    )
+    desktop.save_config(cfg)
+    assert not (vault / "AGENTS.md").exists()
+    logs: list[str] = []
+    monkeypatch.setattr(updater, "ensure_cli_shim", lambda: {"ok": True, "path_error": ""})
+    monkeypatch.setattr(service, "_append_log", logs.append)
+
+    entry._desktop_startup()
+
+    assert (vault / "AGENTS.md").is_file()
+    assert (vault / "AGENTS.md").read_text(encoding="utf-8").strip()
+    assert any(line.startswith("[startup] repaired_core_files ") for line in logs)
+
+
 def test_desktop_startup_does_not_poison_uninitialized_vault(
     app_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
