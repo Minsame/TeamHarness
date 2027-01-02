@@ -512,6 +512,44 @@ def test_desktop_startup_repairs_missing_core_file_in_real_repo(
     assert any(line.startswith("[startup] repaired_core_files ") for line in logs)
 
 
+def test_desktop_startup_migrates_legacy_skills_and_keeps_ontology(
+    app_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """实机启动入口把旧平铺技能迁成目录式并升级入口文档，用户本体文档保留。"""
+    import shutil
+
+    from server.vault import service
+    from server.vault.git_ops import init_repo
+
+    entry = _load_desktop_entry()
+    vault = tmp_path / "vault"
+    init_repo(vault)
+    fixture = Path(__file__).parent / "fixtures" / "legacy_v0_1_7"
+    shutil.copytree(fixture, vault, dirs_exist_ok=True)
+    ontology = vault / "harness" / "references" / "personal-ontology.md"
+    ontology.parent.mkdir(parents=True, exist_ok=True)
+    ontology.write_text("# 用户自定义本体\n", encoding="utf-8")
+    cfg = desktop.DesktopConfig(
+        mode=desktop.MODE_CLIENT,
+        account="alice",
+        local_root=str(vault),
+    )
+    desktop.save_config(cfg)
+    logs: list[str] = []
+    monkeypatch.setattr(updater, "ensure_cli_shim", lambda: {"ok": True, "path_error": ""})
+    monkeypatch.setattr(service, "_append_log", logs.append)
+
+    entry._desktop_startup()
+
+    assert not (vault / "harness/skills/vault-recording.md").exists()
+    assert not (vault / "harness/skills/vault-curation.md").exists()
+    assert (vault / "harness/skills/vault-recording/SKILL.md").is_file()
+    assert (vault / "harness/skills/vault-curation/references/self-check.md").is_file()
+    assert "默认只读写本机金库" in (vault / "AGENTS.md").read_text(encoding="utf-8")
+    assert ontology.read_text(encoding="utf-8") == "# 用户自定义本体\n"
+    assert any(line.startswith("[startup] repaired_core_files ") for line in logs)
+
+
 def test_desktop_startup_does_not_poison_uninitialized_vault(
     app_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

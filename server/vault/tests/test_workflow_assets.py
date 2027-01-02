@@ -19,8 +19,13 @@ def test_layout_creates_entry_guide_and_project_section(vault_root: Path) -> Non
     assert "vault-recording" in text
     assert "harness project init" in text
     assert "requests/<device_id>" in text
-    recording = (vault_root / "harness/skills/vault-recording.md").read_text(encoding="utf-8")
+    recording = (vault_root / "harness/skills/vault-recording/references/recording-types.md").read_text(encoding="utf-8")
     assert "项目接入与项目级内容" in recording
+    listed = {item.name: item for item in skills.list_skills(vault_root)}
+    assert listed["vault-recording"].kind == "directory"
+    assert listed["vault-recording"].version == "2"
+    assert listed["vault-curation"].kind == "directory"
+    assert "README" not in listed
 
 
 def test_project_init_registers_index_and_is_idempotent(vault_root: Path) -> None:

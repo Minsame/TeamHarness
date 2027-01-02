@@ -201,7 +201,10 @@ def harness_files(root: Path | str) -> list[tuple[str, Path]]:
         if not section_dir.is_dir():
             continue
         flat_files = sorted(
-            p for p in section_dir.glob("*.md") if p.is_file()
+            p
+            for p in section_dir.glob("*.md")
+            if p.is_file()
+            and not (section == "skills" and p.name.lower() == "readme.md")
         )
         for path in flat_files:
             try:
@@ -302,6 +305,7 @@ def _materialize_one(
     if not isinstance(previous_files, dict):
         previous_files = {}
     managed: dict[str, Any] = {}
+    private_existing: dict[str, bool] = {}
 
     for section, source_path in files:
         rel_source = str(source_path.relative_to(root)).replace("\\", "/")
@@ -329,12 +333,14 @@ def _materialize_one(
         private_source = host_slots.lookup_slot(root, software, slot) if slot else None
         if private_source is not None:
             is_directory = len(rel_source_in_section.parts) > 1
-            private_root = target_base / section / slot
-            exists_private = (
-                private_root.is_dir() if is_directory else target_path.is_file()
-            )
-            if exists_private:
-                # 宿主侧已有专有版本：保留它，公库同名件不覆盖，也不计入托管清单。
+            private_key = f"{section}/{slot}"
+            if private_key not in private_existing:
+                private_root = target_base / section / slot
+                private_existing[private_key] = (
+                    private_root.is_dir() if is_directory else private_root.is_file()
+                )
+            if private_existing[private_key]:
+                # 宿主侧原本已有专有版本（在本次物化写入前判定）：保留它，公库同名件不覆盖，也不计入托管清单。
                 # 目标缺失时不跳过，回退物化公库件作为兜底。
                 lineage = f"（公库血缘：{private_source}）" if private_source else ""
                 report.actions.append(

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "teamharness"
-version = "0.1.7"
+version = "0.1.8"
 description = "TeamHarness — 团队级 AI 协作资产共享平台"
 requires-python = ">=3.11"
 readme = "TECH_PROPOSAL.md"

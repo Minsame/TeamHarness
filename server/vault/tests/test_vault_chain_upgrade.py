@@ -46,6 +46,10 @@ def test_entry_skill_has_live_path_and_refreshes(tmp_path: Path) -> None:
     assert str(vault_a.resolve()) in text
     assert "AGENTS.md" in text
     assert "不存项目规则" in text
+    assert "禁止自行执行" in text or "不得自行执行" in text
+    assert "harness sync" in text and "main" in text
+    assert "harness mcp setup" in text
+    assert "vault-recording/SKILL.md" in text and "vault-curation/SKILL.md" in text
     again = entry_skill.write_entry_skill(vault_a, targets=[target])
     assert again["written"] == 0
     refreshed = entry_skill.write_entry_skill(vault_b, targets=[target])

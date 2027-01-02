@@ -175,16 +175,16 @@ def test_repair_core_files_restores_missing_and_empty_only(vault_root: Path) -> 
     custom_agents = "# 用户自定义入口\n"
     (vault_root / "AGENTS.md").write_text(custom_agents, encoding="utf-8")
     (vault_root / "harness" / "README.md").write_text("  \n\t", encoding="utf-8")
-    (vault_root / "harness" / "skills" / "vault-recording.md").unlink()
+    (vault_root / "harness" / "skills" / "vault-recording" / "SKILL.md").unlink()
 
     repaired = repair_core_files(vault_root)
 
-    assert repaired == ["harness/README.md", "harness/skills/vault-recording.md"]
+    assert repaired == ["harness/README.md", "harness/skills/vault-recording/SKILL.md"]
     assert (vault_root / "AGENTS.md").read_text(encoding="utf-8") == custom_agents
     assert (vault_root / "harness" / "README.md").stat().st_size > 100
     assert b"\r\n" not in (vault_root / "harness" / "README.md").read_bytes()
     assert "TeamHarness 个人金库日常记录 Skill" in (
-        vault_root / "harness" / "skills" / "vault-recording.md"
+        vault_root / "harness" / "skills" / "vault-recording" / "SKILL.md"
     ).read_text(encoding="utf-8")
     assert repair_core_files(vault_root) == []
 
@@ -198,3 +198,111 @@ def test_ensure_layout_repairs_emptied_entry_guide(vault_root: Path) -> None:
 
     assert "AGENTS.md" in result.created_files
     assert (vault_root / "AGENTS.md").read_text(encoding="utf-8").startswith("# 个人金库协作入口")
+
+
+def _copy_legacy_fixture(target: Path) -> None:
+    import shutil
+
+    fixture = Path(__file__).parent / "fixtures" / "legacy_v0_1_7"
+    shutil.copytree(fixture, target, dirs_exist_ok=True)
+
+
+def test_layout_creates_directory_skills_and_skills_readme(vault_root: Path) -> None:
+    """新骨架使用目录式渐进披露技能，并生成 skills/README.md 说明。"""
+    ensure_layout(vault_root, account="alice")
+
+    assert (vault_root / "harness/skills/README.md").is_file()
+    assert not (vault_root / "harness/skills/vault-recording.md").exists()
+    assert not (vault_root / "harness/skills/vault-curation.md").exists()
+    for rel in (
+        "harness/skills/vault-recording/SKILL.md",
+        "harness/skills/vault-recording/references/recording-types.md",
+        "harness/skills/vault-curation/SKILL.md",
+        "harness/skills/vault-curation/references/behavior-test.md",
+    ):
+        assert (vault_root / rel).is_file(), f"缺 {rel}"
+    for skill in ("vault-recording", "vault-curation"):
+        text = (vault_root / "harness/skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+        assert "version: 2" in text
+        assert "禁止自行" in text and "harness sync" in text and "mcp setup" in text
+
+
+def test_repair_migrates_legacy_core_files_and_preserves_user_ontology(tmp_path: Path) -> None:
+    """旧模板精确匹配时迁移为目录式技能并升级入口文档，用户改过的本体文档不动。"""
+    root = tmp_path / "legacy-vault"
+    _copy_legacy_fixture(root)
+    ontology = root / "harness/references/personal-ontology.md"
+    ontology.parent.mkdir(parents=True, exist_ok=True)
+    custom_ontology = "# 用户自定义本体\n"
+    ontology.write_text(custom_ontology, encoding="utf-8")
+
+    repaired = repair_core_files(root)
+
+    assert "AGENTS.md" in repaired
+    assert "harness/README.md" in repaired
+    assert "harness/skills/vault-recording.md" in repaired
+    assert "harness/skills/vault-curation.md" in repaired
+    assert not (root / "harness/skills/vault-recording.md").exists()
+    assert not (root / "harness/skills/vault-curation.md").exists()
+    assert (root / "harness/skills/vault-recording/SKILL.md").is_file()
+    assert (root / "harness/skills/vault-curation/references/submit-flow.md").is_file()
+    agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+    assert "默认只读写本机金库" in agents and "harness mcp setup" in agents
+    assert ontology.read_text(encoding="utf-8") == custom_ontology
+    assert repair_core_files(root) == []
+
+
+def test_repair_upgrades_unmodified_legacy_ontology(tmp_path: Path) -> None:
+    """未修改的 v0.1.7 本体参考文档升级到含硬边界的新模板。"""
+    root = tmp_path / "legacy-ontology"
+    _copy_legacy_fixture(root)
+    ontology = root / "harness/references/personal-ontology.md"
+    assert "写入后默认只在本机" not in ontology.read_text(encoding="utf-8")
+
+    repaired = repair_core_files(root)
+
+    assert "harness/references/personal-ontology.md" in repaired
+    text = ontology.read_text(encoding="utf-8")
+    assert "写入后默认只在本机" in text and "harness sync" in text
+    assert repair_core_files(root) == []
+
+
+def test_repair_preserves_modified_legacy_skill_without_duplicate(tmp_path: Path) -> None:
+    """用户改过的旧平铺技能保留且不生成同名目录，其他未改技能正常迁移。"""
+    root = tmp_path / "legacy-custom"
+    _copy_legacy_fixture(root)
+    flat_recording = root / "harness/skills/vault-recording.md"
+    flat_recording.write_text("# 我的自定义记录技能\n", encoding="utf-8")
+
+    repaired = repair_core_files(root)
+
+    assert flat_recording.read_text(encoding="utf-8") == "# 我的自定义记录技能\n"
+    assert not (root / "harness/skills/vault-recording/SKILL.md").exists()
+    assert "harness/skills/vault-recording.md" not in repaired
+    assert not (root / "harness/skills/vault-curation.md").exists()
+    assert (root / "harness/skills/vault-curation/SKILL.md").is_file()
+
+
+def test_core_asset_changes_get_change_record_for_sync_review(vault_root: Path) -> None:
+    """自动创建/迁移的核心资产生成一条变更记录，二次修复不重复生成。"""
+    from server.vault import changes
+
+    ensure_layout(vault_root, account="alice")
+    records = changes.load_changes(vault_root)
+    assert len(records) == 1
+    assert records[0]["source"] == "core_guide"
+    targets = set(records[0]["targets"])
+    assert "harness/skills/vault-recording/SKILL.md" in targets
+    assert "harness/skills/vault-curation/SKILL.md" in targets
+    assert "harness/references/personal-ontology.md" in targets
+    assert changes.missing_for_paths(
+        vault_root,
+        [
+            "harness/skills/vault-recording/SKILL.md",
+            "harness/skills/vault-curation/references/self-check.md",
+            "harness/references/personal-ontology.md",
+        ],
+    ) == []
+
+    assert repair_core_files(vault_root) == []
+    assert len(changes.load_changes(vault_root)) == 1

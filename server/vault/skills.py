@@ -92,6 +92,8 @@ def list_skills(root: Path | str) -> list[SkillInfo]:
                     revision=_install_hash(item),
                 )
         elif item.is_file() and item.suffix.lower() == ".md":
+            if item.name.lower() == "readme.md":
+                continue
             found[item.name[:-3]] = SkillInfo(
                 name=item.name[:-3],
                 kind="file",

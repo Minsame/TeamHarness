@@ -40,12 +40,14 @@ def test_first_run_copies_files(vault_root: Path, fake_memory_root: Path) -> Non
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
     assert report.ok
-    assert report.counts()[ACTION_COPIED] == 4
+    assert report.counts()[ACTION_COPIED] == 10
     assert (fake_memory_root / TARGET_SUBDIR / "rules" / "rule-lint.md").is_file()
     assert (fake_memory_root / TARGET_SUBDIR / "memory" / "mem-stack.md").is_file()
-    # 骨架子带升维与日常记录两个金库 Skill，随 harness 一起物化
-    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation.md").is_file()
-    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "vault-recording.md").is_file()
+    # 骨架自带目录式升维与日常记录 Skill（SKILL.md + references）随 harness 一起物化
+    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation" / "SKILL.md").is_file()
+    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "vault-recording" / "SKILL.md").is_file()
+    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "vault-recording" / "references" / "recording-types.md").is_file()
+    assert not (fake_memory_root / TARGET_SUBDIR / "skills" / "README.md").exists()
     assert not (fake_memory_root / TARGET_SUBDIR / "skills" / "personal-ontology.md").exists()
 
 
@@ -55,7 +57,7 @@ def test_second_run_skips_identical(vault_root: Path, fake_memory_root: Path) ->
     materialize(vault_root, account="alice", softwares=["trae"])
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
-    assert report.counts()[ACTION_SKIPPED] == 4
+    assert report.counts()[ACTION_SKIPPED] == 10
     assert report.counts()[ACTION_COPIED] == 0
 
 
@@ -125,7 +127,7 @@ def test_dry_run_writes_nothing(vault_root: Path, fake_memory_root: Path) -> Non
     report = materialize(vault_root, account="alice", softwares=["trae"], dry_run=True)
 
     assert report.dry_run is True
-    assert report.counts()[ACTION_COPIED] == 4  # 动作照常判定
+    assert report.counts()[ACTION_COPIED] == 10  # 动作照常判定
     assert not fake_memory_root.exists()
 
 
@@ -169,7 +171,7 @@ def test_directory_skill_copies_package_files(
     target_root = fake_memory_root / TARGET_SUBDIR / "skills" / "demo-skill"
 
     assert report.ok
-    assert report.counts()[ACTION_COPIED] == 7
+    assert report.counts()[ACTION_COPIED] == 13
     assert (target_root / "SKILL.md").is_file()
     assert (target_root / "references" / "guide.md").is_file()
     assert (target_root / "scripts" / "run.py").is_file()
@@ -181,13 +183,13 @@ def test_directory_skill_copies_package_files(
     assert "skills/demo-skill/SKILL.md" in manifest
 
     second = materialize(vault_root, account="alice", softwares=["trae"])
-    assert second.counts()[ACTION_SKIPPED] == 7
+    assert second.counts()[ACTION_SKIPPED] == 13
 
 
 def test_private_slot_keeps_host_version(vault_root: Path, fake_memory_root: Path) -> None:
     """登记在册的宿主私有槽位：保留专有版本，公库同名件不覆盖、不进托管清单。"""
     _seed_vault(vault_root)
-    target = fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation.md"
+    target = fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation" / "SKILL.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("宿主专有版本\n", encoding="utf-8")
     _write_hosts(
@@ -197,20 +199,20 @@ hosts:
   - host: trae
     slots:
       - slot: vault-curation
-        vault_source: harness/skills/vault-curation.md
+        vault_source: harness/skills/vault-curation/SKILL.md
 """,
     )
 
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
     assert report.ok
-    assert report.counts()[ACTION_PRIVATE] == 1
-    assert report.counts()[ACTION_COPIED] == 3
+    assert report.counts()[ACTION_PRIVATE] == 4
+    assert report.counts()[ACTION_COPIED] == 6
     assert "宿主专有版本" in target.read_text(encoding="utf-8")
     manifest = (fake_memory_root / TARGET_SUBDIR / MANIFEST_FILENAME).read_text(
         encoding="utf-8"
     )
-    assert "skills/vault-curation.md" not in manifest
+    assert "skills/vault-curation/" not in manifest
 
 
 def test_private_slot_falls_back_to_public_when_missing(
@@ -230,10 +232,11 @@ hosts:
 
     report = materialize(vault_root, account="alice", softwares=["trae"])
 
-    target = fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation.md"
+    target = fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation" / "SKILL.md"
     assert target.is_file()
+    assert (target.parent / "references" / "self-check.md").is_file()
     assert report.counts()[ACTION_PRIVATE] == 0
-    assert report.counts()[ACTION_COPIED] >= 1
+    assert report.counts()[ACTION_COPIED] == 10
 
 
 def test_broken_hosts_yaml_falls_back_to_public(
@@ -247,7 +250,7 @@ def test_broken_hosts_yaml_falls_back_to_public(
 
     assert report.ok
     assert report.counts()[ACTION_PRIVATE] == 0
-    assert report.counts()[ACTION_COPIED] == 4
+    assert report.counts()[ACTION_COPIED] == 10
 
 
 def test_directory_private_slot_keeps_package(

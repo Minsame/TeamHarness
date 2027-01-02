@@ -96,7 +96,10 @@ def test_sync_repairs_empty_core_files_before_commit(remote_repo: Path, tmp_path
     assert result.ok
     assert any(step.name == "核心引导" and step.ok for step in result.steps)
     assert (machine_a / "AGENTS.md").read_text(encoding="utf-8").startswith("# 个人金库协作入口")
-    assert (machine_a / "harness" / "skills" / "vault-recording.md").stat().st_size > 100
+    assert not (machine_a / "harness" / "skills" / "vault-recording.md").exists()
+    assert (
+        machine_a / "harness" / "skills" / "vault-recording" / "SKILL.md"
+    ).stat().st_size > 100
     status = subprocess.run(
         ["git", "status", "--porcelain"], cwd=machine_a, capture_output=True, text=True, check=True
     ).stdout.strip()

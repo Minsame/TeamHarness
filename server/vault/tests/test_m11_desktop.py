@@ -840,7 +840,7 @@ def test_desktop_bootstrap_asset_sync_and_materialize_flow(
     assert boot["ok"] is True, boot
     assert (vault_root / CURATION_SKILL_RELPATH).is_file()
     assert (vault_root / "harness/memory/M000.md").is_file()
-    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation.md").is_file()
+    assert (fake_memory_root / TARGET_SUBDIR / "skills" / "vault-curation" / "SKILL.md").is_file()
 
     # 写入资产两次（规则 + 档案），同步两次都能推送到远端
     first = add_asset(vault_root, "rule", "发版前必须跑全量回归", tags=["release"])

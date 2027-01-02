@@ -544,7 +544,7 @@ def sync(
         repaired = repair_core_files(base)
         if repaired:
             result.steps.append(
-                SyncStep("核心引导", True, "已自动补回：" + "、".join(repaired))
+                SyncStep("核心引导", True, "已自动修复/升级：" + "、".join(repaired))
             )
     disabled = sync_config.disabled_projects(base)
     result.disabled_projects = sorted(disabled)
